@@ -1,0 +1,9 @@
+[package]
+name = "mei-core"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+bytemuck.workspace = true
+crc32fast.workspace = true
+memmap2.workspace = true

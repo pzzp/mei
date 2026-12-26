@@ -1,0 +1,14 @@
+[package]
+name = "mei-cli"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+mei-core = { path = "../mei-core" }
+mei-dictc = { path = "../mei-dictc" }
+clap.workspace = true
+ratatui.workspace = true
+crossterm.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+unicode-width.workspace = true

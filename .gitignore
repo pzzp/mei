@@ -1,0 +1,7 @@
+/target
+/data/raw
+/data/compiled
+*.wal
+*.meidict
+*.meilm
+.DS_Store

@@ -1,0 +1,418 @@
+mod eval;
+mod tui;
+
+use clap::{Parser, Subcommand, ValueEnum};
+use mei_core::decoder::DecoderConfig;
+use mei_core::dict::{EnDict, ZhDict};
+use mei_core::lm::StaticLm;
+use mei_core::memory::{MemoryConfig, UserMemory};
+use mei_core::session::Engine;
+use mei_core::syllable::FuzzyFlags;
+use mei_dictc::{
+    load_cn_en_txt, load_en_yaml, load_scel, load_tsv, load_zh_yaml, load_zh_yaml_with_chars,
+    write_en_dict, write_lm_from_arpa, write_zh_dict, CharPinyinTable, EnBuildOptions, EnEntry,
+    LmBuildOptions, ZhBuildOptions,
+};
+use std::path::{Path, PathBuf};
+use std::time::Instant;
+
+#[derive(Parser)]
+#[command(name = "mei", about = "Mei high-performance full-pinyin & ZH/EN mixed IME")]
+struct Cli {
+    #[command(subcommand)]
+    command: Commands,
+}
+
+#[derive(Clone, Copy, Debug, ValueEnum)]
+enum FuzzyArg {
+    None,
+    Common,
+    All,
+}
+
+impl From<FuzzyArg> for FuzzyFlags {
+    fn from(arg: FuzzyArg) -> Self {
+        match arg {
+            FuzzyArg::None => FuzzyFlags::NONE,
+            FuzzyArg::Common => FuzzyFlags::COMMON,
+            FuzzyArg::All => FuzzyFlags::ALL,
+        }
+    }
+}
+
+#[derive(Subcommand)]
+enum Commands {
+    /// Compile raw rime-ice dictionaries and ARPA 2-gram LM into zero-copy binary images.
+    Build {
+        #[arg(long, default_value = "data/raw/rime-ice")]
+        rime_ice: PathBuf,
+        #[arg(long, default_value = "data/raw/lm_sc.arpa")]
+        arpa: PathBuf,
+        #[arg(long, default_value = "data/compiled")]
+        out_dir: PathBuf,
+        /// Optional min ln-prob pruning for 2-gram LM (e.g. -14.0).
+        #[arg(long)]
+        min_bigram_ln: Option<f32>,
+    },
+
+    /// Import a third-party dictionary (.scel, .dict.yaml, or .tsv/.txt) as an extension .meidict.
+    Import {
+        /// Path to source dictionary (.scel, .dict.yaml, .tsv, .txt).
+        input: PathBuf,
+        /// Output path for compiled .meidict image.
+        #[arg(short, long)]
+        output: PathBuf,
+        /// Optional char-pinyin table (.dict.yaml like 8105.dict.yaml) for unannotated YAML dicts.
+        #[arg(long)]
+        chars: Option<PathBuf>,
+    },
+
+    /// Launch interactive TUI IME simulator to test typing feel live.
+    Tui {
+        #[arg(long, default_value = "data/compiled")]
+        data_dir: PathBuf,
+        #[arg(long, default_value = "data/user.wal")]
+        wal: PathBuf,
+        /// Extra compiled third-party .meidict files to mount.
+        #[arg(long = "ext")]
+        ext_dicts: Vec<PathBuf>,
+        #[arg(long, value_enum, default_value_t = FuzzyArg::None)]
+        fuzzy: FuzzyArg,
+    },
+
+    /// Run offline accuracy evaluation and P50/P99 latency benchmark.
+    Eval {
+        #[arg(long, default_value = "data/compiled")]
+        data_dir: PathBuf,
+        #[arg(long, default_value = "eval/cases.json")]
+        cases: PathBuf,
+        #[arg(long = "ext")]
+        ext_dicts: Vec<PathBuf>,
+        #[arg(short, long)]
+        verbose: bool,
+    },
+
+    /// Inspect ranked candidates and per-step causal score breakdown for a single input.
+    Trace {
+        input: String,
+        #[arg(long, default_value = "data/compiled")]
+        data_dir: PathBuf,
+        #[arg(long = "ext")]
+        ext_dicts: Vec<PathBuf>,
+        #[arg(long, value_enum, default_value_t = FuzzyArg::None)]
+        fuzzy: FuzzyArg,
+        #[arg(long)]
+        no_auto_space: bool,
+    },
+}
+
+fn main() -> Result<(), Box<dyn std::error::Error>> {
+    let cli = Cli::parse();
+    match cli.command {
+        Commands::Build {
+            rime_ice,
+            arpa,
+            out_dir,
+            min_bigram_ln,
+        } => cmd_build(&rime_ice, &arpa, &out_dir, min_bigram_ln),
+        Commands::Import {
+            input,
+            output,
+            chars,
+        } => cmd_import(&input, &output, chars.as_deref()),
+        Commands::Tui {
+            data_dir,
+            wal,
+            ext_dicts,
+            fuzzy,
+        } => {
+            let mut engine = load_engine(&data_dir, Some(&wal), &ext_dicts)?;
+            engine.set_fuzzy(fuzzy.into());
+            tui::run_tui(&mut engine)?;
+            Ok(())
+        }
+        Commands::Eval {
+            data_dir,
+            cases,
+            ext_dicts,
+            verbose,
+        } => {
+            let mut engine = load_engine(&data_dir, None, &ext_dicts)?;
+            eval::run_eval(&mut engine, &cases, verbose)
+        }
+        Commands::Trace {
+            input,
+            data_dir,
+            ext_dicts,
+            fuzzy,
+            no_auto_space,
+        } => {
+            let mut engine = load_engine(&data_dir, None, &ext_dicts)?;
+            engine.set_fuzzy(fuzzy.into());
+            engine.set_auto_space(!no_auto_space);
+            eval::print_trace(&engine, &input);
+            Ok(())
+        }
+    }
+}
+
+fn cmd_build(
+    rime_ice: &Path,
+    arpa: &Path,
+    out_dir: &Path,
+    min_bigram_ln: Option<f32>,
+) -> Result<(), Box<dyn std::error::Error>> {
+    if !rime_ice.is_dir() {
+        return Err(format!("rime-ice directory not found: {}", rime_ice.display()).into());
+    }
+    std::fs::create_dir_all(out_dir)?;
+
+    // 1. Chinese system dictionary from curated rime-ice tables (`8105 + base + ext + others`).
+    //    `tencent.dict.yaml` (flat weight=100 web phrases) is compiled separately as an optional
+    //    extension dict so it never overrides the 2-gram language model or bloats the core trie.
+    let t0 = Instant::now();
+    let mut zh_entries = Vec::new();
+    let mut zh_total_parsed = 0usize;
+    let mut zh_total_skipped = 0usize;
+    let mut char_table = CharPinyinTable::new();
+
+    for rel in [
+        "cn_dicts/8105.dict.yaml",
+        "cn_dicts/base.dict.yaml",
+        "cn_dicts/ext.dict.yaml",
+        "cn_dicts/others.dict.yaml",
+    ] {
+        let p = rime_ice.join(rel);
+        if p.exists() {
+            let (entries, st) = load_zh_yaml_with_chars(&p, &mut char_table)?;
+            zh_total_parsed += st.entries;
+            zh_total_skipped += st.skipped;
+            zh_entries.extend(entries);
+        }
+    }
+    if zh_entries.is_empty() {
+        return Err(format!("no Chinese dictionary entries found under {}", rime_ice.display()).into());
+    }
+    let zh_out = out_dir.join("zh_sys.meidict");
+    let zh_stats = write_zh_dict(&zh_out, zh_entries, &ZhBuildOptions::default())?;
+    println!(
+        "[zh_sys] parsed {} (skipped {}) -> {} unique, {} nodes, {} initials, {:.2} MB in {:.2}s",
+        zh_total_parsed,
+        zh_total_skipped,
+        zh_stats.unique_entries,
+        zh_stats.node_count,
+        zh_stats.initial_key_count,
+        zh_stats.image_bytes as f64 / (1024.0 * 1024.0),
+        t0.elapsed().as_secs_f64()
+    );
+
+    let tencent_path = rime_ice.join("cn_dicts/tencent.dict.yaml");
+    if tencent_path.exists() {
+        let tt = Instant::now();
+        let (t_entries, t_parse) = load_zh_yaml_with_chars(&tencent_path, &mut char_table)?;
+        let t_out = out_dir.join("ext_tencent.meidict");
+        let t_stats = write_zh_dict(
+            &t_out,
+            t_entries,
+            &ZhBuildOptions {
+                is_extension: true,
+                ext_ln_range: (-16.0, -14.8),
+                ..Default::default()
+            },
+        )?;
+        println!(
+            "[ext_tx] parsed {} (skipped {}) -> {} unique, {:.2} MB in {:.2}s (optional)",
+            t_parse.entries,
+            t_parse.skipped,
+            t_stats.unique_entries,
+            t_stats.image_bytes as f64 / (1024.0 * 1024.0),
+            tt.elapsed().as_secs_f64()
+        );
+    }
+
+    // 2. English dictionary from melt_eng.dict.yaml (or en_dicts/en + en_ext) + developer essentials.
+    let t1 = Instant::now();
+    let mut en_entries: Vec<EnEntry> = Vec::new();
+    let melt_eng = rime_ice.join("melt_eng.dict.yaml");
+    if melt_eng.exists() {
+        let (es, _st) = load_en_yaml(&melt_eng)?;
+        en_entries.extend(es);
+    } else {
+        for rel in ["en_dicts/en.dict.yaml", "en_dicts/en_ext.dict.yaml"] {
+            let p = rime_ice.join(rel);
+            if p.exists() {
+                let (es, _) = load_en_yaml(&p)?;
+                en_entries.extend(es);
+            }
+        }
+    }
+    let cn_en = rime_ice.join("en_dicts/cn_en.txt");
+    if cn_en.exists() {
+        let (es, _) = load_cn_en_txt(&cn_en)?;
+        en_entries.extend(es);
+    }
+    // Ensure high-frequency tech/common words have crisp canonical casing & clean weights.
+    for &(word, weight) in COMMON_TECH_EN_WORDS {
+        en_entries.push(EnEntry {
+            word: word.to_string(),
+            code: word.to_ascii_lowercase(),
+            weight,
+        });
+    }
+    let en_out = out_dir.join("en_sys.meidict");
+    let en_stats = write_en_dict(&en_out, en_entries, &EnBuildOptions::default())?;
+    println!(
+        "[en_sys] {} unique (skipped {}), {} nodes, {:.2} MB in {:.3}s",
+        en_stats.unique_entries,
+        en_stats.skipped_entries,
+        en_stats.node_count,
+        en_stats.image_bytes as f64 / (1024.0 * 1024.0),
+        t1.elapsed().as_secs_f64()
+    );
+
+    // 3. Static 2-gram LM from ARPA.
+    if arpa.exists() {
+        let t2 = Instant::now();
+        let lm_out = out_dir.join("zh_lm.meilm");
+        let lm_stats = write_lm_from_arpa(
+            arpa,
+            &lm_out,
+            &LmBuildOptions { min_bigram_ln },
+        )?;
+        println!(
+            "[zh_lm]  {} unigrams, {} bigrams (pruned {}, collisions {}), {:.2} MB in {:.2}s",
+            lm_stats.unigram_count,
+            lm_stats.bigram_count,
+            lm_stats.pruned_bigrams,
+            lm_stats.hash_collisions,
+            lm_stats.image_bytes as f64 / (1024.0 * 1024.0),
+            t2.elapsed().as_secs_f64()
+        );
+    } else {
+        println!("[zh_lm]  skipped ({} not found)", arpa.display());
+    }
+
+    Ok(())
+}
+
+fn cmd_import(
+    input: &Path,
+    output: &Path,
+    chars_path: Option<&Path>,
+) -> Result<(), Box<dyn std::error::Error>> {
+    let t0 = Instant::now();
+    let ext = input
+        .extension()
+        .and_then(|s| s.to_str())
+        .unwrap_or("")
+        .to_ascii_lowercase();
+
+    let (entries, parse_stats) = match ext.as_str() {
+        "scel" => load_scel(input)?,
+        "yaml" | "yml" => {
+            if let Some(cp) = chars_path {
+                let (char_entries, _) = load_zh_yaml(cp)?;
+                let mut table = CharPinyinTable::from_entries(&char_entries);
+                load_zh_yaml_with_chars(input, &mut table)?
+            } else {
+                load_zh_yaml(input)?
+            }
+        }
+        _ => load_tsv(input)?,
+    };
+
+    let build_opts = ZhBuildOptions {
+        is_extension: true,
+        ..Default::default()
+    };
+    let stats = write_zh_dict(output, entries, &build_opts)?;
+    println!(
+        "Imported {} -> {}: parsed {} (skipped {}), compiled {} unique ({} nodes, {:.2} KB) in {:.3}s",
+        input.display(),
+        output.display(),
+        parse_stats.entries,
+        parse_stats.skipped,
+        stats.unique_entries,
+        stats.node_count,
+        stats.image_bytes as f64 / 1024.0,
+        t0.elapsed().as_secs_f64()
+    );
+    Ok(())
+}
+
+fn load_engine(
+    data_dir: &Path,
+    wal_path: Option<&Path>,
+    ext_paths: &[PathBuf],
+) -> Result<Engine, Box<dyn std::error::Error>> {
+    let t0 = Instant::now();
+    let sys_zh = ZhDict::open(data_dir.join("zh_sys.meidict"))?;
+    let en_path = data_dir.join("en_sys.meidict");
+    let en = if en_path.exists() {
+        Some(EnDict::open(&en_path)?)
+    } else {
+        None
+    };
+    let lm_path = data_dir.join("zh_lm.meilm");
+    let lm = if lm_path.exists() {
+        Some(StaticLm::open(&lm_path)?)
+    } else {
+        None
+    };
+    let memory = match wal_path {
+        Some(p) => UserMemory::open(p, MemoryConfig::default())?,
+        None => UserMemory::in_memory(MemoryConfig::default()),
+    };
+
+    let mut engine = Engine::new(sys_zh, en, lm, memory, DecoderConfig::default());
+    for p in ext_paths {
+        let name = p
+            .file_stem()
+            .and_then(|s| s.to_str())
+            .unwrap_or("ext")
+            .to_string();
+        let dict = ZhDict::open(p)?;
+        engine.mount_ext_dict(name, dict);
+    }
+
+    eprintln!(
+        "Loaded engine in {:.2}ms (zh={} postings, en={}, lm={})",
+        t0.elapsed().as_secs_f64() * 1000.0,
+        engine.sys_zh.posting_count(),
+        engine.en.as_ref().map_or(0, EnDict::posting_count),
+        engine.lm.as_ref().map_or(0, StaticLm::bigram_count),
+    );
+    Ok(engine)
+}
+
+/// High-frequency developer/modern English words whose canonical casing or inclusion
+/// guarantees clean mixed ZH-EN typing even when absent from general English wordlists.
+const COMMON_TECH_EN_WORDS: &[(&str, f64)] = &[
+    ("Rust", 20.0),
+    ("VSCode", 20.0),
+    ("GitHub", 20.0),
+    ("Python", 20.0),
+    ("Docker", 20.0),
+    ("Linux", 20.0),
+    ("Windows", 20.0),
+    ("macOS", 20.0),
+    ("API", 20.0),
+    ("bug", 20.0),
+    ("git", 20.0),
+    ("Go", 15.0),
+    ("C++", 20.0),
+    ("UTF-8", 20.0),
+    ("TypeScript", 20.0),
+    ("JavaScript", 20.0),
+    ("Kubernetes", 15.0),
+    ("SQL", 15.0),
+    ("JSON", 15.0),
+    ("HTTP", 15.0),
+    ("AI", 15.0),
+    ("LLM", 15.0),
+    ("CLI", 15.0),
+    ("TUI", 15.0),
+    ("GUI", 15.0),
+    ("TSF", 15.0),
+    ("IME", 15.0),
+];
