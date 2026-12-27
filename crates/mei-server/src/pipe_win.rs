@@ -28,8 +28,12 @@ use windows::Win32::System::Pipes::{
 use windows::Win32::System::Threading::{CreateMutexW, GetCurrentProcess, OpenProcessToken};
 use windows_core::{PCWSTR, PWSTR};
 
-/// Owner gets full access; AppContainer (`AC`) and LPAC (`S-1-15-2-2`) get read/write.
-const APPCONTAINER_PIPE_SDDL: &str = "D:(A;;GA;;;OW)(A;;GRGW;;;AC)(A;;GRGW;;;S-1-15-2-2)";
+/// Builds an SDDL allowing the user SID full access, AppContainer (`AC`) and LPAC
+/// (`S-1-15-2-2`) read/write, and Low Mandatory Integrity Label (`ML;;NW;;;LW`) so
+/// Low-IL / AppContainer apps (Win11 Notepad, Edge, Terminal) can write to the pipe.
+fn appcontainer_pipe_sddl(sid: &str) -> String {
+    format!("D:(A;;GA;;;{sid})(A;;GRGW;;;AC)(A;;GRGW;;;S-1-15-2-2)S:(ML;;NW;;;LW)")
+}
 
 fn to_wide(s: &str) -> Vec<u16> {
     s.encode_utf16().chain(std::iter::once(0)).collect()
@@ -106,8 +110,8 @@ pub fn acquire_single_instance(sid: &str) -> io::Result<Option<SingleInstanceGua
     Ok(Some(SingleInstanceGuard(handle)))
 }
 
-fn create_appcontainer_pipe(pipe_name: &str) -> io::Result<HANDLE> {
-    let sddl_w = to_wide(APPCONTAINER_PIPE_SDDL);
+fn create_appcontainer_pipe(pipe_name: &str, sid: &str) -> io::Result<HANDLE> {
+    let sddl_w = to_wide(&appcontainer_pipe_sddl(sid));
     let mut sd = PSECURITY_DESCRIPTOR::default();
     unsafe {
         ConvertStringSecurityDescriptorToSecurityDescriptorW(
@@ -156,7 +160,7 @@ pub fn serve_forever(
 ) {
     let pipe_name = mei_ipc::pipe_name_for_sid(&sid);
     while !shutdown.load(Ordering::Acquire) {
-        let handle = match create_appcontainer_pipe(&pipe_name) {
+        let handle = match create_appcontainer_pipe(&pipe_name, &sid) {
             Ok(h) => h,
             Err(_) => {
                 if shutdown.load(Ordering::Acquire) {
