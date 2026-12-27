@@ -326,15 +326,15 @@ fn resolve_import_path(base_dir: &Path, table: &str) -> PathBuf {
 fn parse_zh_body(
     body: &str,
     header: &YamlHeader,
-    char_table: Option<&CharPinyinTable>,
-    mut collect_chars: Option<&mut CharPinyinTable>,
+    char_table: &mut CharPinyinTable,
     out: &mut Vec<ZhEntry>,
 ) -> ParseStats {
     let mut stats = ParseStats::default();
 
     for raw_line in body.lines() {
         let line = raw_line.trim_end_matches('\r');
-        if line.is_empty() || line.starts_with('#') {
+        let trimmed = line.trim_start();
+        if trimmed.is_empty() || trimmed.starts_with('#') {
             continue;
         }
         let parts: Vec<&str> = line.split('\t').collect();
@@ -364,12 +364,10 @@ fn parse_zh_body(
                 stats.skipped += 1;
                 continue;
             };
-            if let Some(table) = collect_chars.as_deref_mut()
-                && syllables.len() == 1
-            {
+            if syllables.len() == 1 {
                 let mut chars = word.chars();
                 if let (Some(ch), None) = (chars.next(), chars.next()) {
-                    table.insert(ch, syllables[0], weight);
+                    char_table.insert(ch, syllables[0], weight);
                 }
             }
             out.push(ZhEntry {
@@ -379,10 +377,7 @@ fn parse_zh_body(
             });
             stats.entries += 1;
         } else {
-            let table = collect_chars.as_deref().or(char_table);
-            let annotated = table
-                .map(|t| t.annotate(word, DEFAULT_MAX_COMBINATIONS))
-                .unwrap_or_default();
+            let annotated = char_table.annotate(word, DEFAULT_MAX_COMBINATIONS);
             if annotated.is_empty() {
                 stats.skipped += 1;
                 continue;
@@ -407,8 +402,9 @@ pub fn parse_zh_yaml_str(
     char_table: Option<&CharPinyinTable>,
 ) -> Result<(Vec<ZhEntry>, ParseStats), CompileError> {
     let (header, body) = split_yaml_header(content, "<memory>")?;
+    let mut table = char_table.cloned().unwrap_or_default();
     let mut entries = Vec::new();
-    let stats = parse_zh_body(body, &header, char_table, None, &mut entries);
+    let stats = parse_zh_body(body, &header, &mut table, &mut entries);
     Ok((entries, stats))
 }
 
@@ -442,12 +438,14 @@ fn load_zh_yaml_rec(
     entries: &mut Vec<ZhEntry>,
     stats: &mut ParseStats,
 ) -> Result<(), CompileError> {
-    let canon = fs::canonicalize(path)?;
+    let canon = fs::canonicalize(path)
+        .map_err(|e| std::io::Error::new(e.kind(), format!("{}: {e}", path.display())))?;
     if !visited.insert(canon) {
         return Ok(());
     }
 
-    let content = fs::read_to_string(path)?;
+    let content = fs::read_to_string(path)
+        .map_err(|e| std::io::Error::new(e.kind(), format!("{}: {e}", path.display())))?;
     let source = path.display().to_string();
     let (header, body) = split_yaml_header(&content, &source)?;
     let base_dir = path.parent().unwrap_or_else(|| Path::new("."));
@@ -457,7 +455,7 @@ fn load_zh_yaml_rec(
         load_zh_yaml_rec(&import_path, char_table, visited, entries, stats)?;
     }
 
-    let body_stats = parse_zh_body(body, &header, None, Some(char_table), entries);
+    let body_stats = parse_zh_body(body, &header, char_table, entries);
     stats.merge(body_stats);
     Ok(())
 }
@@ -467,7 +465,8 @@ fn parse_en_body(body: &str, header: &YamlHeader, out: &mut Vec<EnEntry>) -> Par
 
     for raw_line in body.lines() {
         let line = raw_line.trim_end_matches('\r');
-        if line.is_empty() || line.starts_with('#') {
+        let trimmed = line.trim_start();
+        if trimmed.is_empty() || trimmed.starts_with('#') {
             continue;
         }
         let parts: Vec<&str> = line.split('\t').collect();
@@ -528,12 +527,14 @@ fn load_en_yaml_rec(
     entries: &mut Vec<EnEntry>,
     stats: &mut ParseStats,
 ) -> Result<(), CompileError> {
-    let canon = fs::canonicalize(path)?;
+    let canon = fs::canonicalize(path)
+        .map_err(|e| std::io::Error::new(e.kind(), format!("{}: {e}", path.display())))?;
     if !visited.insert(canon) {
         return Ok(());
     }
 
-    let content = fs::read_to_string(path)?;
+    let content = fs::read_to_string(path)
+        .map_err(|e| std::io::Error::new(e.kind(), format!("{}: {e}", path.display())))?;
     let source = path.display().to_string();
     let (header, body) = split_yaml_header(&content, &source)?;
     let base_dir = path.parent().unwrap_or_else(|| Path::new("."));
@@ -556,7 +557,8 @@ pub fn parse_cn_en_txt_str(content: &str) -> (Vec<EnEntry>, ParseStats) {
 
     for raw_line in content.lines() {
         let line = raw_line.trim_end_matches('\r');
-        if line.is_empty() || line.starts_with('#') {
+        let trimmed = line.trim_start();
+        if trimmed.is_empty() || trimmed.starts_with('#') {
             continue;
         }
         let mut parts = line.split('\t');
@@ -744,5 +746,59 @@ C++\tC++
         assert_eq!(ce_entries[0].word, "X光");
         assert_eq!(ce_entries[0].code, "xguang");
         assert_eq!(ce_entries[1].word, "打call");
+    }
+
+    #[test]
+    fn ignores_indented_comments_and_blank_lines_and_self_annotates_zh_str() {
+        let en_yaml = "\
+---
+name: en_edge
+...
+   
+\t
+  #TODO indented comment
+Rust\trust\t5
+";
+        let (en_entries, en_stats) = parse_en_yaml_str(en_yaml).unwrap();
+        assert_eq!(en_stats.entries, 1);
+        assert_eq!(en_stats.skipped, 0);
+        assert_eq!(en_entries[0].word, "Rust");
+
+        let zh_yaml = "\
+---
+name: zh_self
+...
+   
+\t
+  # indented comment
+中\tzhong\t1000
+国\tguo\t1000
+中国\t\t888
+";
+        let (zh_entries, zh_stats) = parse_zh_yaml_str(zh_yaml, None).unwrap();
+        assert_eq!(zh_stats.entries, 3);
+        assert_eq!(zh_stats.skipped, 0);
+        assert_eq!(zh_entries[2].word, "中国");
+        assert_eq!(zh_entries[2].weight, 888.0);
+        assert_eq!(
+            zh_entries[2].syllables,
+            vec![lookup_exact("zhong").unwrap(), lookup_exact("guo").unwrap()]
+        );
+    }
+
+    #[test]
+    fn missing_yaml_import_error_includes_path_context() {
+        let dir = temp_dir("missing_import");
+        let zh_root = dir.join("zh_root.dict.yaml");
+        fs::write(&zh_root, "---\nimport_tables: [nope_zh]\n...\n").unwrap();
+        let zh_err = load_zh_yaml(&zh_root).unwrap_err().to_string();
+        assert!(zh_err.contains("nope_zh.dict.yaml"), "unexpected error: {zh_err}");
+
+        let en_root = dir.join("en_root.dict.yaml");
+        fs::write(&en_root, "---\nimport_tables: [nope_en]\n...\n").unwrap();
+        let en_err = load_en_yaml(&en_root).unwrap_err().to_string();
+        assert!(en_err.contains("nope_en.dict.yaml"), "unexpected error: {en_err}");
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }

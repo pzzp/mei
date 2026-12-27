@@ -14,6 +14,9 @@ use std::hash::{BuildHasher, Hasher};
 use std::io::{BufRead, BufReader};
 use std::path::Path;
 
+const MAX_PREALLOC_UNIGRAMS: usize = 1_000_000;
+const MAX_PREALLOC_BIGRAMS: usize = 8_000_000;
+
 #[derive(Debug, Clone, Default)]
 pub struct LmBuildOptions {
     /// Optional lower bound on natural-log bigram probability `ln P(curr | prev)`.
@@ -90,12 +93,12 @@ pub fn build_lm_from_reader<R: BufRead>(
         }
         if let Some(rest) = s.strip_prefix("ngram 1=") {
             if let Ok(n) = rest.trim().parse::<usize>() {
-                est_unigrams = n;
+                est_unigrams = n.min(MAX_PREALLOC_UNIGRAMS);
             }
         } else if let Some(rest) = s.strip_prefix("ngram 2=")
             && let Ok(n) = rest.trim().parse::<usize>()
         {
-            est_bigrams = n;
+            est_bigrams = n.min(MAX_PREALLOC_BIGRAMS);
         }
     }
 
@@ -114,12 +117,12 @@ pub fn build_lm_from_reader<R: BufRead>(
         if reader.read_line(&mut line)? == 0 {
             break;
         }
-        let s = line.trim_end_matches(&['\r', '\n'][..]);
+        let s = line.trim();
         if s.is_empty() {
             continue;
         }
         if s.starts_with('\\') {
-            if s.trim() == "\\2-grams:" {
+            if s == "\\2-grams:" {
                 reached_bigrams = true;
             }
             break;
@@ -128,37 +131,15 @@ pub fn build_lm_from_reader<R: BufRead>(
         let (prob_s, word, bo_s) = split_unigram_line(s).ok_or_else(|| {
             CompileError::Parse(format!("malformed ARPA 1-gram line: {s:?}"))
         })?;
-        let prob_10: f32 = prob_s.parse().map_err(|_| {
-            CompileError::Parse(format!("invalid ARPA 1-gram prob: {prob_s:?}"))
-        })?;
-        if prob_10.is_nan() || prob_10.is_sign_positive() && prob_10.is_infinite() {
-            return Err(CompileError::Parse(format!(
-                "non-finite ARPA 1-gram prob: {prob_s:?}"
-            )));
-        }
-        let ln_prob = if prob_10.is_infinite() {
-            -32.0
-        } else {
-            prob_10 * LN_10
-        };
-        let bo_10: f32 = match bo_s {
-            Some(bs) => {
-                let v: f32 = bs.parse().map_err(|_| {
-                    CompileError::Parse(format!("invalid ARPA 1-gram backoff: {bs:?}"))
-                })?;
-                if !v.is_finite() {
-                    return Err(CompileError::Parse(format!(
-                        "non-finite ARPA 1-gram backoff: {bs:?}"
-                    )));
-                }
-                v
-            }
+        let ln_prob = parse_arpa_ln(prob_s, "1-gram prob")?;
+        let ln_bo = match bo_s {
+            Some(bs) => parse_arpa_ln(bs, "1-gram backoff")?,
             None => 0.0,
         };
 
         let entry = LmUnigram {
             log_prob_q: quantize_ln(ln_prob),
-            backoff_q: quantize_ln(bo_10 * LN_10),
+            backoff_q: quantize_ln(ln_bo),
         };
         raw_unigrams.push((hash_word(word), word.to_owned(), entry));
     }
@@ -211,7 +192,7 @@ pub fn build_lm_from_reader<R: BufRead>(
             if reader.read_line(&mut line)? == 0 {
                 break;
             }
-            let s = line.trim_end_matches(&['\r', '\n'][..]);
+            let s = line.trim();
             if s.is_empty() {
                 continue;
             }
@@ -228,19 +209,7 @@ pub fn build_lm_from_reader<R: BufRead>(
                 skipped_bigrams += 1;
                 continue;
             };
-            let prob_10: f32 = prob_s.parse().map_err(|_| {
-                CompileError::Parse(format!("invalid ARPA 2-gram prob: {prob_s:?}"))
-            })?;
-            if prob_10.is_nan() || (prob_10.is_sign_positive() && prob_10.is_infinite()) {
-                return Err(CompileError::Parse(format!(
-                    "non-finite ARPA 2-gram prob: {prob_s:?}"
-                )));
-            }
-            let ln_prob = if prob_10.is_infinite() {
-                -32.0
-            } else {
-                prob_10 * LN_10
-            };
+            let ln_prob = parse_arpa_ln(prob_s, "2-gram prob")?;
             if let Some(min_ln) = min_bigram_ln
                 && ln_prob < min_ln
             {
@@ -316,38 +285,41 @@ pub fn write_lm_from_arpa<P: AsRef<Path>, Q: AsRef<Path>>(
 }
 
 #[inline]
-fn split_unigram_line(s: &str) -> Option<(&str, &str, Option<&str>)> {
-    if let Some((prob, rest)) = s.split_once('\t') {
-        if let Some((word, bo)) = rest.split_once('\t') {
-            Some((prob, word, Some(bo)))
-        } else {
-            Some((prob, rest, None))
-        }
-    } else {
-        let mut it = s.split_ascii_whitespace();
-        let prob = it.next()?;
-        let word = it.next()?;
-        let bo = it.next();
-        Some((prob, word, bo))
+fn parse_arpa_ln(s: &str, kind: &str) -> Result<f32, CompileError> {
+    let v: f32 = s
+        .parse()
+        .map_err(|_| CompileError::Parse(format!("invalid ARPA {kind}: {s:?}")))?;
+    if v.is_nan() || (v.is_sign_positive() && v.is_infinite()) {
+        return Err(CompileError::Parse(format!(
+            "non-finite ARPA {kind}: {s:?}"
+        )));
     }
+    Ok(if v.is_infinite() { -32.0 } else { v * LN_10 })
+}
+
+#[inline]
+fn split_unigram_line(s: &str) -> Option<(&str, &str, Option<&str>)> {
+    let mut it = s.trim().split_ascii_whitespace();
+    let prob = it.next()?;
+    let word = it.next()?;
+    let bo = it.next();
+    if it.next().is_some() {
+        return None;
+    }
+    Some((prob, word, bo))
 }
 
 #[inline]
 fn split_bigram_line(s: &str) -> Option<(&str, &str, &str)> {
-    if let Some((prob, rest)) = s.split_once('\t') {
-        let gram = match rest.split_once('\t') {
-            Some((g, _)) => g,
-            None => rest,
-        };
-        let (prev, curr) = gram.split_once(' ')?;
-        Some((prob, prev, curr))
-    } else {
-        let mut it = s.split_ascii_whitespace();
-        let prob = it.next()?;
-        let prev = it.next()?;
-        let curr = it.next()?;
-        Some((prob, prev, curr))
+    let mut it = s.trim().split_ascii_whitespace();
+    let prob = it.next()?;
+    let prev = it.next()?;
+    let curr = it.next()?;
+    let _bo = it.next();
+    if it.next().is_some() {
+        return None;
     }
+    Some((prob, prev, curr))
 }
 
 #[cfg(test)]
@@ -446,5 +418,83 @@ ngram 2=2
         // Pruned bigram falls back to backoff(world) + unigram(hello).
         let expected = (-0.1 + -1.0) * LN_10;
         assert!((lm.transition_ln(Some(w), Some(h), -15.0) - expected).abs() < 0.003);
+    }
+
+    #[test]
+    fn parses_flexible_whitespace_all_tab_bigrams_and_neg_inf_backoff() {
+        let arpa = "\
+\\data\\
+ngram 1=3
+ngram 2=3
+
+\\1-grams:
+  -1.0   我   -inf  
+-1.5\t爱\t-0.2\t
+-2.0\t中国   
+   
+\\2-grams:
+-0.5\t我\t爱\t-0.1  
+-0.4\t爱\t中国
+-0.6   我    中国   
+
+\\end\\
+";
+        let (bytes, stats) =
+            build_lm_from_reader(Cursor::new(arpa), &LmBuildOptions::default()).unwrap();
+        assert_eq!(stats.unigram_count, 3);
+        assert_eq!(stats.bigram_count, 3);
+        assert_eq!(stats.skipped_bigrams, 0);
+
+        let lm = StaticLm::from_bytes(&bytes).unwrap();
+        let wo = lm.word_id("我").unwrap();
+        let ai = lm.word_id("爱").unwrap();
+        let zg = lm.word_id("中国").unwrap();
+
+        assert!((lm.backoff_ln(wo) - (-32.0)).abs() < 0.002);
+        assert!((lm.backoff_ln(ai) - (-0.2 * LN_10)).abs() < 0.002);
+        assert!((lm.backoff_ln(zg) - 0.0).abs() < 0.002);
+        assert!((lm.transition_ln(Some(wo), Some(ai), -15.0) - (-0.5 * LN_10)).abs() < 0.002);
+        assert!((lm.transition_ln(Some(ai), Some(zg), -15.0) - (-0.4 * LN_10)).abs() < 0.002);
+        assert!((lm.transition_ln(Some(wo), Some(zg), -15.0) - (-0.6 * LN_10)).abs() < 0.002);
+    }
+
+    #[test]
+    fn rejects_nan_pos_inf_empty_word_and_clamps_malicious_prealloc_hints() {
+        for bad in [
+            "\\1-grams:\nNaN\t我\n\\end\\\n",
+            "\\1-grams:\ninf\t我\n\\end\\\n",
+            "\\1-grams:\n-1.0\t我\tNaN\n\\end\\\n",
+            "\\1-grams:\n-1.0\t我\t+inf\n\\end\\\n",
+            "\\1-grams:\n-1.0\t\n\\end\\\n",
+            "\\1-grams:\n-1.0\t我\n\\2-grams:\nNaN\t我 我\n\\end\\\n",
+            "\\1-grams:\n-1.0\t我\n\\2-grams:\ninf\t我 我\n\\end\\\n",
+        ] {
+            assert!(
+                matches!(
+                    build_lm_from_reader(Cursor::new(bad), &LmBuildOptions::default()),
+                    Err(CompileError::Parse(_))
+                ),
+                "expected parse error for input: {bad:?}"
+            );
+        }
+
+        // Malicious huge `\data\` hints must be clamped instead of triggering OOM.
+        let malicious_hint = "\
+\\data\\
+ngram 1=999999999999999999
+ngram 2=999999999999999999
+
+\\1-grams:
+-1.0\t我
+
+\\2-grams:
+-0.5\t我 我
+
+\\end\\
+";
+        let (_, stats) =
+            build_lm_from_reader(Cursor::new(malicious_hint), &LmBuildOptions::default()).unwrap();
+        assert_eq!(stats.unigram_count, 1);
+        assert_eq!(stats.bigram_count, 1);
     }
 }

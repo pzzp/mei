@@ -161,18 +161,22 @@ pub fn normalize_alias(s: &str) -> &str {
         "lue" => "lve",
         "nue" => "nve",
         "jv" => "ju",
+        "jva" => "jua",
         "jve" => "jue",
         "jvan" => "juan",
         "jvn" => "jun",
         "qv" => "qu",
+        "qva" => "qua",
         "qve" => "que",
         "qvan" => "quan",
         "qvn" => "qun",
         "xv" => "xu",
+        "xva" => "xua",
         "xve" => "xue",
         "xvan" => "xuan",
         "xvn" => "xun",
         "yv" => "yu",
+        "yva" => "yua",
         "yve" => "yue",
         "yvan" => "yuan",
         "yvn" => "yun",
@@ -406,6 +410,18 @@ mod tests {
         let zho_range = lookup_prefix_range("zho").unwrap();
         assert_eq!(zho_range.lo.as_str(), "zhong");
         assert_eq!(zho_range.hi.as_str(), "zhou");
+
+        for (alias, expected) in [
+            ("jva", "juan"),
+            ("qva", "quan"),
+            ("xva", "xuan"),
+            ("yva", "yuan"),
+        ] {
+            let r = lookup_prefix_range(alias).expect("alias prefix must resolve");
+            assert_eq!(r.lo.as_str(), expected);
+            assert_eq!(r.hi.as_str(), expected);
+            assert!(lookup_exact(alias).is_none());
+        }
     }
 
     #[test]

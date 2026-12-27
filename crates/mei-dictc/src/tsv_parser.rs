@@ -47,14 +47,18 @@ fn parse_line(line: &str) -> Option<ZhEntry> {
             Some(ws) => parse_weight(ws)?,
             None => 1.0,
         };
-        if let Some(syllables) = parse_pinyin_flexible(parts[1]) {
+        if !parts[0].is_ascii()
+            && let Some(syllables) = parse_pinyin_flexible(parts[1])
+        {
             return Some(ZhEntry {
                 word: parts[0].to_owned(),
                 syllables,
                 weight,
             });
         }
-        if let Some(syllables) = parse_pinyin_flexible(parts[0]) {
+        if !parts[1].is_ascii()
+            && let Some(syllables) = parse_pinyin_flexible(parts[0])
+        {
             return Some(ZhEntry {
                 word: parts[1].to_owned(),
                 syllables,
@@ -69,15 +73,20 @@ fn parse_line(line: &str) -> Option<ZhEntry> {
         return None;
     }
 
-    let weight = if toks.len() >= 3 && parse_weight(toks[toks.len() - 1]).is_some() {
-        parse_weight(toks.pop().unwrap()).unwrap()
+    let weight = if toks.len() >= 3
+        && let Some(w) = parse_weight(toks[toks.len() - 1])
+    {
+        toks.pop();
+        w
     } else {
         1.0
     };
 
     // Prefer `pinyin... word` (e.g. `zhong guo 中国` or `'zhong'guo 中国`).
     let last = toks[toks.len() - 1];
-    if let Some(syllables) = parse_pinyin_tokens(&toks[..toks.len() - 1]) {
+    if !last.is_ascii()
+        && let Some(syllables) = parse_pinyin_tokens(&toks[..toks.len() - 1])
+    {
         return Some(ZhEntry {
             word: last.to_owned(),
             syllables,
@@ -86,7 +95,9 @@ fn parse_line(line: &str) -> Option<ZhEntry> {
     }
 
     // Fallback: `word pinyin...` (e.g. `中国 zhong guo` or `中国 zhong'guo`).
-    if let Some(syllables) = parse_pinyin_tokens(&toks[1..]) {
+    if !toks[0].is_ascii()
+        && let Some(syllables) = parse_pinyin_tokens(&toks[1..])
+    {
         return Some(ZhEntry {
             word: toks[0].to_owned(),
             syllables,
@@ -172,5 +183,21 @@ shu ru fa 输入法 250
             entries[4].syllables,
             vec![lookup_exact("shi").unwrap(), lookup_exact("jie").unwrap()]
         );
+    }
+
+    #[test]
+    fn rejects_ascii_only_words_as_zh_entries() {
+        let text = "\
+zhong guo 100
+ni hao
+a man
+zhong guo\t100
+zhong guo\t中国\t300
+";
+        let (entries, stats) = parse_tsv_str(text);
+        assert_eq!(stats.entries, 1);
+        assert_eq!(stats.skipped, 4);
+        assert_eq!(entries[0].word, "中国");
+        assert_eq!(entries[0].weight, 300.0);
     }
 }

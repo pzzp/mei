@@ -1,5 +1,5 @@
 //! Offline accuracy evaluation, causal failure tracing, user-memory scenario
-//! validation, and keystroke latency benchmarking (P50 / P95 / P99).
+//! validation, and de-contaminated keystroke latency benchmarking (P50 / P95 / P99).
 
 use mei_core::decoder::DecodeResult;
 use mei_core::memory::Lang;
@@ -35,34 +35,46 @@ struct CatStats {
     forbidden_hit: usize,
 }
 
-pub fn run_eval(engine: &mut Engine, cases_path: &Path, verbose_failures: bool) -> Result<(), Box<dyn std::error::Error>> {
+fn parse_case_fuzzy(raw: Option<&str>) -> Result<FuzzyFlags, Box<dyn std::error::Error>> {
+    match raw {
+        None | Some("none") => Ok(FuzzyFlags::NONE),
+        Some("common") => Ok(FuzzyFlags::COMMON),
+        Some("all") => Ok(FuzzyFlags::ALL),
+        Some(other) => Err(format!("unknown fuzzy mode in eval case: {other:?}").into()),
+    }
+}
+
+pub fn run_eval(
+    engine: &mut Engine,
+    cases_path: &Path,
+    verbose_failures: bool,
+) -> Result<(), Box<dyn std::error::Error>> {
     let raw = fs::read_to_string(cases_path)?;
     let suite: EvalSuite = serde_json::from_str(&raw)?;
 
+    // Validate case fuzzy modes upfront before running.
+    let case_fuzzies: Vec<FuzzyFlags> = suite
+        .cases
+        .iter()
+        .map(|c| parse_case_fuzzy(c.fuzzy.as_deref()))
+        .collect::<Result<_, _>>()?;
+
     let saved_fuzzy = engine.config.dag.fuzzy;
+
+    // Warmup pass so mmap page faults do not skew the first few cases or keystrokes.
+    engine.set_fuzzy(FuzzyFlags::NONE);
+    for sample in ["zhongguo", "yongrustxieyigeshurufa", "zgrm", "woxihuan"] {
+        let _ = engine.decode_raw(sample, None);
+    }
+
+    // Pass 1: Accuracy + Full-input latency (measured cleanly without prior prefix warm-up bias).
     let mut by_cat: BTreeMap<String, CatStats> = BTreeMap::new();
     let mut latencies_us: Vec<u64> = Vec::with_capacity(suite.cases.len());
-    let mut keystroke_latencies_us: Vec<u64> = Vec::new();
-    let mut failures: Vec<(EvalCase, DecodeResult)> = Vec::new();
+    let mut failures: Vec<(&EvalCase, DecodeResult)> = Vec::new();
 
-    for case in suite.cases {
-        let fuzzy = match case.fuzzy.as_deref() {
-            Some("common") => FuzzyFlags::COMMON,
-            Some("all") => FuzzyFlags::ALL,
-            _ => FuzzyFlags::NONE,
-        };
+    for (case, &fuzzy) in suite.cases.iter().zip(&case_fuzzies) {
         engine.set_fuzzy(fuzzy);
         engine.reset_context();
-
-        // Also benchmark realistic character-by-character typing latency on daily/mixed cases.
-        if matches!(case.category.as_str(), "daily" | "mixed") {
-            for end in 1..=case.input.len() {
-                if case.input.is_char_boundary(end) {
-                    let r = engine.decode_raw(&case.input[..end], None);
-                    keystroke_latencies_us.push(r.elapsed_us);
-                }
-            }
-        }
 
         let res = engine.decode_raw(&case.input, None);
         latencies_us.push(res.elapsed_us);
@@ -93,7 +105,23 @@ pub fn run_eval(engine: &mut Engine, cases_path: &Path, verbose_failures: bool) 
         }
     }
 
+    // Pass 2: Incremental character-by-character typing latency benchmark (separate pass).
+    let mut keystroke_latencies_us: Vec<u64> = Vec::new();
+    for (case, &fuzzy) in suite.cases.iter().zip(&case_fuzzies) {
+        if !matches!(case.category.as_str(), "daily" | "mixed") {
+            continue;
+        }
+        engine.set_fuzzy(fuzzy);
+        for end in 1..=case.input.len() {
+            if case.input.is_char_boundary(end) {
+                let r = engine.decode_raw(&case.input[..end], None);
+                keystroke_latencies_us.push(r.elapsed_us);
+            }
+        }
+    }
+
     engine.set_fuzzy(saved_fuzzy);
+    engine.reset_context();
 
     println!("==================== MEI EVAL REPORT ====================");
     let (mut tot, mut t1, mut t5, mut forb) = (0usize, 0usize, 0usize, 0usize);
@@ -137,18 +165,18 @@ pub fn run_eval(engine: &mut Engine, cases_path: &Path, verbose_failures: bool) 
     println!(
         "  Full-input latency  (n={}): P50={} µs | P95={} µs | P99={} µs | Max={} µs",
         latencies_us.len(),
-        percentile(&latencies_us, 50),
-        percentile(&latencies_us, 95),
-        percentile(&latencies_us, 99),
+        percentile_nearest_rank(&latencies_us, 50),
+        percentile_nearest_rank(&latencies_us, 95),
+        percentile_nearest_rank(&latencies_us, 99),
         latencies_us.last().copied().unwrap_or(0),
     );
     if !keystroke_latencies_us.is_empty() {
         println!(
             "  Keystroke latency   (n={}): P50={} µs | P95={} µs | P99={} µs | Max={} µs",
             keystroke_latencies_us.len(),
-            percentile(&keystroke_latencies_us, 50),
-            percentile(&keystroke_latencies_us, 95),
-            percentile(&keystroke_latencies_us, 99),
+            percentile_nearest_rank(&keystroke_latencies_us, 50),
+            percentile_nearest_rank(&keystroke_latencies_us, 95),
+            percentile_nearest_rank(&keystroke_latencies_us, 99),
             keystroke_latencies_us.last().copied().unwrap_or(0),
         );
     }
@@ -186,10 +214,7 @@ pub fn run_eval(engine: &mut Engine, cases_path: &Path, verbose_failures: bool) 
         }
     }
 
-    // Run stateful user-memory end-to-end checks on a clean scratch memory.
-    run_memory_scenarios(engine);
-
-    Ok(())
+    run_memory_scenarios(engine)
 }
 
 pub fn print_trace(engine: &Engine, input: &str) {
@@ -198,7 +223,7 @@ pub fn print_trace(engine: &Engine, input: &str) {
         "Input: {:?} | {} µs | {} lattice edges",
         input, res.elapsed_us, res.lattice_edges
     );
-    for (i, c) in res.candidates.iter().take(10).enumerate() {
+    for (i, c) in res.candidates.iter().take(12).enumerate() {
         println!(
             "  {:>2}. {:<20} (score={:>6.2}, consumed={}/{}, kind={:?})",
             i + 1,
@@ -231,7 +256,7 @@ pub fn print_trace(engine: &Engine, input: &str) {
     }
 }
 
-fn run_memory_scenarios(engine: &mut Engine) {
+fn run_memory_scenarios(engine: &mut Engine) -> Result<(), Box<dyn std::error::Error>> {
     println!("\n--- User Memory Behavioral Checks ---");
     let orig_mem = std::mem::replace(
         &mut engine.memory,
@@ -239,50 +264,87 @@ fn run_memory_scenarios(engine: &mut Engine) {
     );
     engine.reset_context();
 
+    let mut failed = 0usize;
+
     // 1. OOV English learning via raw Enter commit: "daachorse"
     let mut sess = Session::new(7);
     for c in "daachorse".chars() {
         sess.push_char(c, engine);
     }
-    let committed = sess.commit_raw(engine).unwrap();
-    assert_eq!(committed, "daachorse");
-
-    // Now type mixed Chinese + newly learned OOV English word: "yongdaachorse"
+    let committed = sess.commit_raw(engine).unwrap_or_default();
     let r = engine.decode_raw("yongdaachorse", None);
     let top1 = r.candidates.first().map(|c| c.text.as_str()).unwrap_or("");
-    let ok_en_learn = top1 == "用 daachorse" || top1 == "用daachorse";
-    println!("  [{}] OOV English learn ('yongdaachorse' -> {:?})", if ok_en_learn { "PASS" } else { "FAIL" }, top1);
+    let ok_en_learn = committed == "daachorse" && (top1 == "用 daachorse" || top1 == "用daachorse");
+    if !ok_en_learn {
+        failed += 1;
+    }
+    println!(
+        "  [{}] OOV English learn ('yongdaachorse' -> {:?})",
+        if ok_en_learn { "PASS" } else { "FAIL" },
+        top1
+    );
 
-    // 2. Partial commit -> auto compound creation + jianpin recall.
-    // Type "meishurufa", lock "梅" (or first char) + "输入法", check it gets learned.
+    // 2. Partial commit -> genuine single-segment auto-compound creation + jianpin recall (`sssrf`).
     let mut sess2 = Session::new(7);
     for c in "shuishanshurufa".chars() {
         sess2.push_char(c, engine);
     }
-    // Select prefix "水杉" if present, else commit segments directly via memory.
     let prefix_idx = sess2.candidates().iter().position(|c| c.text == "水杉");
-    if let Some(idx) = prefix_idx {
+    let ok_compound = if let Some(idx) = prefix_idx {
         let partial = sess2.select_global(idx, engine);
-        assert!(partial.is_none(), "expected partial commit");
-        let rest_idx = sess2.candidates().iter().position(|c| c.text == "输入法").unwrap_or(0);
+        let rest_idx = sess2
+            .candidates()
+            .iter()
+            .position(|c| c.text == "输入法")
+            .unwrap_or(0);
         let full = sess2.select_global(rest_idx, engine).unwrap_or_default();
+
         let r_after = engine.decode_raw("shuishanshurufa", None);
-        let top1_after = r_after.candidates.first().map(|c| c.text.as_str()).unwrap_or("");
-        let ok_compound = full == "水杉输入法" && top1_after == "水杉输入法";
+        let top_cand = r_after.candidates.first();
+        let single_seg = top_cand
+            .is_some_and(|c| c.text == "水杉输入法" && c.segments.len() == 1);
+
+        let r_jp = engine.decode_raw("sssrf", None);
+        let jp_recalled = r_jp
+            .candidates
+            .iter()
+            .take(5)
+            .any(|c| c.text == "水杉输入法");
+
+        let ok = partial.is_none() && full == "水杉输入法" && single_seg && jp_recalled;
         println!(
-            "  [{}] Auto compound word ('shuishanshurufa' -> {:?})",
-            if ok_compound { "PASS" } else { "FAIL" },
-            top1_after
+            "  [{}] Auto compound word ('shuishanshurufa' single_seg={}, jianpin 'sssrf' top5={})",
+            if ok { "PASS" } else { "FAIL" },
+            single_seg,
+            jp_recalled,
         );
+        ok
     } else {
         println!("  [FAIL] Auto compound word (prefix '水杉' missing from candidates)");
+        false
+    };
+    if !ok_compound {
+        failed += 1;
     }
 
-    // 3. Tombstone forget: forget current top-1 of "shijie" ("世界") -> disappears from top-1.
-    let before = engine.decode_raw("shijie", None).candidates[0].text.clone();
+    // 3. Tombstone forget: forget current top-1 of "shijie" -> disappears from top-1.
+    let before = engine
+        .decode_raw("shijie", None)
+        .candidates
+        .first()
+        .map(|c| c.text.clone())
+        .unwrap_or_default();
     engine.memory.forget_word(&before);
-    let after = engine.decode_raw("shijie", None).candidates[0].text.clone();
-    let ok_forget = before != after;
+    let after = engine
+        .decode_raw("shijie", None)
+        .candidates
+        .first()
+        .map(|c| c.text.clone())
+        .unwrap_or_default();
+    let ok_forget = !before.is_empty() && before != after;
+    if !ok_forget {
+        failed += 1;
+    }
     println!(
         "  [{}] Tombstone forget ('shijie': {:?} -> {:?})",
         if ok_forget { "PASS" } else { "FAIL" },
@@ -291,12 +353,21 @@ fn run_memory_scenarios(engine: &mut Engine) {
     );
 
     engine.memory = orig_mem;
+    engine.reset_context();
+
+    if failed > 0 {
+        Err(format!("{failed} user-memory behavioral check(s) failed").into())
+    } else {
+        Ok(())
+    }
 }
 
-fn percentile(sorted: &[u64], pct: usize) -> u64 {
+/// Nearest-rank percentile (never under-reports P95/P99).
+fn percentile_nearest_rank(sorted: &[u64], pct: usize) -> u64 {
     if sorted.is_empty() {
         return 0;
     }
-    let idx = ((sorted.len() - 1) * pct) / 100;
+    let rank = (sorted.len() * pct).div_ceil(100);
+    let idx = rank.saturating_sub(1).min(sorted.len() - 1);
     sorted[idx]
 }

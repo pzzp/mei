@@ -7,49 +7,76 @@ use std::fs;
 use std::path::Path;
 
 const PINYIN_TABLE_OFFSET: usize = 0x1540;
-const WORD_SECTION_OFFSET: usize = 0x2628;
+const WORD_SECTION_OFFSET_V44: usize = 0x2628;
+const WORD_SECTION_OFFSET_V45: usize = 0x26C4;
+const MIN_PINYIN_ENTRY_BYTES: usize = 6;
+const MAX_SCEL_SYLLABLES: usize = 64;
 const SCEL_MAGIC_PREFIX: [u8; 4] = [0x40, 0x15, 0x00, 0x00];
 const SCEL_MAGIC_TAIL: [u8; 3] = [0x43, 0x53, 0x01];
-const PINYIN_TABLE_HEADER: [u8; 4] = [0x9D, 0x01, 0x00, 0x00];
 
 /// Parses a complete `.scel` binary buffer into `ZhEntry` items.
 pub fn parse_scel_bytes(bytes: &[u8]) -> Result<(Vec<ZhEntry>, ParseStats), CompileError> {
-    if bytes.len() < WORD_SECTION_OFFSET {
+    if bytes.len() < 8 {
         return Err(CompileError::Parse(format!(
-            "scel file too short: {} bytes (minimum {})",
-            bytes.len(),
-            WORD_SECTION_OFFSET
+            "scel file too short: {} bytes",
+            bytes.len()
         )));
     }
-    if bytes[0..4] != SCEL_MAGIC_PREFIX
-        || (bytes[4] != 0x44 && bytes[4] != 0x45)
-        || bytes[5..8] != SCEL_MAGIC_TAIL
-    {
+    if bytes[0..4] != SCEL_MAGIC_PREFIX || bytes[5..8] != SCEL_MAGIC_TAIL {
         return Err(CompileError::Parse("invalid scel header magic".into()));
     }
-    if bytes[PINYIN_TABLE_OFFSET..PINYIN_TABLE_OFFSET + 4] != PINYIN_TABLE_HEADER {
-        return Err(CompileError::Parse(
-            "invalid scel pinyin table header at 0x1540".into(),
-        ));
+    let word_section_offset = match bytes[4] {
+        0x44 => WORD_SECTION_OFFSET_V44,
+        0x45 => WORD_SECTION_OFFSET_V45,
+        v => {
+            return Err(CompileError::Parse(format!(
+                "unsupported scel format variant: {v:#x}"
+            )));
+        }
+    };
+    if bytes.len() < word_section_offset {
+        return Err(CompileError::Parse(format!(
+            "scel file too short: {} bytes (minimum {word_section_offset:#x})",
+            bytes.len()
+        )));
     }
 
-    // 1. Parse pinyin index table in `0x1544..0x2628`.
-    let mut pinyin_table: HashMap<u16, SyllableId> = HashMap::with_capacity(420);
+    let py_table_count = read_u32_le(bytes, PINYIN_TABLE_OFFSET) as usize;
+    let max_py_entries =
+        (word_section_offset - (PINYIN_TABLE_OFFSET + 4)) / MIN_PINYIN_ENTRY_BYTES;
+    if py_table_count == 0 || py_table_count > max_py_entries {
+        return Err(CompileError::Parse(format!(
+            "invalid scel pinyin table count {py_table_count} at 0x1540"
+        )));
+    }
+
+    // 1. Parse pinyin index table in `0x1544..word_section_offset`.
+    let mut pinyin_table: HashMap<u16, SyllableId> = HashMap::with_capacity(py_table_count);
     let mut pos = PINYIN_TABLE_OFFSET + 4;
-    while pos + 4 <= WORD_SECTION_OFFSET {
+    while let Some(header_end) = pos.checked_add(4)
+        && header_end <= word_section_offset
+    {
         let idx = read_u16_le(bytes, pos);
         let byte_len = read_u16_le(bytes, pos + 2) as usize;
-        pos += 4;
+        pos = header_end;
         if byte_len == 0 {
             break;
         }
-        if !byte_len.is_multiple_of(2) || pos + byte_len > WORD_SECTION_OFFSET {
+        let Some(entry_end) = pos
+            .checked_add(byte_len)
+            .filter(|&end| end <= word_section_offset)
+        else {
             return Err(CompileError::Parse(format!(
-                "scel pinyin entry at offset {pos:#x} has invalid length {byte_len}"
+                "scel pinyin entry at offset {pos:#x} exceeds pinyin section ({byte_len} bytes)"
+            )));
+        };
+        if !byte_len.is_multiple_of(2) {
+            return Err(CompileError::Parse(format!(
+                "scel pinyin entry at offset {pos:#x} has odd length {byte_len}"
             )));
         }
-        let raw_py = decode_utf16le(&bytes[pos..pos + byte_len])?;
-        pos += byte_len;
+        let raw_py = decode_utf16le(&bytes[pos..entry_end])?;
+        pos = entry_end;
 
         let py_lc = raw_py.trim().to_ascii_lowercase();
         if let Some(syl) = lookup_exact(&py_lc) {
@@ -57,77 +84,97 @@ pub fn parse_scel_bytes(bytes: &[u8]) -> Result<(Vec<ZhEntry>, ParseStats), Comp
         }
     }
 
-    // 2. Parse homophone word groups starting at `0x2628`.
+    // 2. Parse homophone word groups starting at `word_section_offset`.
     let mut entries = Vec::new();
     let mut stats = ParseStats::default();
-    let mut pos = WORD_SECTION_OFFSET;
+    let mut pos = word_section_offset;
 
-    while pos + 4 <= bytes.len() {
+    while let Some(group_hdr_end) = pos.checked_add(4)
+        && group_hdr_end <= bytes.len()
+    {
         let same_count = read_u16_le(bytes, pos) as usize;
         let py_byte_len = read_u16_le(bytes, pos + 2) as usize;
-        pos += 4;
+        pos = group_hdr_end;
 
         if same_count == 0 && py_byte_len == 0 {
             break;
         }
-        if !py_byte_len.is_multiple_of(2) || pos + py_byte_len > bytes.len() {
+        let Some(py_end) = pos.checked_add(py_byte_len).filter(|&end| end <= bytes.len()) else {
             return Err(CompileError::Parse(format!(
-                "scel pinyin index list at offset {pos:#x} truncated or unaligned"
+                "scel pinyin index list at offset {pos:#x} truncated"
+            )));
+        };
+        if !py_byte_len.is_multiple_of(2) {
+            return Err(CompileError::Parse(format!(
+                "scel pinyin index list at offset {pos:#x} unaligned ({py_byte_len} bytes)"
             )));
         }
 
         let py_count = py_byte_len / 2;
-        let mut syllables = if py_count > 0 {
-            Some(Vec::with_capacity(py_count))
+        let syllables = if py_count > 0 && py_count <= MAX_SCEL_SYLLABLES {
+            let mut seq = Vec::with_capacity(py_count);
+            for &chunk in bytes[pos..py_end].as_chunks::<2>().0 {
+                let py_idx = u16::from_le_bytes(chunk);
+                let Some(&syl) = pinyin_table.get(&py_idx) else {
+                    seq.clear();
+                    break;
+                };
+                seq.push(syl);
+            }
+            (seq.len() == py_count).then_some(seq)
         } else {
             None
         };
-        for i in 0..py_count {
-            let py_idx = read_u16_le(bytes, pos + i * 2);
-            if let Some(ref mut seq) = syllables {
-                if let Some(&syl) = pinyin_table.get(&py_idx) {
-                    seq.push(syl);
-                } else {
-                    syllables = None;
-                }
-            }
-        }
-        pos += py_byte_len;
+        pos = py_end;
 
         for _ in 0..same_count {
-            if pos + 2 > bytes.len() {
+            let Some(wlen_end) = pos.checked_add(2).filter(|&end| end <= bytes.len()) else {
                 return Err(CompileError::Parse(format!(
                     "scel word length truncated at offset {pos:#x}"
                 )));
-            }
+            };
             let word_byte_len = read_u16_le(bytes, pos) as usize;
-            pos += 2;
-            if !word_byte_len.is_multiple_of(2) || pos + word_byte_len > bytes.len() {
+            pos = wlen_end;
+
+            let Some(word_end) = pos
+                .checked_add(word_byte_len)
+                .filter(|&end| end <= bytes.len())
+            else {
                 return Err(CompileError::Parse(format!(
                     "scel word payload truncated at offset {pos:#x}"
                 )));
+            };
+            if !word_byte_len.is_multiple_of(2) {
+                return Err(CompileError::Parse(format!(
+                    "scel word payload at offset {pos:#x} unaligned ({word_byte_len} bytes)"
+                )));
             }
-            let word = decode_utf16le(&bytes[pos..pos + word_byte_len])?;
-            pos += word_byte_len;
+            let word = if syllables.is_some() {
+                decode_utf16le(&bytes[pos..word_end])?
+            } else {
+                String::new()
+            };
+            pos = word_end;
 
-            if pos + 2 > bytes.len() {
+            let Some(elen_end) = pos.checked_add(2).filter(|&end| end <= bytes.len()) else {
                 return Err(CompileError::Parse(format!(
                     "scel extension length truncated at offset {pos:#x}"
                 )));
-            }
+            };
             let ext_len = read_u16_le(bytes, pos) as usize;
-            pos += 2;
-            if pos + ext_len > bytes.len() {
+            pos = elen_end;
+
+            let Some(ext_end) = pos.checked_add(ext_len).filter(|&end| end <= bytes.len()) else {
                 return Err(CompileError::Parse(format!(
                     "scel extension payload truncated at offset {pos:#x}"
                 )));
-            }
+            };
             let weight = if ext_len >= 2 {
                 read_u16_le(bytes, pos) as f64
             } else {
                 1.0
             };
-            pos += ext_len;
+            pos = ext_end;
 
             if let Some(ref syls) = syllables
                 && !word.is_empty()
@@ -158,6 +205,11 @@ fn read_u16_le(bytes: &[u8], off: usize) -> u16 {
     u16::from_le_bytes([bytes[off], bytes[off + 1]])
 }
 
+#[inline]
+fn read_u32_le(bytes: &[u8], off: usize) -> u32 {
+    u32::from_le_bytes([bytes[off], bytes[off + 1], bytes[off + 2], bytes[off + 3]])
+}
+
 fn decode_utf16le(bytes: &[u8]) -> Result<String, CompileError> {
     let (chunks, _) = bytes.as_chunks::<2>();
     let units = chunks.iter().map(|&c| u16::from_le_bytes(c));
@@ -186,11 +238,19 @@ mod tests {
     type ScelGroup<'a> = (&'a [u16], &'a [(&'a str, Option<u16>)]);
 
     fn build_synthetic_scel(variant: u8, pinyin: &[(u16, &str)], groups: &[ScelGroup<'_>]) -> Vec<u8> {
-        let mut buf = vec![0u8; WORD_SECTION_OFFSET];
+        let word_section_offset = if variant == 0x45 {
+            WORD_SECTION_OFFSET_V45
+        } else {
+            WORD_SECTION_OFFSET_V44
+        };
+        let py_table_count: u32 = if variant == 0x45 { 439 } else { 413 };
+
+        let mut buf = vec![0u8; word_section_offset];
         buf[0..4].copy_from_slice(&SCEL_MAGIC_PREFIX);
         buf[4] = variant;
         buf[5..8].copy_from_slice(&SCEL_MAGIC_TAIL);
-        buf[PINYIN_TABLE_OFFSET..PINYIN_TABLE_OFFSET + 4].copy_from_slice(&PINYIN_TABLE_HEADER);
+        buf[PINYIN_TABLE_OFFSET..PINYIN_TABLE_OFFSET + 4]
+            .copy_from_slice(&py_table_count.to_le_bytes());
 
         let mut pos = PINYIN_TABLE_OFFSET + 4;
         for &(idx, py) in pinyin {
@@ -264,13 +324,131 @@ mod tests {
 
     #[test]
     fn accepts_0x45_variant_and_rejects_bad_magic() {
-        let scel = build_synthetic_scel(0x45, &[(0, "ce"), (1, "shi")], &[(&[0, 1], &[("测试", Some(7))])]);
-        let (entries, _) = parse_scel_bytes(&scel).unwrap();
-        assert_eq!(entries.len(), 1);
-        assert_eq!(entries[0].word, "测试");
+        // Fill 0x1544..0x2628 so the 26 extra single-letter entries sit at real 0x2628..0x26C4
+        // and the word section begins strictly at 0x26C4.
+        let filler = "x".repeat((WORD_SECTION_OFFSET_V44 - (PINYIN_TABLE_OFFSET + 4) - 8 - 10 - 4) / 2);
+        let mut pinyin: Vec<(u16, String)> = vec![
+            (0, "ce".into()),
+            (1, "shi".into()),
+            (2, filler),
+        ];
+        for (i, ch) in ('a'..='z').enumerate() {
+            pinyin.push((413 + i as u16, ch.to_string()));
+        }
+        let py_refs: Vec<(u16, &str)> = pinyin.iter().map(|(id, s)| (*id, s.as_str())).collect();
 
-        let mut bad = scel;
-        bad[0] = 0x00;
-        assert!(matches!(parse_scel_bytes(&bad), Err(CompileError::Parse(_))));
+        let scel = build_synthetic_scel(
+            0x45,
+            &py_refs,
+            &[
+                (&[0, 1], &[("测试", Some(7))]),
+                (&[413], &[("啊", Some(5))]),
+            ],
+        );
+        let (entries, stats) = parse_scel_bytes(&scel).unwrap();
+        assert_eq!(stats.entries, 2);
+        assert_eq!(entries[0].word, "测试");
+        assert_eq!(
+            entries[0].syllables,
+            vec![lookup_exact("ce").unwrap(), lookup_exact("shi").unwrap()]
+        );
+        assert_eq!(entries[1].word, "啊");
+        assert_eq!(entries[1].syllables, vec![lookup_exact("a").unwrap()]);
+
+        // A 0x45 file truncated to the 0x44 word-section offset (0x2628) must fail.
+        assert!(matches!(
+            parse_scel_bytes(&scel[..WORD_SECTION_OFFSET_V44]),
+            Err(CompileError::Parse(_))
+        ));
+
+        let mut bad_magic = scel.clone();
+        bad_magic[0] = 0x00;
+        assert!(matches!(
+            parse_scel_bytes(&bad_magic),
+            Err(CompileError::Parse(_))
+        ));
+
+        let mut bad_variant = scel;
+        bad_variant[4] = 0x46;
+        assert!(matches!(
+            parse_scel_bytes(&bad_variant),
+            Err(CompileError::Parse(_))
+        ));
+    }
+
+    #[test]
+    fn rejects_truncated_and_malformed_scel() {
+        assert!(matches!(
+            parse_scel_bytes(&[0u8; 4]),
+            Err(CompileError::Parse(_))
+        ));
+
+        let valid = build_synthetic_scel(
+            0x44,
+            &[(0, "zhong"), (1, "guo")],
+            &[(&[0, 1], &[("中国", Some(10))])],
+        );
+
+        // Zero and absurdly large pinyin table counts at 0x1540.
+        let mut zero_count = valid.clone();
+        zero_count[PINYIN_TABLE_OFFSET..PINYIN_TABLE_OFFSET + 4].copy_from_slice(&0u32.to_le_bytes());
+        assert!(matches!(
+            parse_scel_bytes(&zero_count),
+            Err(CompileError::Parse(_))
+        ));
+
+        let mut huge_count = valid.clone();
+        huge_count[PINYIN_TABLE_OFFSET..PINYIN_TABLE_OFFSET + 4]
+            .copy_from_slice(&u32::MAX.to_le_bytes());
+        assert!(matches!(
+            parse_scel_bytes(&huge_count),
+            Err(CompileError::Parse(_))
+        ));
+
+        // Pinyin table entry claiming length past word_section_offset.
+        let mut bad_py_len = valid.clone();
+        bad_py_len[PINYIN_TABLE_OFFSET + 6..PINYIN_TABLE_OFFSET + 8]
+            .copy_from_slice(&0xFFFEu16.to_le_bytes());
+        assert!(matches!(
+            parse_scel_bytes(&bad_py_len),
+            Err(CompileError::Parse(_))
+        ));
+
+        // Truncated inside word group (missing extension payload bytes).
+        assert!(matches!(
+            parse_scel_bytes(&valid[..valid.len() - 3]),
+            Err(CompileError::Parse(_))
+        ));
+        // Truncated inside word payload.
+        assert!(matches!(
+            parse_scel_bytes(&valid[..WORD_SECTION_OFFSET_V44 + 11]),
+            Err(CompileError::Parse(_))
+        ));
+        // Odd py_byte_len in word group.
+        let mut odd_py = valid;
+        odd_py[WORD_SECTION_OFFSET_V44 + 2..WORD_SECTION_OFFSET_V44 + 4]
+            .copy_from_slice(&3u16.to_le_bytes());
+        assert!(matches!(
+            parse_scel_bytes(&odd_py),
+            Err(CompileError::Parse(_))
+        ));
+    }
+
+    #[test]
+    fn skips_oversized_syllable_group_and_continues() {
+        let too_many = vec![0u16; MAX_SCEL_SYLLABLES + 1];
+        let scel = build_synthetic_scel(
+            0x44,
+            &[(0, "zhong"), (1, "guo")],
+            &[
+                (&too_many, &[("超长拼音词一", Some(10)), ("超长拼音词二", Some(20))]),
+                (&[0, 1], &[("中国", Some(99))]),
+            ],
+        );
+
+        let (entries, stats) = parse_scel_bytes(&scel).unwrap();
+        assert_eq!(stats.skipped, 2);
+        assert_eq!(stats.entries, 1);
+        assert_eq!(entries[0].word, "中国");
     }
 }

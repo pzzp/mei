@@ -15,9 +15,6 @@ pub struct EnBuildOptions {
     pub base_ln: f32,
     /// Per-character length penalty applied beyond 4 characters (default `0.15`).
     pub len_penalty_per_char: f32,
-    /// Optional external natural-log probability overrides (e.g. from ARPA unigrams or
-    /// an English word frequency table), checked by exact word first then lowercase code.
-    pub ln_overrides: HashMap<String, f32>,
 }
 
 impl Default for EnBuildOptions {
@@ -25,7 +22,6 @@ impl Default for EnBuildOptions {
         Self {
             base_ln: -9.5,
             len_penalty_per_char: 0.15,
-            ln_overrides: HashMap::new(),
         }
     }
 }
@@ -267,29 +263,14 @@ pub fn write_en_dict<P: AsRef<Path>>(
 }
 
 fn score_en_entry(entry: &KeyedEnEntry, opts: &EnBuildOptions) -> f32 {
-    if let Some(&override_ln) = opts.ln_overrides.get(&entry.word) {
-        return override_ln.clamp(-18.0, -2.5);
-    }
-    if let Some(&override_ln) = opts.ln_overrides.get(&entry.code_lower) {
-        let tie = if entry.weight > 1.0 {
-            (0.05 * entry.weight.ln() as f32).min(0.25)
-        } else {
-            0.0
-        };
-        return (override_ln + tie).clamp(-18.0, -2.5);
-    }
-
+    debug_assert!(entry.weight.is_finite() && entry.weight >= 0.0);
     let len = entry.bits.len();
     let len_adj = if len <= 2 {
         -0.5
     } else {
         -opts.len_penalty_per_char * len.saturating_sub(4) as f32
     };
-    let weight_adj = if entry.weight > 0.0 {
-        0.4 * entry.weight.ln() as f32
-    } else {
-        -1.0
-    };
+    let weight_adj = (0.4 * ((entry.weight + 1.0) * 0.5).ln()) as f32;
     // Slight preference when `word` matches `code` directly rather than expanding an alias.
     let alias_adj = if entry.word.eq_ignore_ascii_case(&entry.code_lower) {
         0.0
@@ -327,10 +308,7 @@ mod tests {
             en("&nbsp;", "&nbsp;", 1.0), // unsupported '&' and ';' -> filtered
         ];
 
-        let mut opts = EnBuildOptions::default();
-        opts.ln_overrides.insert("C++".into(), -6.2);
-
-        let (bytes, stats) = build_en_dict(entries, &opts).unwrap();
+        let (bytes, stats) = build_en_dict(entries, &EnBuildOptions::default()).unwrap();
         assert_eq!(stats.skipped_entries, 1);
         assert_eq!(stats.unique_entries, 9);
 
@@ -340,7 +318,7 @@ mod tests {
         let cpp: Vec<(&str, f32)> = dict.lookup_exact(b"c++", 5).collect();
         assert_eq!(cpp.len(), 1);
         assert_eq!(cpp[0].0, "C++");
-        assert!((cpp[0].1 - (-6.2)).abs() < 0.01);
+        assert!((-18.0..=-2.5).contains(&cpp[0].1));
 
         let utf8: Vec<&str> = dict.lookup_exact(b"utf-8", 5).map(|(w, _)| w).collect();
         assert_eq!(utf8, vec!["UTF-8"]);
@@ -359,11 +337,41 @@ mod tests {
         let completions: Vec<&str> = dict
             .lookup_prefix(b"hel", 5, 10)
             .into_iter()
-            .map(|(w, _)| w)
+            .map(|hit| hit.0)
             .collect();
         assert!(completions.contains(&"help"));
         assert!(completions.contains(&"hello"));
         assert!(completions.contains(&"helloworld"));
+    }
+
+    #[test]
+    fn en_score_is_strictly_monotonic_across_small_and_large_weights() {
+        let cases = [
+            ("waaa", 0.0),
+            ("wbbb", 0.01),
+            ("wccc", 0.05),
+            ("wddd", 0.08),
+            ("weee", 0.5),
+            ("wfff", 1.0),
+            ("wggg", 10.0),
+        ];
+        let entries: Vec<EnEntry> = cases.iter().map(|&(w, wt)| en(w, w, wt)).collect();
+        let opts = EnBuildOptions::default();
+        let (bytes, _) = build_en_dict(entries, &opts).unwrap();
+        let dict = EnDict::from_bytes(&bytes).unwrap();
+
+        let scores: Vec<f32> = cases
+            .iter()
+            .map(|&(w, _)| dict.lookup_exact(w.as_bytes(), 1).next().unwrap().1)
+            .collect();
+        for pair in scores.windows(2) {
+            assert!(
+                pair[0] < pair[1],
+                "expected strictly increasing scores across weights, got {scores:?}"
+            );
+        }
+        // Default weight 1.0 aligns with `opts.base_ln`.
+        assert!((scores[5] - opts.base_ln).abs() < 0.002);
     }
 
     #[test]

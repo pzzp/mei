@@ -4,9 +4,12 @@
 use crate::format::hash_word;
 use crate::syllable::{pack_syllable_initials, parse_pinyin_sequence, SyllableId};
 use std::collections::{BTreeMap, HashMap, HashSet};
+use std::ffi::{OsStr, OsString};
 use std::fs::{File, OpenOptions};
 use std::io::{self, BufRead, BufReader, BufWriter, Write};
+use std::ops::Bound;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 
 #[derive(Debug, Clone)]
 pub struct MemoryConfig {
@@ -176,7 +179,6 @@ impl UserMemory {
         if self.zh_unigrams.is_empty() {
             return false;
         }
-        use std::ops::Bound;
         self.zh_unigrams
             .range::<[SyllableId], _>((Bound::Included(prefix), Bound::Unbounded))
             .next()
@@ -255,7 +257,10 @@ impl UserMemory {
     /// Prefix English user lookup (excluding exact matches).
     pub fn lookup_en_prefix(&self, prefix_lower: &str, limit: usize) -> Vec<(&str, f32)> {
         let mut out = Vec::new();
-        for (k, entries) in self.en_unigrams.range(prefix_lower.to_string()..) {
+        for (k, entries) in self
+            .en_unigrams
+            .range::<str, _>((Bound::Included(prefix_lower), Bound::Unbounded))
+        {
             if !k.starts_with(prefix_lower) {
                 break;
             }
@@ -335,7 +340,7 @@ impl UserMemory {
             if seg.word.is_empty() {
                 continue;
             }
-            self.clear_tombstone(&seg.word);
+            let cleared_tombstone = self.clear_tombstone(&seg.word);
             match seg.lang {
                 Lang::Zh if !seg.syllables.is_empty() => {
                     self.bump_zh(&seg.syllables, &seg.word, 1.0, tick);
@@ -353,7 +358,11 @@ impl UserMemory {
                         escape_tsv(&seg.word)
                     ));
                 }
-                Lang::Zh => {}
+                Lang::Zh => {
+                    if cleared_tombstone {
+                        wal_lines.push(format!("C\t{tick}\t{}", escape_tsv(&seg.word)));
+                    }
+                }
             }
 
             if let Some(prev) = prev_text {
@@ -370,7 +379,9 @@ impl UserMemory {
         // Auto compound word creation when all segments are Chinese and total <= 8 chars.
         if auto_create_compound
             && segments.len() >= 2
-            && segments.iter().all(|s| !s.syllables.is_empty())
+            && segments
+                .iter()
+                .all(|s| s.lang == Lang::Zh && !s.syllables.is_empty())
         {
             let total_syls: usize = segments.iter().map(|s| s.syllables.len()).sum();
             if (2..=8).contains(&total_syls) {
@@ -434,10 +445,13 @@ impl UserMemory {
         self.bigrams.retain(|&(h1, h2), _| h1 != h && h2 != h);
     }
 
-    fn clear_tombstone(&mut self, word: &str) {
+    fn clear_tombstone(&mut self, word: &str) -> bool {
         let h = hash_word(word);
         if self.tombstones.remove(&h) {
             self.tombstone_words.remove(word);
+            true
+        } else {
+            false
         }
     }
 
@@ -511,13 +525,20 @@ impl UserMemory {
         let Some(ref path) = self.wal_path else {
             return;
         };
-        if let Some(parent) = path.parent() {
+        if let Some(parent) = path.parent()
+            && !parent.as_os_str().is_empty()
+        {
             let _ = std::fs::create_dir_all(parent);
         }
-        if let Ok(mut file) = OpenOptions::new().create(true).append(true).open(path) {
-            for line in lines {
-                let _ = writeln!(file, "{line}");
-            }
+        let total_len: usize = lines.iter().map(|l| l.len() + 1).sum();
+        let mut payload = String::with_capacity(total_len);
+        for line in lines {
+            payload.push_str(line);
+            payload.push('\n');
+        }
+        if let Ok(mut file) = OpenOptions::new().create(true).append(true).open(path)
+            && file.write_all(payload.as_bytes()).is_ok()
+        {
             self.wal_ops += lines.len();
         }
         if self.wal_ops >= self.cfg.compact_after_ops {
@@ -582,46 +603,61 @@ impl UserMemory {
         {
             std::fs::create_dir_all(parent)?;
         }
-        let tmp_path = path.with_extension("wal.tmp");
-        let file = File::create(&tmp_path)?;
-        let mut w = BufWriter::new(file);
-        writeln!(w, "S\t{now}")?;
+        static TMP_COUNTER: AtomicU64 = AtomicU64::new(0);
+        let seq = TMP_COUNTER.fetch_add(1, Ordering::Relaxed);
+        let mut tmp_name = path
+            .file_name()
+            .map(OsStr::to_os_string)
+            .unwrap_or_else(|| OsString::from("user.wal"));
+        tmp_name.push(format!(".{}.{seq}.tmp", std::process::id()));
+        let tmp_path = path.with_file_name(tmp_name);
 
-        for (syls, entries) in &self.zh_unigrams {
-            let py = join_syllables(syls);
-            for e in entries {
-                writeln!(w, "U\t{now}\tZ\t{py}\t{}\t{:.4}", escape_tsv(&e.word), e.score)?;
+        let write_result = (|| -> io::Result<()> {
+            let file = File::create(&tmp_path)?;
+            let mut w = BufWriter::new(file);
+            writeln!(w, "S\t{now}")?;
+
+            for (syls, entries) in &self.zh_unigrams {
+                let py = join_syllables(syls);
+                for e in entries {
+                    writeln!(w, "U\t{now}\tZ\t{py}\t{}\t{:.4}", escape_tsv(&e.word), e.score)?;
+                }
             }
-        }
-        for (key, entries) in &self.en_unigrams {
-            for e in entries {
+            for (key, entries) in &self.en_unigrams {
+                for e in entries {
+                    writeln!(
+                        w,
+                        "U\t{now}\tE\t{}\t{}\t{:.4}",
+                        escape_tsv(key),
+                        escape_tsv(&e.word),
+                        e.score
+                    )?;
+                }
+            }
+            for (prev, curr, e) in self.bigrams.values() {
                 writeln!(
                     w,
-                    "U\t{now}\tE\t{}\t{}\t{:.4}",
-                    escape_tsv(key),
-                    escape_tsv(&e.word),
+                    "B\t{now}\t{}\t{}\t{:.4}",
+                    escape_tsv(prev),
+                    escape_tsv(curr),
                     e.score
                 )?;
             }
+            for word in &self.tombstone_words {
+                writeln!(w, "D\t{now}\t{}", escape_tsv(word))?;
+            }
+            w.into_inner().map_err(io::Error::from)?.sync_all()?;
+            Ok(())
+        })();
+
+        if let Err(e) = write_result {
+            let _ = std::fs::remove_file(&tmp_path);
+            return Err(e);
         }
-        for (prev, curr, e) in self.bigrams.values() {
-            writeln!(
-                w,
-                "B\t{now}\t{}\t{}\t{:.4}",
-                escape_tsv(prev),
-                escape_tsv(curr),
-                e.score
-            )?;
-        }
-        for word in &self.tombstone_words {
-            writeln!(w, "D\t{now}\t{}", escape_tsv(word))?;
-        }
-        w.flush()?;
-        drop(w);
-        if std::fs::rename(&tmp_path, path).is_err() {
-            // Windows does not atomically replace an existing file via `rename`.
-            let _ = std::fs::remove_file(path);
-            std::fs::rename(&tmp_path, path)?;
+
+        if let Err(e) = replace_wal_file(&tmp_path, path) {
+            let _ = std::fs::remove_file(&tmp_path);
+            return Err(e);
         }
         self.wal_ops = 0;
         Ok(())
@@ -629,12 +665,23 @@ impl UserMemory {
 
     fn replay_wal(&mut self, path: &Path) -> io::Result<()> {
         let file = File::open(path)?;
-        let reader = BufReader::new(file);
-        for line in reader.lines() {
-            let line = line?;
-            if line.is_empty() {
+        let mut reader = BufReader::new(file);
+        let mut buf = Vec::new();
+        loop {
+            buf.clear();
+            let n = reader.read_until(b'\n', &mut buf)?;
+            if n == 0 {
+                break;
+            }
+            while matches!(buf.last(), Some(b'\n' | b'\r')) {
+                buf.pop();
+            }
+            if buf.is_empty() {
                 continue;
             }
+            let Ok(line) = std::str::from_utf8(&buf) else {
+                continue;
+            };
             let parts: Vec<&str> = line.split('\t').collect();
             match parts.as_slice() {
                 ["S", tick_s] => {
@@ -650,11 +697,13 @@ impl UserMemory {
                     ) && delta.is_finite()
                         && delta > 0.0
                     {
-                        self.now_tick = self.now_tick.max(tick);
                         let word = unescape_tsv(word);
-                        self.clear_tombstone(&word);
-                        self.bump_zh(&syls, &word, delta, tick);
-                        self.wal_ops += 1;
+                        if !word.is_empty() {
+                            self.now_tick = self.now_tick.max(tick);
+                            self.clear_tombstone(&word);
+                            self.bump_zh(&syls, &word, delta, tick);
+                            self.wal_ops += 1;
+                        }
                     }
                 }
                 ["U", tick_s, "E", _key, word, delta_s] => {
@@ -662,11 +711,13 @@ impl UserMemory {
                         && delta.is_finite()
                         && delta > 0.0
                     {
-                        self.now_tick = self.now_tick.max(tick);
                         let word = unescape_tsv(word);
-                        self.clear_tombstone(&word);
-                        self.bump_en(&word, delta, tick);
-                        self.wal_ops += 1;
+                        if !word.is_empty() {
+                            self.now_tick = self.now_tick.max(tick);
+                            self.clear_tombstone(&word);
+                            self.bump_en(&word, delta, tick);
+                            self.wal_ops += 1;
+                        }
                     }
                 }
                 ["B", tick_s, prev, curr, delta_s] => {
@@ -674,17 +725,33 @@ impl UserMemory {
                         && delta.is_finite()
                         && delta > 0.0
                     {
-                        self.now_tick = self.now_tick.max(tick);
-                        self.bump_bigram(&unescape_tsv(prev), &unescape_tsv(curr), delta, tick);
-                        self.wal_ops += 1;
+                        let prev = unescape_tsv(prev);
+                        let curr = unescape_tsv(curr);
+                        if !prev.is_empty() && !curr.is_empty() {
+                            self.now_tick = self.now_tick.max(tick);
+                            self.bump_bigram(&prev, &curr, delta, tick);
+                            self.wal_ops += 1;
+                        }
                     }
                 }
                 ["D", tick_s, word] => {
                     if let Ok(tick) = tick_s.parse::<u64>() {
-                        self.now_tick = self.now_tick.max(tick);
                         let word = unescape_tsv(word);
-                        self.apply_forget(&word);
-                        self.wal_ops += 1;
+                        if !word.is_empty() {
+                            self.now_tick = self.now_tick.max(tick);
+                            self.apply_forget(&word);
+                            self.wal_ops += 1;
+                        }
+                    }
+                }
+                ["C", tick_s, word] => {
+                    if let Ok(tick) = tick_s.parse::<u64>() {
+                        let word = unescape_tsv(word);
+                        if !word.is_empty() {
+                            self.now_tick = self.now_tick.max(tick);
+                            self.clear_tombstone(&word);
+                            self.wal_ops += 1;
+                        }
                     }
                 }
                 _ => {}
@@ -692,6 +759,35 @@ impl UserMemory {
         }
         Ok(())
     }
+}
+
+#[cfg(not(windows))]
+fn replace_wal_file(tmp_path: &Path, target: &Path) -> io::Result<()> {
+    std::fs::rename(tmp_path, target)
+}
+
+#[cfg(windows)]
+fn replace_wal_file(tmp_path: &Path, target: &Path) -> io::Result<()> {
+    // Isolated Windows compromise: `std::fs::rename` does not overwrite an existing
+    // destination file, so move `target` aside to a unique backup first and restore it
+    // on failure rather than deleting user WAL data unconditionally. Removable if a
+    // direct Win32 `ReplaceFileW` call is ever introduced.
+    if !target.exists() {
+        return std::fs::rename(tmp_path, target);
+    }
+    let mut bak_name = tmp_path
+        .file_name()
+        .map(OsStr::to_os_string)
+        .unwrap_or_else(|| OsString::from("user.wal"));
+    bak_name.push(".bak");
+    let bak_path = target.with_file_name(bak_name);
+    std::fs::rename(target, &bak_path)?;
+    if let Err(e) = std::fs::rename(tmp_path, target) {
+        let _ = std::fs::rename(&bak_path, target);
+        return Err(e);
+    }
+    let _ = std::fs::remove_file(&bak_path);
+    Ok(())
 }
 
 fn join_syllables(syls: &[SyllableId]) -> String {

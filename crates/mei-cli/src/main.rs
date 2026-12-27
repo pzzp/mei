@@ -216,7 +216,6 @@ fn cmd_build(
             t_entries,
             &ZhBuildOptions {
                 is_extension: true,
-                ext_ln_range: (-16.0, -14.8),
                 ..Default::default()
             },
         )?;
@@ -251,12 +250,13 @@ fn cmd_build(
         let (es, _) = load_cn_en_txt(&cn_en)?;
         en_entries.extend(es);
     }
-    // Ensure high-frequency tech/common words have crisp canonical casing & clean weights.
-    for &(word, weight) in COMMON_TECH_EN_WORDS {
+    // Supplement only modern tech terms absent from rime-ice `en_dicts/` at standard weight (1.0),
+    // with no privileged weight boosts that would override Chinese single syllables (e.g. tui/gui/go).
+    for &word in SUPPLEMENTAL_EN_WORDS {
         en_entries.push(EnEntry {
             word: word.to_string(),
             code: word.to_ascii_lowercase(),
-            weight,
+            weight: 1.0,
         });
     }
     let en_out = out_dir.join("en_sys.meidict");
@@ -280,9 +280,10 @@ fn cmd_build(
             &LmBuildOptions { min_bigram_ln },
         )?;
         println!(
-            "[zh_lm]  {} unigrams, {} bigrams (pruned {}, collisions {}), {:.2} MB in {:.2}s",
+            "[zh_lm]  {} unigrams, {} bigrams (skipped {}, pruned {}, collisions {}), {:.2} MB in {:.2}s",
             lm_stats.unigram_count,
             lm_stats.bigram_count,
+            lm_stats.skipped_bigrams,
             lm_stats.pruned_bigrams,
             lm_stats.hash_collisions,
             lm_stats.image_bytes as f64 / (1024.0 * 1024.0),
@@ -320,6 +321,21 @@ fn cmd_import(
         }
         _ => load_tsv(input)?,
     };
+
+    if entries.is_empty() {
+        return Err(format!(
+            "no valid Chinese dictionary entries parsed from {} (skipped {}); check file format or pass --chars for unannotated YAML",
+            input.display(),
+            parse_stats.skipped
+        )
+        .into());
+    }
+
+    if let Some(parent) = output.parent()
+        && !parent.as_os_str().is_empty()
+    {
+        std::fs::create_dir_all(parent)?;
+    }
 
     let build_opts = ZhBuildOptions {
         is_extension: true,
@@ -366,11 +382,10 @@ fn load_engine(
 
     let mut engine = Engine::new(sys_zh, en, lm, memory, DecoderConfig::default());
     for p in ext_paths {
-        let name = p
-            .file_stem()
-            .and_then(|s| s.to_str())
-            .unwrap_or("ext")
-            .to_string();
+        let name = p.to_string_lossy().into_owned();
+        if engine.ext_dict_names().iter().any(|existing| existing == &name) {
+            return Err(format!("duplicate extension dictionary specified: {name}").into());
+        }
         let dict = ZhDict::open(p)?;
         engine.mount_ext_dict(name, dict);
     }
@@ -385,34 +400,6 @@ fn load_engine(
     Ok(engine)
 }
 
-/// High-frequency developer/modern English words whose canonical casing or inclusion
-/// guarantees clean mixed ZH-EN typing even when absent from general English wordlists.
-const COMMON_TECH_EN_WORDS: &[(&str, f64)] = &[
-    ("Rust", 20.0),
-    ("VSCode", 20.0),
-    ("GitHub", 20.0),
-    ("Python", 20.0),
-    ("Docker", 20.0),
-    ("Linux", 20.0),
-    ("Windows", 20.0),
-    ("macOS", 20.0),
-    ("API", 20.0),
-    ("bug", 20.0),
-    ("git", 20.0),
-    ("Go", 15.0),
-    ("C++", 20.0),
-    ("UTF-8", 20.0),
-    ("TypeScript", 20.0),
-    ("JavaScript", 20.0),
-    ("Kubernetes", 15.0),
-    ("SQL", 15.0),
-    ("JSON", 15.0),
-    ("HTTP", 15.0),
-    ("AI", 15.0),
-    ("LLM", 15.0),
-    ("CLI", 15.0),
-    ("TUI", 15.0),
-    ("GUI", 15.0),
-    ("TSF", 15.0),
-    ("IME", 15.0),
-];
+/// Small set of modern developer terms missing from rime-ice `en_dicts/`,
+/// inserted at standard weight (`1.0`) without overriding Chinese single syllables.
+const SUPPLEMENTAL_EN_WORDS: &[&str] = &["VSCode", "TUI", "TSF"];

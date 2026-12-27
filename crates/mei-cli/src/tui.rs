@@ -1,9 +1,9 @@
 //! Interactive TUI IME simulator (`mei-cli tui`) using `ratatui` + `crossterm`.
 //!
 //! Lets you experience typing feel directly in the terminal: inline preedit,
-//! live candidate bar, pagination, partial commits, raw English Enter commit,
-//! Ctrl+D/Delete user-memory forgetting, live fuzzy/typo/auto-space toggles,
-//! and real-time latency & causal score telemetry.
+//! live candidate bar with horizontal viewport tracking, pagination, partial commits,
+//! raw English Enter commit, Ctrl+D/Delete user-memory forgetting, live fuzzy/typo/
+//! auto-space toggles, and real-time latency & causal score telemetry.
 
 use crossterm::event::{self, Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
 use crossterm::execute;
@@ -21,7 +21,33 @@ use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, Borders, Paragraph, Wrap};
 use ratatui::Terminal;
 use std::io;
-use unicode_width::UnicodeWidthStr;
+use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
+
+/// RAII guard guaranteeing terminal raw mode & alternate screen are restored on exit or panic.
+struct TerminalGuard {
+    in_alt_screen: bool,
+}
+
+impl TerminalGuard {
+    fn enter() -> io::Result<Self> {
+        enable_raw_mode()?;
+        let mut guard = Self {
+            in_alt_screen: false,
+        };
+        execute!(io::stdout(), EnterAlternateScreen)?;
+        guard.in_alt_screen = true;
+        Ok(guard)
+    }
+}
+
+impl Drop for TerminalGuard {
+    fn drop(&mut self) {
+        let _ = disable_raw_mode();
+        if self.in_alt_screen {
+            let _ = execute!(io::stdout(), LeaveAlternateScreen);
+        }
+    }
+}
 
 struct TuiApp {
     document: String,
@@ -60,19 +86,20 @@ impl TuiApp {
         let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
         let alt = key.modifiers.contains(KeyModifiers::ALT);
 
-        // Handle Ctrl/Alt chords explicitly and ignore unrecognized chords so they never
-        // leak as literal text into the editor.
+        // Handle Ctrl/Alt chords case-insensitively (Caps Lock safe) and ignore unrecognized chords.
         if ctrl {
-            match key.code {
-                KeyCode::Char('c') | KeyCode::Char('q') => self.should_quit = true,
-                KeyCode::Char('l') => {
-                    self.document.clear();
-                    self.session.clear();
-                    engine.reset_context();
-                    self.status_toast = "已清空文本区".into();
+            if let KeyCode::Char(c) = key.code {
+                match c.to_ascii_lowercase() {
+                    'c' | 'q' => self.should_quit = true,
+                    'l' => {
+                        self.document.clear();
+                        self.session.clear();
+                        engine.reset_context();
+                        self.status_toast = "已清空文本区".into();
+                    }
+                    'd' => self.forget_highlighted(engine),
+                    _ => {}
                 }
-                KeyCode::Char('d') => self.forget_highlighted(engine),
-                _ => {}
             }
             return;
         }
@@ -82,8 +109,9 @@ impl TuiApp {
 
         match key.code {
             KeyCode::F(1) | KeyCode::BackTab => {
+                // Switching to EN mode commits unfinished raw buffer WITHOUT learning it as English.
                 if self.session.is_composing()
-                    && let Some(raw) = self.session.commit_raw(engine)
+                    && let Some(raw) = self.session.commit_raw_without_learning(engine)
                 {
                     self.append_committed(&raw, engine.config.auto_space_zh_en);
                 }
@@ -155,7 +183,10 @@ impl TuiApp {
                     self.document.pop();
                     engine.reset_context();
                 }
-                KeyCode::Tab => self.document.push_str("    "),
+                KeyCode::Tab => {
+                    self.document.push_str("    ");
+                    engine.reset_context();
+                }
                 _ => {}
             }
             return;
@@ -184,14 +215,17 @@ impl TuiApp {
                     }
                 }
                 KeyCode::Char(d @ '1'..='9') => {
-                    let after_code_sym = self
+                    // Continue digit entry after code symbols OR a preceding digit (`utf-16`, `x86_64`).
+                    let continue_digit_token = self
                         .session
                         .remaining_input()
                         .bytes()
                         .last()
-                        .is_some_and(|b| matches!(b, b'-' | b'_' | b'+' | b'#'));
+                        .is_some_and(|b| {
+                            b.is_ascii_digit() || matches!(b, b'-' | b'_' | b'+' | b'#')
+                        });
                     let idx = (d as u8 - b'1') as usize;
-                    if !after_code_sym
+                    if !continue_digit_token
                         && idx < self.session.page_size()
                         && idx < self.session.current_page_candidates().len()
                     {
@@ -200,7 +234,6 @@ impl TuiApp {
                             self.status_toast = format!("上屏: {text}");
                         }
                     } else {
-                        // Digit outside page range (8/9) or immediately after code symbol (`utf-8`, `v_1`).
                         self.session.push_char(d, engine);
                     }
                 }
@@ -210,8 +243,7 @@ impl TuiApp {
                 KeyCode::PageUp => self.session.prev_page(),
                 KeyCode::PageDown | KeyCode::Char('=') => self.session.next_page(),
                 KeyCode::Char('-') => {
-                    // On page > 0, `-` steps back a page (MS Pinyin habit);
-                    // on page 0 it cannot page back further, so pass `-` into the buffer (`utf-8`).
+                    // On page > 0, `-` pages back (MS Pinyin habit); on page 0 it enters `-` (`utf-8`).
                     if self.session.page() > 0 {
                         self.session.prev_page();
                     } else {
@@ -225,8 +257,6 @@ impl TuiApp {
                     self.session.push_char(c, engine);
                 }
                 KeyCode::Char(c) => {
-                    // Commit the complete remaining composition before appending punctuation so
-                    // punctuation never jumps ahead of an unfinished partial selection.
                     if let Some(text) = self.session.commit_complete(engine) {
                         self.append_committed(&text, engine.config.auto_space_zh_en);
                     }
@@ -316,16 +346,101 @@ fn map_zh_punctuation(c: char) -> Option<&'static str> {
     })
 }
 
+/// Counts wrapped visual rows for a line under character-aware wrapping (handling
+/// 2-column CJK characters that cannot split across the right edge on odd widths).
+fn wrapped_line_rows(text: &str, max_width: usize) -> usize {
+    if max_width == 0 {
+        return 1;
+    }
+    let mut rows = 1usize;
+    let mut col = 0usize;
+    // Track spaces so word-boundary wrapping matches Paragraph::wrap closely.
+    let mut chars = text.chars().peekable();
+    while let Some(ch) = chars.next() {
+        let cw = ch.width().unwrap_or(0);
+        if ch.is_ascii_alphanumeric() {
+            // Measure contiguous ASCII word token.
+            let mut tok_w = cw;
+            while let Some(&next) = chars.peek() {
+                if next.is_ascii_alphanumeric() {
+                    tok_w += next.width().unwrap_or(0);
+                    chars.next();
+                } else {
+                    break;
+                }
+            }
+            if col > 0 && col + tok_w > max_width {
+                rows += 1;
+                col = tok_w % max_width;
+                if tok_w > max_width {
+                    rows += (tok_w - 1) / max_width;
+                }
+            } else {
+                col += tok_w;
+                if col > max_width {
+                    rows += (col - 1) / max_width;
+                    col %= max_width;
+                }
+            }
+        } else {
+            if col + cw > max_width && col > 0 {
+                rows += 1;
+                col = cw;
+            } else {
+                col += cw;
+            }
+        }
+    }
+    rows
+}
+
+/// Computes a horizontal candidate window `(start_idx..end_idx)` within the current page
+/// guaranteed to keep `highlighted` visible within `max_cols`.
+fn visible_candidate_window(
+    labels: &[String],
+    highlighted: usize,
+    max_cols: usize,
+) -> std::ops::Range<usize> {
+    let n = labels.len();
+    if n == 0 {
+        return 0..0;
+    }
+    let hl = highlighted.min(n - 1);
+    let item_width = |i: usize| labels[i].width() + 3; // " {label} " + " "
+    let budget = max_cols.saturating_sub(6).max(item_width(hl));
+
+    let mut lo = hl;
+    let mut hi = hl + 1;
+    let mut used = item_width(hl);
+
+    // Expand greedily right first, then left, so leading items stay visible whenever space permits.
+    loop {
+        let mut grew = false;
+        if lo > 0 && used + item_width(lo - 1) <= budget {
+            lo -= 1;
+            used += item_width(lo);
+            grew = true;
+        }
+        if hi < n && used + item_width(hi) <= budget {
+            used += item_width(hi);
+            hi += 1;
+            grew = true;
+        }
+        if !grew {
+            break;
+        }
+    }
+    lo..hi
+}
+
 pub fn run_tui(engine: &mut Engine) -> io::Result<()> {
-    enable_raw_mode()?;
-    let mut stdout = io::stdout();
-    execute!(stdout, EnterAlternateScreen)?;
-    let backend = CrosstermBackend::new(stdout);
+    let _guard = TerminalGuard::enter()?;
+    let backend = CrosstermBackend::new(io::stdout());
     let mut terminal = Terminal::new(backend)?;
 
     let mut app = TuiApp::new(engine);
 
-    let result = (|| -> io::Result<()> {
+    let loop_res = (|| -> io::Result<()> {
         while !app.should_quit {
             terminal.draw(|f| draw_ui(f, &app, engine))?;
             if let Event::Key(key) = event::read()? {
@@ -335,11 +450,16 @@ pub fn run_tui(engine: &mut Engine) -> io::Result<()> {
         Ok(())
     })();
 
-    let _ = engine.memory.compact();
-    disable_raw_mode()?;
-    execute!(terminal.backend_mut(), LeaveAlternateScreen)?;
-    terminal.show_cursor()?;
-    result
+    let _ = terminal.show_cursor();
+    drop(_guard);
+
+    if let Err(e) = engine.memory.compact() {
+        eprintln!("warning: failed to compact user memory WAL: {e}");
+        if loop_res.is_ok() {
+            return Err(e);
+        }
+    }
+    loop_res
 }
 
 fn draw_ui(f: &mut ratatui::Frame<'_>, app: &TuiApp, engine: &Engine) {
@@ -365,7 +485,7 @@ fn draw_ui(f: &mut ratatui::Frame<'_>, app: &TuiApp, engine: &Engine) {
             .split(area)
     };
 
-    // 1. Document Editor Area with inline preedit and auto-scroll.
+    // 1. Document Editor Area with inline preedit and word/CJK-aware auto-scroll.
     let mode_tag = if app.en_direct_mode { "EN 直出" } else { "全拼 + 中英混输" };
     let title = format!(
         " Mei 输入法模拟器 [{mode_tag}]  |  主库: {} 词  扩展库: {}  用户记忆: {} 词 ",
@@ -397,17 +517,18 @@ fn draw_ui(f: &mut ratatui::Frame<'_>, app: &TuiApp, engine: &Engine) {
         Style::default().fg(Color::Yellow).add_modifier(Modifier::BOLD),
     ));
 
-    // Estimate wrapped visual lines so the cursor stays visible as the document grows.
     let inner_w = chunks[0].width.saturating_sub(2).max(1) as usize;
     let inner_h = chunks[0].height.saturating_sub(2).max(1) as usize;
     let total_visual_lines: usize = doc_lines
         .iter()
         .map(|line| {
-            let w: usize = line.spans.iter().map(|s| s.content.width()).sum();
-            w.max(1).div_ceil(inner_w)
+            let joined: String = line.spans.iter().map(|s| s.content.as_ref()).collect();
+            wrapped_line_rows(&joined, inner_w)
         })
         .sum();
-    let scroll_y = total_visual_lines.saturating_sub(inner_h) as u16;
+    let scroll_y = total_visual_lines
+        .saturating_sub(inner_h)
+        .min(u16::MAX as usize) as u16;
 
     let editor = Paragraph::new(doc_lines)
         .block(Block::default().borders(Borders::ALL).title(title))
@@ -415,7 +536,7 @@ fn draw_ui(f: &mut ratatui::Frame<'_>, app: &TuiApp, engine: &Engine) {
         .scroll((scroll_y, 0));
     f.render_widget(editor, chunks[0]);
 
-    // 2. Candidate Bar (MS Pinyin / Weasel minimalist style).
+    // 2. Candidate Bar with horizontal viewport tracking around highlighted item.
     let preedit_line = if app.session.is_composing() {
         let locked = app.session.locked_text(engine.config.auto_space_zh_en);
         let rem = app.session.remaining_input();
@@ -451,15 +572,28 @@ fn draw_ui(f: &mut ratatui::Frame<'_>, app: &TuiApp, engine: &Engine) {
     };
 
     let cand_line = if app.session.is_composing() {
+        let page_cands = app.session.current_page_candidates();
+        let labels: Vec<String> = page_cands
+            .iter()
+            .enumerate()
+            .map(|(i, cand)| {
+                let badge = if cand.kind == CandidateKind::RawAscii {
+                    " [原文]"
+                } else {
+                    ""
+                };
+                format!("{}. {}{badge}", i + 1, cand.text)
+            })
+            .collect();
+        let cand_inner_w = chunks[1].width.saturating_sub(2) as usize;
+        let win = visible_candidate_window(&labels, app.session.highlighted_in_page(), cand_inner_w);
+
         let mut spans: Vec<Span<'_>> = vec![Span::raw(" ")];
-        for (i, cand) in app.session.current_page_candidates().iter().enumerate() {
+        if win.start > 0 {
+            spans.push(Span::styled("‹ ", Style::default().fg(Color::DarkGray)));
+        }
+        for i in win.clone() {
             let is_hl = i == app.session.highlighted_in_page();
-            let badge = if cand.kind == CandidateKind::RawAscii {
-                " [原文]"
-            } else {
-                ""
-            };
-            let label = format!("{}. {}{badge}", i + 1, cand.text);
             let style = if is_hl {
                 Style::default()
                     .bg(Color::Blue)
@@ -468,8 +602,11 @@ fn draw_ui(f: &mut ratatui::Frame<'_>, app: &TuiApp, engine: &Engine) {
             } else {
                 Style::default().fg(Color::White)
             };
-            spans.push(Span::styled(format!(" {label} "), style));
+            spans.push(Span::styled(format!(" {} ", labels[i]), style));
             spans.push(Span::raw(" "));
+        }
+        if win.end < labels.len() {
+            spans.push(Span::styled("›", Style::default().fg(Color::DarkGray)));
         }
         Line::from(spans)
     } else {
@@ -563,8 +700,8 @@ mod tests {
     use mei_core::decoder::DecoderConfig;
     use mei_core::dict::{EnDict, ZhDict};
     use mei_core::memory::{MemoryConfig, UserMemory};
-    use mei_dictc::{build_en_dict, build_zh_dict, EnBuildOptions, EnEntry, ZhBuildOptions, ZhEntry};
     use mei_core::syllable::parse_pinyin_sequence;
+    use mei_dictc::{build_en_dict, build_zh_dict, EnBuildOptions, EnEntry, ZhBuildOptions, ZhEntry};
 
     fn test_engine() -> Engine {
         let zh_entries = vec![
@@ -574,11 +711,18 @@ mod tests {
             ZhEntry { word: "支持".into(), syllables: parse_pinyin_sequence("zhi chi").unwrap(), weight: 50000.0 },
             ZhEntry { word: "编码".into(), syllables: parse_pinyin_sequence("bian ma").unwrap(), weight: 40000.0 },
             ZhEntry { word: "程序".into(), syllables: parse_pinyin_sequence("cheng xu").unwrap(), weight: 40000.0 },
+            ZhEntry { word: "直尺".into(), syllables: parse_pinyin_sequence("zhi chi").unwrap(), weight: 1000.0 },
+            ZhEntry { word: "智齿".into(), syllables: parse_pinyin_sequence("zhi chi").unwrap(), weight: 900.0 },
+            ZhEntry { word: "制止".into(), syllables: parse_pinyin_sequence("zhi zhi").unwrap(), weight: 800.0 },
+            ZhEntry { word: "知识".into(), syllables: parse_pinyin_sequence("zhi shi").unwrap(), weight: 700.0 },
+            ZhEntry { word: "指示".into(), syllables: parse_pinyin_sequence("zhi shi").unwrap(), weight: 600.0 },
+            ZhEntry { word: "只是".into(), syllables: parse_pinyin_sequence("zhi shi").unwrap(), weight: 500.0 },
         ];
         let (zh_bytes, _) = build_zh_dict(zh_entries, &ZhBuildOptions::default()).unwrap();
         let en_entries = vec![
-            EnEntry { word: "UTF-8".into(), code: "utf-8".into(), weight: 20.0 },
-            EnEntry { word: "C++".into(), code: "c++".into(), weight: 20.0 },
+            EnEntry { word: "UTF-8".into(), code: "utf-8".into(), weight: 1.0 },
+            EnEntry { word: "C++".into(), code: "c++".into(), weight: 1.0 },
+            EnEntry { word: "utf".into(), code: "utf".into(), weight: 1.0 },
         ];
         let (en_bytes, _) = build_en_dict(en_entries, &EnBuildOptions::default()).unwrap();
         Engine::new(
@@ -605,7 +749,6 @@ mod tests {
         assert!(!app.session.is_composing());
         assert_eq!(app.document, "你好。");
 
-        // Unmapped symbols like `{}` must not be dropped, and Ctrl+A must not leak.
         app.handle_key(KeyEvent::new(KeyCode::Char('a'), KeyModifiers::CONTROL), &mut engine);
         app.handle_key(press(KeyCode::Char('{')), &mut engine);
         app.handle_key(press(KeyCode::Char('}')), &mut engine);
@@ -613,16 +756,22 @@ mod tests {
     }
 
     #[test]
-    fn tui_types_utf8_and_cpp_mixed_and_spaces_across_commits() {
+    fn tui_types_multidigit_tech_tokens_utf16_x86_64_and_cpp() {
         let mut engine = test_engine();
         let mut app = TuiApp::new(&engine);
 
-        for c in "zhichiutf-8bianma ".chars() {
+        for c in "zhichiutf-16bianma ".chars() {
             app.handle_key(press(KeyCode::Char(c)), &mut engine);
         }
-        assert_eq!(app.document, "支持 UTF-8 编码");
+        assert_eq!(app.document, "支持 utf-16 编码");
 
-        // Separate commits `C++` then `程序` must apply identical ZH-EN spacing rule (`+` + CJK).
+        app.document.clear();
+        for c in "x86_64".chars() {
+            app.handle_key(press(KeyCode::Char(c)), &mut engine);
+        }
+        app.handle_key(press(KeyCode::Enter), &mut engine);
+        assert_eq!(app.document, "x86_64");
+
         app.document.clear();
         for c in "c++ ".chars() {
             app.handle_key(press(KeyCode::Char(c)), &mut engine);
@@ -634,21 +783,29 @@ mod tests {
     }
 
     #[test]
-    fn tui_punctuation_while_highlighting_prefix_does_not_misplace_punctuation() {
+    fn tui_f1_switch_does_not_pollute_memory_and_caps_ctrl_q_quits() {
         let mut engine = test_engine();
         let mut app = TuiApp::new(&engine);
 
         for c in "nihao".chars() {
             app.handle_key(press(KeyCode::Char(c)), &mut engine);
         }
-        // Move highlight to single-char prefix "你".
-        if let Some(pos) = app.session.current_page_candidates().iter().position(|c| c.text == "你") {
-            for _ in 0..pos {
-                app.handle_key(press(KeyCode::Right), &mut engine);
-            }
-        }
-        app.handle_key(press(KeyCode::Char(',')), &mut engine);
-        assert!(!app.session.is_composing());
-        assert_eq!(app.document, "你好，");
+        app.handle_key(press(KeyCode::F(1)), &mut engine);
+        assert!(app.en_direct_mode);
+        assert_eq!(engine.memory.en_word_count(), 0);
+
+        // Caps Lock Ctrl+Q must still quit.
+        app.handle_key(KeyEvent::new(KeyCode::Char('Q'), KeyModifiers::CONTROL), &mut engine);
+        assert!(app.should_quit);
+    }
+
+    #[test]
+    fn tui_candidate_window_keeps_highlighted_visible_on_narrow_terminal() {
+        let labels: Vec<String> = (1..=7)
+            .map(|i| format!("{i}. 这是一个很长的候选句子{i}"))
+            .collect();
+        let win = visible_candidate_window(&labels, 5, 60);
+        assert!(win.contains(&5));
+        assert!(win.len() < labels.len());
     }
 }

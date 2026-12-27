@@ -7,7 +7,7 @@ use crate::decoder::{
 use crate::dict::{EnDict, ZhDict};
 use crate::lm::StaticLm;
 use crate::memory::{Lang, LearnedSegment, MemoryConfig, UserMemory};
-use crate::syllable::FuzzyFlags;
+use crate::syllable::{lookup_exact, FuzzyFlags};
 use std::path::Path;
 
 /// Holds loaded read-only dictionaries, static LM, user dynamic memory, and decoder config.
@@ -306,8 +306,11 @@ impl Session {
 
     /// Selects the candidate at `index_in_page` (`0..page_size`).
     /// Returns `Some(committed_text)` when the entire input is consumed and committed,
-    /// or `None` when it was a partial prefix selection (continuing composition).
+    /// or `None` when it was a partial prefix selection (continuing composition) or out of range.
     pub fn select_in_page(&mut self, index_in_page: usize, engine: &mut Engine) -> Option<String> {
+        if index_in_page >= self.page_size {
+            return None;
+        }
         let global_idx = self.page * self.page_size + index_in_page;
         self.select_global(global_idx, engine)
     }
@@ -337,7 +340,7 @@ impl Session {
         if let Some(idx) = chosen_idx {
             self.select_global(idx, engine)
         } else {
-            self.commit_raw(engine)
+            self.commit_raw_without_learning(engine)
         }
     }
 
@@ -363,17 +366,22 @@ impl Session {
     }
 
     /// Commits the raw ASCII buffer verbatim (like pressing `Enter` in MS Pinyin)
-    /// and learns it as an English word if it looks like a clean identifier/word.
+    /// and learns it as an English word if it looks like a clean English/code token
+    /// (excluding pure lowercase valid full-pinyin strings so accidental `Enter` presses
+    /// never pollute the English lexicon).
     pub fn commit_raw(&mut self, engine: &mut Engine) -> Option<String> {
         if self.raw_input.is_empty() {
             return None;
         }
         let raw = self.raw_input.clone();
-        let learnable = raw.len() >= 2
-            && raw
-                .bytes()
-                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'+' | b'.' | b'#'));
-        if learnable {
+        if (2..=24).contains(&raw.len())
+            && raw.bytes().any(|b| b.is_ascii_alphabetic())
+            && raw.bytes().all(|b| {
+                b.is_ascii_alphanumeric()
+                    || matches!(b, b'-' | b'_' | b'+' | b'.' | b'#' | b'\'')
+            })
+            && !is_pure_valid_pinyin(&raw)
+        {
             let prev = engine.last_committed.as_ref().map(|(w, _)| w.as_str());
             engine.memory.learn_commit(
                 prev,
@@ -385,7 +393,21 @@ impl Session {
                 false,
             );
             engine.last_committed = Some((raw.clone(), Lang::En));
+        } else {
+            engine.last_committed = None;
         }
+        self.clear();
+        Some(raw)
+    }
+
+    /// Commits the raw ASCII buffer verbatim without writing to `UserMemory` or keeping
+    /// cross-sentence context (for mode switches like `F1` or fallback commits).
+    pub fn commit_raw_without_learning(&mut self, engine: &mut Engine) -> Option<String> {
+        if self.raw_input.is_empty() {
+            return None;
+        }
+        let raw = self.raw_input.clone();
+        engine.last_committed = None;
         self.clear();
         Some(raw)
     }
@@ -455,4 +477,28 @@ impl Session {
         self.clear();
         committed_text
     }
+}
+
+/// Returns `true` if `s` consists strictly of lowercase ASCII letters that can be
+/// completely partitioned into exact canonical full-pinyin syllables.
+fn is_pure_valid_pinyin(s: &str) -> bool {
+    let bytes = s.as_bytes();
+    let n = bytes.len();
+    if n == 0 || n > 24 || !bytes.iter().all(|b| b.is_ascii_lowercase()) {
+        return false;
+    }
+    let mut dp = [false; 25];
+    dp[0] = true;
+    for i in 0..n {
+        if !dp[i] {
+            continue;
+        }
+        let max_span = (n - i).min(6);
+        for span in 1..=max_span {
+            if lookup_exact(&s[i..i + span]).is_some() {
+                dp[i + span] = true;
+            }
+        }
+    }
+    dp[n]
 }

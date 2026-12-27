@@ -62,9 +62,8 @@ pub struct SyllableDag {
 
 impl SyllableDag {
     pub fn build(input: &str, cfg: &DagConfig) -> Self {
-        let bytes = input.as_bytes();
-        let len = bytes.len().min(MAX_INPUT_LEN);
-        let bytes = &bytes[..len];
+        let len = input.floor_char_boundary(MAX_INPUT_LEN);
+        let bytes = &input.as_bytes()[..len];
         let mut edges_from: Vec<Vec<SyllableEdge>> = vec![Vec::new(); len + 1];
 
         for start in 0..len {

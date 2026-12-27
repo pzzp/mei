@@ -6,7 +6,7 @@ use crate::dict::{EnDict, ZhDict};
 use crate::format::{en_char_to_bit, hash_word};
 use crate::lm::StaticLm;
 use crate::memory::{Lang, LearnedSegment, UserMemory};
-use crate::syllable::{lookup_exact, pack_initial_bytes, SyllableId};
+use crate::syllable::{pack_initial_bytes, SyllableId};
 use std::cmp::Ordering;
 use std::collections::{BinaryHeap, HashMap, HashSet};
 use std::time::Instant;
@@ -147,7 +147,9 @@ pub fn needs_zh_en_space(prev: char, next: char) -> bool {
         || (matches!(prev, '+' | '#') && is_cjk(next))
 }
 
-/// Joins segment texts and applies `needs_zh_en_space` when `auto_space_zh_en` is enabled.
+/// Joins segment texts, inserting a single space only at adjacent non-empty segment
+/// boundaries that satisfy `needs_zh_en_space` when `auto_space_zh_en` is enabled.
+/// Atomic mixed-script lexicon entries (e.g. `B站`, `U盘`, `T恤`, `Go语言`) stay intact.
 pub fn format_segments_text<S: AsRef<str>>(segments: &[S], auto_space_zh_en: bool) -> String {
     let total_len: usize = segments.iter().map(|s| s.as_ref().len()).sum();
     if !auto_space_zh_en {
@@ -158,17 +160,19 @@ pub fn format_segments_text<S: AsRef<str>>(segments: &[S], auto_space_zh_en: boo
         return raw;
     }
     let mut out = String::with_capacity(total_len + 4);
-    let mut prev: Option<char> = None;
-    for s in segments {
-        for ch in s.as_ref().chars() {
-            if let Some(p) = prev
-                && needs_zh_en_space(p, ch)
-            {
-                out.push(' ');
-            }
-            out.push(ch);
-            prev = Some(ch);
+    let mut prev_last: Option<char> = None;
+    for seg in segments {
+        let s = seg.as_ref();
+        if s.is_empty() {
+            continue;
         }
+        if let (Some(prev), Some(next)) = (prev_last, s.chars().next())
+            && needs_zh_en_space(prev, next)
+        {
+            out.push(' ');
+        }
+        out.push_str(s);
+        prev_last = s.chars().last();
     }
     out
 }
@@ -222,13 +226,16 @@ pub fn decode(
     let edges = build_word_lattice(eff_input, &dag, lex, memory, cfg);
     let lattice_edges = edges.len();
 
-    let (nbest_paths, top_trace) = solve_nbest(eff_input, prev_context, &edges, lex, memory, cfg);
+    let (nbest_paths, mut top_trace) =
+        solve_nbest(eff_input, prev_context, &edges, lex, memory, cfg);
     let mut candidates = mix_candidates(
         raw_input,
         eff_input,
+        &dag,
         prev_context,
         &edges,
         &nbest_paths,
+        &mut top_trace,
         lex,
         memory,
         cfg,
@@ -250,75 +257,102 @@ pub fn decode(
     }
 }
 
-fn build_word_lattice(
-    input: &str,
-    dag: &SyllableDag,
-    lex: &Lexicon<'_>,
-    memory: &UserMemory,
-    cfg: &DecoderConfig,
-) -> Vec<WordEdge> {
-    let bytes = input.as_bytes();
-    let len = bytes.len();
+/// Applies the authoritative tombstone rule: multi-char words are hidden;
+/// single characters are demoted by `-12.0` so they stay reachable via paging.
+#[inline]
+fn apply_tombstone(text: &str, static_unigram_ln: f32, memory: &UserMemory) -> Option<(u8, f32)> {
+    let char_count = text.chars().count();
+    let tomb = memory.is_tombstoned(text);
+    if tomb && char_count > 1 {
+        return None;
+    }
+    let static_ln = if tomb {
+        static_unigram_ln - 12.0
+    } else {
+        static_unigram_ln
+    };
+    Some((char_count.min(255) as u8, static_ln))
+}
 
-    let mut edges: Vec<WordEdge> = Vec::with_capacity(len * 12);
-    let mut dedup: HashMap<(u16, u16, u8, u64), usize> = HashMap::with_capacity(len * 12);
+struct LatticeBuilder {
+    edges: Vec<WordEdge>,
+    dedup: HashMap<(u16, u16, u8, u64), usize>,
+}
+
+impl LatticeBuilder {
+    fn with_capacity(cap: usize) -> Self {
+        Self {
+            edges: Vec::with_capacity(cap),
+            dedup: HashMap::with_capacity(cap),
+        }
+    }
 
     #[allow(clippy::too_many_arguments)]
-    let mut insert_edge = |start: usize,
-                           end: usize,
-                           text: &str,
-                           lang: Lang,
-                           syllables: &[SyllableId],
-                           static_unigram_ln: f32,
-                           pinyin_penalty: f32,
-                           user_unigram_boost: f32,
-                           explicit_en_case: bool,
-                           is_prefix_completion: bool,
-                           from_user_dict: bool| {
-        let char_count = text.chars().count();
-        let tomb = memory.is_tombstoned(text);
-        if tomb && char_count > 1 {
+    fn insert(
+        &mut self,
+        start: usize,
+        end: usize,
+        text: &str,
+        lang: Lang,
+        syllables: &[SyllableId],
+        static_unigram_ln: f32,
+        pinyin_penalty: f32,
+        user_unigram_boost: f32,
+        explicit_en_case: bool,
+        is_prefix_completion: bool,
+        from_user_dict: bool,
+        memory: &UserMemory,
+    ) {
+        let Some((char_count, static_ln)) = apply_tombstone(text, static_unigram_ln, memory) else {
             return;
-        }
-        let static_ln = if tomb {
-            static_unigram_ln - 12.0
-        } else {
-            static_unigram_ln
         };
         let text_hash = hash_word(text);
         let key = (start as u16, end as u16, lang as u8, text_hash);
         let new_rank = static_ln + pinyin_penalty + user_unigram_boost;
 
-        if let Some(&idx) = dedup.get(&key) {
-            let old = &edges[idx];
+        if let Some(&idx) = self.dedup.get(&key) {
+            let old = &mut self.edges[idx];
             let old_rank = old.static_unigram_ln + old.pinyin_penalty + old.user_unigram_boost;
+            let merged_from_user = old.from_user_dict || from_user_dict;
+            let merged_boost = old.user_unigram_boost.max(user_unigram_boost);
             if new_rank > old_rank {
-                edges[idx] = WordEdge {
+                let merged_syllables = if syllables.is_empty() && !old.syllables.is_empty() {
+                    std::mem::take(&mut old.syllables)
+                } else {
+                    syllables.to_vec()
+                };
+                *old = WordEdge {
                     start,
                     end,
                     text: text.to_string(),
                     text_hash,
-                    char_count: char_count.min(255) as u8,
+                    char_count,
                     lang,
-                    syllables: syllables.to_vec(),
+                    syllables: merged_syllables,
                     static_unigram_ln: static_ln,
                     lm_id: None,
                     pinyin_penalty,
-                    user_unigram_boost,
+                    user_unigram_boost: merged_boost,
                     explicit_en_case,
                     is_prefix_completion,
-                    from_user_dict: from_user_dict || old.from_user_dict,
+                    from_user_dict: merged_from_user,
                 };
+            } else {
+                old.from_user_dict = merged_from_user;
+                old.user_unigram_boost = merged_boost;
+                if old.syllables.is_empty() && !syllables.is_empty() {
+                    old.syllables = syllables.to_vec();
+                }
             }
         } else {
-            let idx = edges.len();
-            dedup.insert(key, idx);
-            edges.push(WordEdge {
+            let idx = self.edges.len();
+            self.dedup.insert(key, idx);
+            self.edges.push(WordEdge {
                 start,
                 end,
                 text: text.to_string(),
                 text_hash,
-                char_count: char_count.min(255) as u8,
+                char_count,
                 lang,
                 syllables: syllables.to_vec(),
                 static_unigram_ln: static_ln,
@@ -330,9 +364,41 @@ fn build_word_lattice(
                 from_user_dict,
             });
         }
-    };
+    }
+}
 
-    // --- 1. Chinese Trie walks over SyllableDag (sys_zh + ext_zhs + UserMemory) ---
+fn build_word_lattice(
+    input: &str,
+    dag: &SyllableDag,
+    lex: &Lexicon<'_>,
+    memory: &UserMemory,
+    cfg: &DecoderConfig,
+) -> Vec<WordEdge> {
+    let len = input.len();
+    let mut lattice = LatticeBuilder::with_capacity(len * 12);
+
+    collect_zh_edges(input.as_bytes(), dag, lex, memory, cfg, &mut lattice);
+    collect_en_edges(input, lex, memory, cfg, &mut lattice);
+
+    let mut kept_edges = prune_lattice_edges(lattice.edges, len);
+    if let Some(lm) = lex.lm {
+        for e in &mut kept_edges {
+            e.lm_id = lm.word_id(&e.text);
+        }
+    }
+    kept_edges
+}
+
+/// Collects Chinese `WordEdge`s from `sys_zh`, `ext_zhs`, jianpin shortcuts, and `UserMemory`.
+fn collect_zh_edges(
+    bytes: &[u8],
+    dag: &SyllableDag,
+    lex: &Lexicon<'_>,
+    memory: &UserMemory,
+    cfg: &DecoderConfig,
+    lattice: &mut LatticeBuilder,
+) {
+    let len = bytes.len();
     let mut syl_stack: Vec<SyllableId> = Vec::with_capacity(8);
     let mut emit_zh = |start: usize,
                        end: usize,
@@ -349,7 +415,7 @@ fn build_word_lattice(
                 0.0
             }
         });
-        insert_edge(
+        lattice.insert(
             start,
             end,
             word,
@@ -361,6 +427,7 @@ fn build_word_lattice(
             false,
             false,
             from_user,
+            memory,
         );
     };
 
@@ -405,8 +472,34 @@ fn build_word_lattice(
             walk_user_zh_exact(bytes, dag, start, start, 0.0, &mut syl_stack, memory, &mut emit_zh);
         }
     }
+}
 
-    // --- 2. English Dictionary + UserMemory + Explicit OOV English ---
+#[inline]
+fn en_short_penalty(
+    span_len: usize,
+    explicit_en_case: bool,
+    whole_input: bool,
+    user_boost: f32,
+    cfg: &DecoderConfig,
+) -> f32 {
+    if span_len <= 2 && !explicit_en_case && !whole_input && user_boost < 0.5 {
+        cfg.short_en_penalty
+    } else {
+        0.0
+    }
+}
+
+/// Collects English `WordEdge`s from `EnDict`, `UserMemory`, and explicit OOV spans.
+fn collect_en_edges(
+    input: &str,
+    lex: &Lexicon<'_>,
+    memory: &UserMemory,
+    cfg: &DecoderConfig,
+    lattice: &mut LatticeBuilder,
+) {
+    let bytes = input.as_bytes();
+    let len = bytes.len();
+
     for start in 0..len {
         let b0 = bytes[start];
         if en_char_to_bit(b0).is_none() {
@@ -441,6 +534,7 @@ fn build_word_lattice(
                 node = next;
                 let span_len = end - start;
                 let whole_input = start == 0 && end == len;
+                let explicit_en_case = has_upper || has_non_alpha;
 
                 for (word, base_ln) in en_dict.node_postings(node, 4) {
                     if span_len == 1 && !has_upper && !whole_input {
@@ -452,12 +546,8 @@ fn build_word_lattice(
                         0.0
                     };
                     let short_pen =
-                        if span_len <= 2 && !has_upper && !whole_input && user_boost < 0.5 {
-                            cfg.short_en_penalty
-                        } else {
-                            0.0
-                        };
-                    insert_edge(
+                        en_short_penalty(span_len, explicit_en_case, whole_input, user_boost, cfg);
+                    lattice.insert(
                         start,
                         end,
                         word,
@@ -466,9 +556,10 @@ fn build_word_lattice(
                         base_ln,
                         short_pen,
                         user_boost,
-                        has_upper || has_non_alpha,
+                        explicit_en_case,
                         false,
                         false,
+                        memory,
                     );
 
                     if has_upper {
@@ -479,7 +570,7 @@ fn build_word_lattice(
                             } else {
                                 0.0
                             };
-                            insert_edge(
+                            lattice.insert(
                                 start,
                                 end,
                                 typed,
@@ -491,6 +582,7 @@ fn build_word_lattice(
                                 true,
                                 false,
                                 false,
+                                memory,
                             );
                         }
                     }
@@ -498,71 +590,92 @@ fn build_word_lattice(
 
                 // Prefix completions ONLY at end of input (`end == len`).
                 if end == len && (span_len >= 3 || (span_len >= 2 && has_upper)) {
-                    for (comp, comp_ln) in en_dict.lookup_prefix(&bytes[start..end], 6, 8) {
+                    for (comp, comp_ln, extra_len) in en_dict.lookup_prefix(&bytes[start..end], 6, 8)
+                    {
                         let ub = if memory.en_word_count() > 0 {
                             memory.en_unigram_boost(comp)
                         } else {
                             0.0
                         };
-                        insert_edge(
+                        let base_ln = comp_ln - 0.15 * extra_len as f32;
+                        lattice.insert(
                             start,
                             end,
                             comp,
                             Lang::En,
                             &[],
-                            comp_ln,
+                            base_ln,
                             cfg.en_prefix_penalty,
                             ub,
-                            has_upper || has_non_alpha,
+                            explicit_en_case,
                             true,
                             false,
+                            memory,
                         );
                     }
                 }
             }
         }
 
-        // 2b. UserMemory English exact matches & tail prefix completions.
+        // 2b. UserMemory English exact matches & tail prefix completions (unified with 2a).
         if memory.en_word_count() > 0 {
             let mut max_en_end = start;
             while max_en_end < len && en_char_to_bit(bytes[max_en_end]).is_some() {
                 max_en_end += 1;
             }
             let max_scan = (max_en_end - start).min(24);
+            let mut has_upper = b0.is_ascii_uppercase();
+            let mut has_non_alpha = !b0.is_ascii_alphabetic();
             for span in 2..=max_scan {
                 let end = start + span;
-                let slice = &input[start..end];
-                let lower = slice.to_ascii_lowercase();
-                let has_upper = slice.bytes().any(|b| b.is_ascii_uppercase());
+                let b = bytes[end - 1];
+                if b.is_ascii_uppercase() {
+                    has_upper = true;
+                } else if !b.is_ascii_lowercase() {
+                    has_non_alpha = true;
+                }
+                let explicit_en_case = has_upper || has_non_alpha;
+                let whole_input = start == 0 && end == len;
+                let lower = input[start..end].to_ascii_lowercase();
+                let base_ln = -9.5 - 0.15 * span.saturating_sub(4) as f32;
+
                 for (uword, uboost) in memory.lookup_en_exact(&lower) {
-                    insert_edge(
+                    let short_pen =
+                        en_short_penalty(span, explicit_en_case, whole_input, uboost, cfg);
+                    lattice.insert(
                         start,
                         end,
                         uword,
                         Lang::En,
                         &[],
-                        -9.0,
-                        0.0,
+                        base_ln,
+                        short_pen,
                         uboost,
-                        has_upper,
+                        explicit_en_case,
                         false,
                         true,
+                        memory,
                     );
                 }
-                if end == len && span >= 3 {
+                if end == len && (span >= 3 || (span >= 2 && has_upper)) {
                     for (uword, uboost) in memory.lookup_en_prefix(&lower, 4) {
-                        insert_edge(
+                        let extra_len = uword.len().saturating_sub(span);
+                        let comp_base = -9.5
+                            - 0.15 * uword.len().saturating_sub(4) as f32
+                            - 0.15 * extra_len as f32;
+                        lattice.insert(
                             start,
                             end,
                             uword,
                             Lang::En,
                             &[],
-                            -9.5,
+                            comp_base,
                             cfg.en_prefix_penalty,
                             uboost,
-                            has_upper,
+                            explicit_en_case,
                             true,
                             true,
+                            memory,
                         );
                     }
                 }
@@ -584,7 +697,20 @@ fn build_word_lattice(
                 let text = &input[start..all_upper_end];
                 let base = -5.0 - 0.8 * span_len as f32;
                 let ub = memory.en_unigram_boost(text);
-                insert_edge(start, all_upper_end, text, Lang::En, &[], base, 0.0, ub, true, false, false);
+                lattice.insert(
+                    start,
+                    all_upper_end,
+                    text,
+                    Lang::En,
+                    &[],
+                    base,
+                    0.0,
+                    ub,
+                    true,
+                    false,
+                    false,
+                    memory,
+                );
             }
 
             let mut max_end = start + 1;
@@ -601,7 +727,9 @@ fn build_word_lattice(
                     let text = &input[start..end];
                     let base = -4.5 - 1.65 * span_len as f32;
                     let ub = memory.en_unigram_boost(text);
-                    insert_edge(start, end, text, Lang::En, &[], base, 0.0, ub, true, false, false);
+                    lattice.insert(
+                        start, end, text, Lang::En, &[], base, 0.0, ub, true, false, false, memory,
+                    );
                 }
             }
         } else if b0.is_ascii_digit() {
@@ -613,58 +741,62 @@ fn build_word_lattice(
             }
             let text = &input[start..end];
             let ub = memory.en_unigram_boost(text);
-            insert_edge(start, end, text, Lang::En, &[], -8.5, 0.0, ub, true, false, false);
+            lattice.insert(
+                start, end, text, Lang::En, &[], -8.5, 0.0, ub, true, false, false, memory,
+            );
         }
     }
 
     // 2d. Digit/symbol-anchored tech tokens embedded in lowercase input (`win11`, `c++`, `utf-8`).
-    {
-        let mut i = 0usize;
-        while i < len {
-            let is_anchor = bytes[i].is_ascii_digit()
-                || matches!(bytes[i], b'+' | b'#' | b'-' | b'_');
-            if is_anchor {
-                let anchor_start = i;
-                while i < len
-                    && (bytes[i].is_ascii_digit()
-                        || matches!(bytes[i], b'+' | b'#' | b'-' | b'_'))
-                {
-                    i += 1;
-                }
-                let anchor_end = i;
-                let max_back = anchor_start.min(6);
-                for back in 1..=max_back {
-                    let tok_start = anchor_start - back;
-                    if !bytes[tok_start].is_ascii_lowercase() {
-                        break;
-                    }
-                    if lex.en.is_some_and(|en| {
-                        en.lookup_exact(&bytes[tok_start..anchor_end], 1)
-                            .next()
-                            .is_some()
-                    }) {
-                        continue;
-                    }
-                    let prefix_bytes = &bytes[tok_start..anchor_start];
-                    let prefix_in_en = lex
-                        .en
-                        .is_some_and(|en| en.lookup_exact(prefix_bytes, 1).next().is_some());
-                    let text = &input[tok_start..anchor_end];
-                    let base = if prefix_in_en {
-                        -8.0
-                    } else {
-                        -6.5 - 1.8 * back as f32
-                    };
-                    let ub = memory.en_unigram_boost(text);
-                    insert_edge(tok_start, anchor_end, text, Lang::En, &[], base, 0.0, ub, true, false, false);
-                }
-            } else {
+    let mut i = 0usize;
+    while i < len {
+        let is_anchor =
+            bytes[i].is_ascii_digit() || matches!(bytes[i], b'+' | b'#' | b'-' | b'_');
+        if is_anchor {
+            let anchor_start = i;
+            while i < len
+                && (bytes[i].is_ascii_digit() || matches!(bytes[i], b'+' | b'#' | b'-' | b'_'))
+            {
                 i += 1;
             }
+            let anchor_end = i;
+            let max_back = anchor_start.min(6);
+            for back in 1..=max_back {
+                let tok_start = anchor_start - back;
+                if !bytes[tok_start].is_ascii_lowercase() {
+                    break;
+                }
+                if lex.en.is_some_and(|en| {
+                    en.lookup_exact(&bytes[tok_start..anchor_end], 1)
+                        .next()
+                        .is_some()
+                }) {
+                    continue;
+                }
+                let prefix_bytes = &bytes[tok_start..anchor_start];
+                let prefix_in_en = lex
+                    .en
+                    .is_some_and(|en| en.lookup_exact(prefix_bytes, 1).next().is_some());
+                let text = &input[tok_start..anchor_end];
+                let base = if prefix_in_en {
+                    -8.5
+                } else {
+                    -8.0 - 2.0 * back as f32
+                };
+                let ub = memory.en_unigram_boost(text);
+                lattice.insert(
+                    tok_start, anchor_end, text, Lang::En, &[], base, 0.0, ub, true, false, false,
+                    memory,
+                );
+            }
+        } else {
+            i += 1;
         }
     }
+}
 
-    // Prune redundant low-scoring edges per `(start, end, lang)` span before LM ID lookup.
+/// Prunes redundant low-scoring edges per `(start, end, lang)` span before LM ID lookup.
+fn prune_lattice_edges(edges: Vec<WordEdge>, len: usize) -> Vec<WordEdge> {
     let mut by_span: HashMap<(usize, usize, u8), Vec<usize>> = HashMap::with_capacity(len * 4);
     for (idx, e) in edges.iter().enumerate() {
         by_span
@@ -701,13 +833,6 @@ fn build_word_lattice(
             kept_edges.push(e);
         }
     }
-
-    if let Some(lm) = lex.lm {
-        for e in &mut kept_edges {
-            e.lm_id = lm.word_id(&e.text);
-        }
-    }
-
     kept_edges
 }
 
@@ -1057,18 +1182,62 @@ fn is_explicit_en_text(text: &str, lang: Lang) -> bool {
     lang == Lang::En && text.bytes().any(|b| !b.is_ascii_lowercase())
 }
 
+#[derive(Clone, Copy)]
+struct PrevContext<'a> {
+    text: &'a str,
+    lm_id: Option<u32>,
+    backoff: f32,
+    bg_keys: &'a [u64],
+    bg_probs: &'a [i16],
+    lang: Option<Lang>,
+    explicit_en: bool,
+}
+
+impl<'a> PrevContext<'a> {
+    fn from_word(
+        text: &'a str,
+        lm_id: Option<u32>,
+        lang: Option<Lang>,
+        explicit_en: bool,
+        lm: Option<&'a StaticLm>,
+    ) -> Self {
+        let (bg_keys, bg_probs, backoff) = match (lm, lm_id) {
+            (Some(lm), Some(pid)) => {
+                let (ks, ps) = lm.bigram_slice(pid);
+                (ks, ps, lm.backoff_ln(pid))
+            }
+            _ => (&[][..], &[][..], 0.0),
+        };
+        Self {
+            text,
+            lm_id,
+            backoff,
+            bg_keys,
+            bg_probs,
+            lang,
+            explicit_en,
+        }
+    }
+
+    fn from_opt(prev_context: Option<(&'a str, Lang)>, lm: Option<&'a StaticLm>) -> Self {
+        match prev_context {
+            Some((w, l)) => Self::from_word(
+                w,
+                lm.and_then(|m| m.word_id(w)),
+                Some(l),
+                is_explicit_en_text(w, l),
+                lm,
+            ),
+            None => Self::from_word("", None, None, false, None),
+        }
+    }
+}
+
 /// Single authoritative scoring function shared by Forward Viterbi, causal trace,
-/// and single-edge candidate ranking.
-#[allow(clippy::too_many_arguments)]
+/// and single-edge / supplemental candidate ranking.
 #[inline]
 fn eval_step_scores(
-    prev_text: &str,
-    prev_lm_id: Option<u32>,
-    prev_backoff: f32,
-    bg_keys: &[u64],
-    bg_probs: &[i16],
-    prev_lang: Option<Lang>,
-    prev_explicit_en: bool,
+    prev: &PrevContext<'_>,
     has_user_bigrams: bool,
     e: &WordEdge,
     lm: Option<&StaticLm>,
@@ -1076,40 +1245,39 @@ fn eval_step_scores(
     cfg: &DecoderConfig,
 ) -> StepScores {
     let (lm_score, reading_adj) = match (e.lang, lm) {
-        (Lang::Zh, Some(lm)) => {
-            if let (Some(p), Some(c)) = (prev_lm_id, e.lm_id)
-                && let Some(bg) = StaticLm::bigram_in_slice(bg_keys, bg_probs, p, c)
-            {
-                let adj = (e.static_unigram_ln - lm.unigram_ln(c)).min(0.0);
-                (bg, adj)
-            } else {
-                match e.lm_id {
-                    Some(c) => {
-                        let lm_u = lm.unigram_ln(c);
-                        if e.char_count >= 2 {
-                            let eff_u = 0.65 * lm_u + 0.35 * e.static_unigram_ln;
-                            (prev_backoff + eff_u, 0.0)
-                        } else {
-                            let adj = (e.static_unigram_ln - lm_u).min(0.0);
-                            (prev_backoff + lm_u, adj)
-                        }
-                    }
-                    None => {
-                        // Continuous length decay for OOV static phrases (no discontinuity cliff),
-                        // exempting user-learned compounds so newly created phrases rank cleanly.
-                        let oov_len_adj = if !e.from_user_dict && e.char_count >= 3 {
-                            -1.2 * (e.char_count as f32 - 2.0)
-                        } else {
-                            0.0
-                        };
-                        (prev_backoff + e.static_unigram_ln + oov_len_adj, 0.0)
-                    }
+        (Lang::Zh, Some(lm)) => match e.lm_id {
+            Some(c) => {
+                let lm_u = lm.unigram_ln(c);
+                let down_diff = (e.static_unigram_ln - lm_u).min(0.0);
+                if let Some(bg) = prev
+                    .lm_id
+                    .and_then(|p| StaticLm::bigram_in_slice(prev.bg_keys, prev.bg_probs, p, c))
+                {
+                    let reading_adj = if e.char_count >= 2 { 0.35 * down_diff } else { down_diff };
+                    (bg, reading_adj)
+                } else if e.char_count >= 2 {
+                    // Equivalent to `lm_u + 0.35 * (static - lm_u)`: matches the bigram-hit
+                    // `0.35 * down_diff` when `static <= lm_u` and smoothly blends curated
+                    // compound frequency upward when ARPA sub-segmented the phrase.
+                    (prev.backoff + 0.65 * lm_u + 0.35 * e.static_unigram_ln, 0.0)
+                } else {
+                    (prev.backoff + lm_u, down_diff)
                 }
             }
-        }
+            None => {
+                // Continuous length decay for OOV static phrases (no discontinuity cliff),
+                // exempting user-learned compounds so newly created phrases rank cleanly.
+                let oov_len_adj = if !e.from_user_dict && e.char_count >= 3 {
+                    -1.2 * (e.char_count as f32 - 2.0)
+                } else {
+                    0.0
+                };
+                (prev.backoff + e.static_unigram_ln + oov_len_adj, 0.0)
+            }
+        },
         (Lang::En, Some(_)) => {
-            let trans = match (prev_lm_id, e.lm_id) {
-                (Some(p), Some(c)) => StaticLm::bigram_in_slice(bg_keys, bg_probs, p, c)
+            let trans = match (prev.lm_id, e.lm_id) {
+                (Some(p), Some(c)) => StaticLm::bigram_in_slice(prev.bg_keys, prev.bg_probs, p, c)
                     .map_or(e.static_unigram_ln, |bg| bg.max(e.static_unigram_ln)),
                 _ => e.static_unigram_ln,
             };
@@ -1118,19 +1286,23 @@ fn eval_step_scores(
         (_, None) => (e.static_unigram_ln, 0.0),
     };
 
-    let switch_penalty = match prev_lang {
-        Some(pl) if pl != e.lang => {
-            if e.explicit_en_case || prev_explicit_en {
-                -0.2
-            } else {
-                cfg.code_switch_penalty
-            }
+    // Default IME state is Chinese (`Lang::Zh`), so entering an implicit lowercase English word
+    // at start-of-input pays the same switch penalty as `Zh -> En` (protecting Chinese single
+    // syllables like `tui`/`gui`/`can`/`man` while uppercase `TUI`/`GUI` or non-pinyin English
+    // words still win cleanly).
+    let effective_prev_lang = prev.lang.unwrap_or(Lang::Zh);
+    let switch_penalty = if effective_prev_lang != e.lang {
+        if e.explicit_en_case || prev.explicit_en {
+            -0.2
+        } else {
+            cfg.code_switch_penalty
         }
-        _ => 0.0,
+    } else {
+        0.0
     };
 
-    let user_bigram = if has_user_bigrams && !prev_text.is_empty() {
-        memory.bigram_boost(prev_text, &e.text)
+    let user_bigram = if has_user_bigrams && !prev.text.is_empty() {
+        memory.bigram_boost(prev.text, &e.text)
     } else {
         0.0
     };
@@ -1174,22 +1346,18 @@ fn solve_nbest(
     }
 
     let mut layers: Vec<Vec<DpState>> = vec![Vec::new(); len + 1];
-    let (init_text, init_hash, init_lm_id, init_lang, init_explicit_en) = match prev_context {
-        Some((w, l)) => (
-            w,
-            hash_word(w),
-            lex.lm.and_then(|lm| lm.word_id(w)),
-            Some(l),
-            is_explicit_en_text(w, l),
-        ),
-        None => ("", 0, None, None, false),
+    let init_ctx = PrevContext::from_opt(prev_context, lex.lm);
+    let init_hash = if init_ctx.text.is_empty() {
+        0
+    } else {
+        hash_word(init_ctx.text)
     };
     layers[0].push(DpState {
         edge_idx: None,
         word_hash: init_hash,
-        lm_id: init_lm_id,
-        lang: init_lang,
-        explicit_en: init_explicit_en,
+        lm_id: init_ctx.lm_id,
+        lang: init_ctx.lang,
+        explicit_en: init_ctx.explicit_en,
         best_g: 0.0,
         incoming: Vec::new(),
     });
@@ -1232,31 +1400,14 @@ fn solve_nbest(
         for (prev_idx, st) in cur_states.iter().enumerate() {
             let prev_text = match st.edge_idx {
                 Some(ei) => edges[ei].text.as_str(),
-                None => init_text,
+                None => init_ctx.text,
             };
-            let (bg_keys, bg_probs, prev_backoff) = match (lex.lm, st.lm_id) {
-                (Some(lm), Some(pid)) => {
-                    let (ks, ps) = lm.bigram_slice(pid);
-                    (ks, ps, lm.backoff_ln(pid))
-                }
-                _ => (&[][..], &[][..], 0.0),
-            };
+            let step_ctx =
+                PrevContext::from_word(prev_text, st.lm_id, st.lang, st.explicit_en, lex.lm);
             for &edge_idx in outgoing {
                 let e = &edges[edge_idx];
-                let step = eval_step_scores(
-                    prev_text,
-                    st.lm_id,
-                    prev_backoff,
-                    bg_keys,
-                    bg_probs,
-                    st.lang,
-                    st.explicit_en,
-                    has_user_bigrams,
-                    e,
-                    lex.lm,
-                    memory,
-                    cfg,
-                );
+                let step =
+                    eval_step_scores(&step_ctx, has_user_bigrams, e, lex.lm, memory, cfg);
                 let cand_g = st.best_g + step.total;
                 let dst = &mut layers[e.end];
                 let arc = IncomingArc {
@@ -1363,29 +1514,15 @@ fn solve_nbest(
     }
 
     let top_trace = match paths.first() {
-        Some(best) => build_path_trace(
-            init_text,
-            init_lm_id,
-            init_lang,
-            init_explicit_en,
-            best,
-            edges,
-            lex,
-            memory,
-            cfg,
-        ),
+        Some(best) => build_path_trace(init_ctx, best, edges, lex, memory, cfg),
         None => Vec::new(),
     };
 
     (paths, top_trace)
 }
 
-#[allow(clippy::too_many_arguments)]
 fn build_path_trace(
-    init_text: &str,
-    init_lm_id: Option<u32>,
-    init_lang: Option<Lang>,
-    init_explicit_en: bool,
+    init_ctx: PrevContext<'_>,
     path: &DecodedPath,
     edges: &[WordEdge],
     lex: &Lexicon<'_>,
@@ -1393,35 +1530,12 @@ fn build_path_trace(
     cfg: &DecoderConfig,
 ) -> Vec<TraceStep> {
     let mut out = Vec::with_capacity(path.edge_indices.len());
-    let mut prev_text = init_text;
-    let mut prev_lm_id = init_lm_id;
-    let mut prev_lang = init_lang;
-    let mut prev_explicit_en = init_explicit_en;
+    let mut ctx = init_ctx;
     let has_user_bigrams = memory.bigram_count() > 0;
 
     for &ei in &path.edge_indices {
         let e = &edges[ei];
-        let (bg_keys, bg_probs, prev_backoff) = match (lex.lm, prev_lm_id) {
-            (Some(lm), Some(pid)) => {
-                let (ks, ps) = lm.bigram_slice(pid);
-                (ks, ps, lm.backoff_ln(pid))
-            }
-            _ => (&[][..], &[][..], 0.0),
-        };
-        let s = eval_step_scores(
-            prev_text,
-            prev_lm_id,
-            prev_backoff,
-            bg_keys,
-            bg_probs,
-            prev_lang,
-            prev_explicit_en,
-            has_user_bigrams,
-            e,
-            lex.lm,
-            memory,
-            cfg,
-        );
+        let s = eval_step_scores(&ctx, has_user_bigrams, e, lex.lm, memory, cfg);
         out.push(TraceStep {
             start: e.start,
             end: e.end,
@@ -1436,67 +1550,177 @@ fn build_path_trace(
             user_bigram: s.user_bigram,
             step_total: s.total,
         });
-        prev_text = &e.text;
-        prev_lm_id = e.lm_id;
-        prev_lang = Some(e.lang);
-        prev_explicit_en = e.explicit_en_case;
+        ctx = PrevContext::from_word(&e.text, e.lm_id, Some(e.lang), e.explicit_en_case, lex.lm);
     }
     out
 }
 
-/// Mixes N-Best sentences, full-span exact words, start-anchored prefix words,
-/// full-pagination single characters, and raw ASCII using the same unified scoring model.
+#[inline]
+fn single_edge_kind(e: &WordEdge, full_span: bool) -> CandidateKind {
+    if e.is_prefix_completion {
+        CandidateKind::PrefixWord
+    } else if e.lang == Lang::Zh && e.char_count == 1 {
+        CandidateKind::SingleChar
+    } else if full_span {
+        CandidateKind::ExactWord
+    } else {
+        CandidateKind::PrefixWord
+    }
+}
+
+#[inline]
+fn candidate_from_edge(e: &WordEdge, full_span: bool, score: f32) -> Candidate {
+    Candidate {
+        text: e.text.clone(),
+        consumed_bytes: e.end,
+        segments: vec![LearnedSegment {
+            word: e.text.clone(),
+            lang: e.lang,
+            syllables: e.syllables.clone(),
+        }],
+        last_lang: e.lang,
+        score,
+        kind: single_edge_kind(e, full_span),
+    }
+}
+
+/// Collects all exact full-pinyin syllable segmentations covering `dag.len`
+/// in `1..=max_syls` syllables (skipping `'` separators between syllables).
+fn collect_exact_full_segmentations(
+    bytes: &[u8],
+    dag: &SyllableDag,
+    max_syls: usize,
+) -> Vec<Vec<SyllableId>> {
+    fn dfs(
+        bytes: &[u8],
+        dag: &SyllableDag,
+        pos: usize,
+        max_syls: usize,
+        stack: &mut Vec<SyllableId>,
+        out: &mut Vec<Vec<SyllableId>>,
+    ) {
+        if out.len() >= 8 {
+            return;
+        }
+        if pos == dag.len {
+            if !stack.is_empty() {
+                out.push(stack.clone());
+            }
+            return;
+        }
+        if stack.len() >= max_syls {
+            return;
+        }
+        let mut step_pos = pos;
+        if !stack.is_empty() {
+            while step_pos < dag.len && bytes[step_pos] == b'\'' {
+                step_pos += 1;
+            }
+        }
+        if step_pos >= dag.len {
+            return;
+        }
+        for edge in &dag.edges_from[step_pos] {
+            if edge.kind == EdgeKind::Exact {
+                stack.push(edge.range.lo);
+                dfs(bytes, dag, edge.end as usize, max_syls, stack, out);
+                stack.pop();
+            }
+        }
+    }
+
+    let mut out = Vec::new();
+    let mut stack = Vec::with_capacity(max_syls);
+    dfs(bytes, dag, 0, max_syls, &mut stack, &mut out);
+    out
+}
+
+/// Collects supplemental exact-match Chinese `WordEdge`s for `syllables` covering
+/// `[start..end]` across `sys_zh`, `ext_zhs`, and `UserMemory` using the exact same
+/// tombstone and dedup rules as `build_word_lattice`, ready for `eval_step_scores`.
+fn collect_exact_zh_edges(
+    start: usize,
+    end: usize,
+    syllables: &[SyllableId],
+    lex: &Lexicon<'_>,
+    memory: &UserMemory,
+    cfg: &DecoderConfig,
+) -> Vec<WordEdge> {
+    let mut builder = LatticeBuilder::with_capacity(cfg.pagination_posting_limit);
+    let mut emit = |word: &str, static_ln: f32, precomputed_boost: Option<f32>, from_user: bool| {
+        let user_boost = precomputed_boost.unwrap_or_else(|| {
+            if memory.zh_word_count() > 0 {
+                memory.zh_unigram_boost(syllables, word)
+            } else {
+                0.0
+            }
+        });
+        builder.insert(
+            start,
+            end,
+            word,
+            Lang::Zh,
+            syllables,
+            static_ln,
+            0.0,
+            user_boost,
+            false,
+            false,
+            from_user,
+            memory,
+        );
+    };
+
+    for (word, ln_p) in lex.sys_zh.lookup_exact(syllables, cfg.pagination_posting_limit) {
+        emit(word, ln_p, None, false);
+    }
+    for ext in lex.ext_zhs {
+        for (word, ln_p) in ext.lookup_exact(syllables, 16) {
+            emit(word, ln_p + cfg.ext_dict_bias, None, false);
+        }
+    }
+    if memory.zh_word_count() > 0 {
+        for (word, boost) in memory.lookup_zh_exact(syllables) {
+            emit(word, -9.5, Some(boost), true);
+        }
+    }
+
+    let mut edges = builder.edges;
+    if let Some(lm) = lex.lm {
+        for e in &mut edges {
+            e.lm_id = lm.word_id(&e.text);
+        }
+    }
+    edges
+}
+
+/// Mixes N-Best sentences, full-span exact words (with full pagination beyond
+/// `node_posting_limit`), start-anchored prefix words, full-pagination single
+/// characters, and raw ASCII using the same unified scoring model.
 #[allow(clippy::too_many_arguments)]
 fn mix_candidates(
     raw_input: &str,
     eff_input: &str,
+    dag: &SyllableDag,
     prev_context: Option<(&str, Lang)>,
     edges: &[WordEdge],
     nbest: &[DecodedPath],
+    top_trace: &mut Vec<TraceStep>,
     lex: &Lexicon<'_>,
     memory: &UserMemory,
     cfg: &DecoderConfig,
 ) -> Vec<Candidate> {
     let eff_len = eff_input.len();
     let mut out: Vec<Candidate> = Vec::with_capacity(48);
-    let mut seen: HashSet<(String, usize)> = HashSet::new();
+    let mut seen: HashSet<String> = HashSet::new();
 
-    // Context parameters for unified single-edge scoring (`eval_step_scores`).
-    let (init_text, init_lm_id, init_lang, init_explicit_en) = match prev_context {
-        Some((w, l)) => (
-            w,
-            lex.lm.and_then(|lm| lm.word_id(w)),
-            Some(l),
-            is_explicit_en_text(w, l),
-        ),
-        None => ("", None, None, false),
-    };
-    let (init_bg_keys, init_bg_probs, init_backoff) = match (lex.lm, init_lm_id) {
-        (Some(lm), Some(pid)) => {
-            let (ks, ps) = lm.bigram_slice(pid);
-            (ks, ps, lm.backoff_ln(pid))
-        }
-        _ => (&[][..], &[][..], 0.0),
-    };
+    let init_ctx = PrevContext::from_opt(prev_context, lex.lm);
     let has_user_bigrams = memory.bigram_count() > 0;
 
-    let score_single_edge = |e: &WordEdge| -> f32 {
-        eval_step_scores(
-            init_text,
-            init_lm_id,
-            init_backoff,
-            init_bg_keys,
-            init_bg_probs,
-            init_lang,
-            init_explicit_en,
-            has_user_bigrams,
-            e,
-            lex.lm,
-            memory,
-            cfg,
-        )
-        .total
+    let eval_single_edge = |e: &WordEdge| -> StepScores {
+        eval_step_scores(&init_ctx, has_user_bigrams, e, lex.lm, memory, cfg)
     };
+    let score_single_edge = |e: &WordEdge| -> f32 { eval_single_edge(e).total };
 
     let build_path_candidate = |path: &DecodedPath| -> Candidate {
         let texts: Vec<&str> = path
@@ -1520,12 +1744,8 @@ fn mix_candidates(
                 syllables: edges[i].syllables.clone(),
             })
             .collect();
-        let kind = if path.edge_indices.len() == 1 && consumed == eff_len {
-            if edges[path.edge_indices[0]].is_prefix_completion {
-                CandidateKind::PrefixWord
-            } else {
-                CandidateKind::ExactWord
-            }
+        let kind = if path.edge_indices.len() == 1 {
+            single_edge_kind(&edges[path.edge_indices[0]], consumed == eff_len)
         } else {
             CandidateKind::Sentence
         };
@@ -1540,15 +1760,22 @@ fn mix_candidates(
     };
 
     {
-        let mut push_cand = |c: Candidate| {
-            if seen.insert((c.text.clone(), c.consumed_bytes)) {
+        let mut push_cand = |c: Candidate| -> bool {
+            if seen.insert(c.text.clone()) {
                 out.push(c);
+                true
+            } else {
+                false
             }
         };
 
         let best_sentence_score = nbest.first().map(|p| p.score).unwrap_or(f32::NEG_INFINITY);
 
-        // 1. Top-1 (and close runner-ups) full sentences from A*.
+        // 1 & 2. Rank top A* sentences together with full-span single edges and exact
+        //        multi-syllable (1..=4) homophone supplements in the same unified score space.
+        //        This lets context-boosted supplemental homophones past `node_posting_limit`
+        //        compete directly with lattice paths while keeping Viterbi order intact otherwise.
+        let mut top_full: Vec<Candidate> = Vec::with_capacity(32);
         let mut emitted_nbest = 0usize;
         for (rank, path) in nbest.iter().enumerate() {
             if rank > 0 && best_sentence_score - path.score > 2.2 {
@@ -1557,43 +1784,73 @@ fn mix_candidates(
             if rank >= 3 {
                 break;
             }
-            push_cand(build_path_candidate(path));
+            top_full.push(build_path_candidate(path));
             emitted_nbest = rank + 1;
         }
 
-        // 2. Full-span single edges (`start == 0 && end == eff_len`), ranked by unified score.
-        let mut full_words: Vec<(&WordEdge, f32)> = edges
-            .iter()
-            .filter(|e| e.start == 0 && e.end == eff_len)
-            .map(|e| (e, score_single_edge(e)))
-            .collect();
-        full_words.sort_by(|a, b| b.1.total_cmp(&a.1));
-        for (e, score) in full_words.into_iter().take(16) {
-            let text = format_segments_text(&[e.text.as_str()], cfg.auto_space_zh_en);
-            let kind = if e.is_prefix_completion {
-                CandidateKind::PrefixWord
-            } else if e.lang == Lang::Zh && e.char_count == 1 {
-                CandidateKind::SingleChar
-            } else {
-                CandidateKind::ExactWord
-            };
-            push_cand(Candidate {
-                text,
-                consumed_bytes: e.end,
-                segments: vec![LearnedSegment {
-                    word: e.text.clone(),
-                    lang: e.lang,
-                    syllables: e.syllables.clone(),
-                }],
-                last_lang: e.lang,
-                score,
-                kind,
-            });
+        for e in edges.iter().filter(|e| e.start == 0 && e.end == eff_len) {
+            top_full.push(candidate_from_edge(e, true, score_single_edge(e)));
+        }
+
+        let mut best_supp_trace: Option<(f32, TraceStep)> = None;
+        for syls in collect_exact_full_segmentations(eff_input.as_bytes(), dag, 4) {
+            for e in collect_exact_zh_edges(0, eff_len, &syls, lex, memory, cfg) {
+                let s = eval_single_edge(&e);
+                if s.total > best_sentence_score
+                    && best_supp_trace
+                        .as_ref()
+                        .is_none_or(|(best_s, _)| s.total > *best_s)
+                {
+                    best_supp_trace = Some((
+                        s.total,
+                        TraceStep {
+                            start: e.start,
+                            end: e.end,
+                            text: e.text.clone(),
+                            lang: e.lang,
+                            lm_score: s.lm_score,
+                            reading_adj: s.reading_adj,
+                            pinyin_penalty: s.pinyin_penalty,
+                            switch_penalty: s.switch_penalty,
+                            word_penalty: s.word_penalty,
+                            user_unigram: s.user_unigram,
+                            user_bigram: s.user_bigram,
+                            step_total: s.total,
+                        },
+                    ));
+                }
+                top_full.push(candidate_from_edge(&e, true, s.total));
+            }
+        }
+        if let Some((_, step)) = best_supp_trace {
+            *top_trace = vec![step];
+        }
+
+        top_full.sort_by(|a, b| {
+            b.score
+                .total_cmp(&a.score)
+                .then_with(|| a.segments.len().cmp(&b.segments.len()))
+        });
+
+        let mut full_iter = top_full.into_iter();
+        let mut emitted_full = 0usize;
+        for c in full_iter.by_ref() {
+            if push_cand(c) {
+                emitted_full += 1;
+                if emitted_full >= 16 {
+                    break;
+                }
+            }
         }
 
         // 3. Remaining A* sentences for diversity.
         for path in nbest.iter().skip(emitted_nbest) {
             push_cand(build_path_candidate(path));
+        }
+
+        // Remaining full-span exact homophones for deep paging past #16.
+        for c in full_iter {
+            push_cand(c);
         }
 
         // 4. Start-anchored prefix multi-char words (`start == 0 && end < eff_len`).
@@ -1608,99 +1865,38 @@ fn mix_candidates(
             kb.total_cmp(&ka)
         });
         for (e, score) in prefix_words.into_iter().take(12) {
-            let text = format_segments_text(&[e.text.as_str()], cfg.auto_space_zh_en);
-            push_cand(Candidate {
-                text,
-                consumed_bytes: e.end,
-                segments: vec![LearnedSegment {
-                    word: e.text.clone(),
-                    lang: e.lang,
-                    syllables: e.syllables.clone(),
-                }],
-                last_lang: e.lang,
-                score,
-                kind: CandidateKind::PrefixWord,
-            });
+            push_cand(candidate_from_edge(e, false, score));
         }
 
-        // 5. Start-anchored single characters + supplemental pagination postings directly from
-        //    `sys_zh`/`ext_zhs` (keeps Viterbi lattice small while ensuring all homophones on
-        //    single syllables like `yi`/`shi`/`zhi` remain reachable via paging).
-        let mut single_chars: Vec<(&WordEdge, f32)> = edges
+        // 5. Start-anchored single characters + supplemental pagination postings for the
+        //    longest exact first syllable at `start == 0` (scored identically via `eval_step_scores`).
+        let mut single_cands: Vec<Candidate> = edges
             .iter()
             .filter(|e| e.start == 0 && e.lang == Lang::Zh && e.char_count == 1)
-            .map(|e| (e, score_single_edge(e)))
+            .map(|e| candidate_from_edge(e, e.end == eff_len, score_single_edge(e)))
             .collect();
-        single_chars.sort_by(|a, b| {
-            let ka = a.0.end as f32 * 1.8 + a.1;
-            let kb = b.0.end as f32 * 1.8 + b.1;
-            kb.total_cmp(&ka)
-        });
-        for (e, score) in single_chars.into_iter().take(20) {
-            push_cand(Candidate {
-                text: e.text.clone(),
-                consumed_bytes: e.end,
-                segments: vec![LearnedSegment {
-                    word: e.text.clone(),
-                    lang: Lang::Zh,
-                    syllables: e.syllables.clone(),
-                }],
-                last_lang: Lang::Zh,
-                score,
-                kind: CandidateKind::SingleChar,
-            });
-        }
 
-        // Supplement extra homophones for the longest exact syllable at `start == 0`
-        // (or exact full syllable when `eff_input` is a single syllable).
-        let bytes = eff_input.as_bytes();
-        let max_syl = eff_len.min(6);
-        let mut best_syl: Option<(usize, SyllableId)> = None;
-        for span in (1..=max_syl).rev() {
-            if bytes[..span].iter().all(|b| b.is_ascii_lowercase())
-                && let Some(id) = lookup_exact(&eff_input[..span])
-            {
-                best_syl = Some((span, id));
-                break;
-            }
-        }
-        if let Some((span, syl_id)) = best_syl {
-            let syls = [syl_id];
-            let dicts = std::iter::once(lex.sys_zh).chain(lex.ext_zhs.iter());
-            let mut extra: Vec<(&str, f32)> = Vec::new();
-            for (d_idx, dict) in dicts.enumerate() {
-                let lim = if d_idx == 0 {
-                    cfg.pagination_posting_limit
-                } else {
-                    16
-                };
-                for (w, ln_p) in dict.lookup_exact(&syls, lim) {
-                    if memory.is_tombstoned(w) {
-                        continue;
-                    }
-                    let boost = if memory.zh_word_count() > 0 {
-                        memory.zh_unigram_boost(&syls, w)
-                    } else {
-                        0.0
-                    };
-                    extra.push((w, ln_p + boost));
+        if let Some(first_edge) = dag.edges_from[0]
+            .iter()
+            .filter(|e| e.kind == EdgeKind::Exact)
+            .max_by_key(|e| e.end)
+        {
+            let span = first_edge.end as usize;
+            if span < eff_len {
+                let syls = [first_edge.range.lo];
+                for e in collect_exact_zh_edges(0, span, &syls, lex, memory, cfg) {
+                    let score = score_single_edge(&e);
+                    single_cands.push(candidate_from_edge(&e, false, score));
                 }
             }
-            extra.sort_by(|a, b| b.1.total_cmp(&a.1));
-            for (w, score) in extra {
-                push_cand(Candidate {
-                    text: w.to_string(),
-                    consumed_bytes: span,
-                    segments: vec![LearnedSegment {
-                        word: w.to_string(),
-                        lang: Lang::Zh,
-                        syllables: vec![syl_id],
-                    }],
-                    last_lang: Lang::Zh,
-                    score,
-                    kind: CandidateKind::SingleChar,
-                });
-            }
+        }
+        single_cands.sort_by(|a, b| {
+            let ka = a.consumed_bytes as f32 * 1.8 + a.score;
+            let kb = b.consumed_bytes as f32 * 1.8 + b.score;
+            kb.total_cmp(&ka)
+        });
+        for c in single_cands {
+            push_cand(c);
         }
     }
 
@@ -1718,7 +1914,7 @@ fn mix_candidates(
         score: -20.0,
         kind: CandidateKind::RawAscii,
     };
-    if seen.insert((raw_cand.text.clone(), raw_cand.consumed_bytes)) {
+    if seen.insert(raw_cand.text.clone()) {
         if !has_full_match {
             out.insert(0, raw_cand);
         } else {

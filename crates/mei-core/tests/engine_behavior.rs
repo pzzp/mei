@@ -2,17 +2,18 @@
 //! correction, fuzzy pinyin, typo repair, mixed ZH-EN code-switching, user memory,
 //! and partial-commit sessions — using only public APIs.
 
-use mei_core::decoder::DecoderConfig;
+use mei_core::decoder::{format_segments_text, CandidateKind, DecoderConfig};
 use mei_core::dict::{EnDict, ZhDict};
 use mei_core::format::{
     en_char_to_bit, hash_word, quantize_ln, serialize_image, EnTrieNode, InitialEntry, LmUnigram,
     Posting, ZhTrieNode, MAGIC_EN_DICT, MAGIC_LM, MAGIC_ZH_DICT,
 };
 use mei_core::lm::StaticLm;
-use mei_core::memory::{MemoryConfig, UserMemory};
+use mei_core::memory::{Lang, LearnedSegment, MemoryConfig, UserMemory};
 use mei_core::session::{Engine, Session};
 use mei_core::syllable::{pack_syllable_initials, parse_pinyin_sequence, FuzzyFlags, SyllableId, SyllableRange};
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
+use std::io::Write;
 
 /// Minimal test builder for `ZhDict` images so `mei-core` tests remain self-contained.
 fn build_test_zh_dict(entries: &[(&str, &str, f32)]) -> ZhDict {
@@ -439,22 +440,34 @@ fn backspace_unlocks_multi_segment_step_and_forget_uses_raw_key() {
     let mut engine = make_fixture_engine();
     let mut session = Session::new(7);
 
-    // B2: Multi-segment candidate followed by extra unconsumed char (`woxihuan` not in fixture,
-    // use `womeishi'` or `zhongguorenmin` -> select multi-segment prefix, then Backspace must
-    // unlock the entire step cleanly without duplicating segments).
+    // Trailing '!' leaves a 3-segment partial sentence ("用 Rust 写", 11/12 bytes) so
+    // selecting it locks a genuine 2+ segment step that Backspace must unlock in one shot.
+    for c in "yongrustxie!".chars() {
+        session.push_char(c, &engine);
+    }
+    let idx_multi = session
+        .candidates()
+        .iter()
+        .position(|c| c.text == "用 Rust 写")
+        .expect("multi-segment partial sentence must exist");
+    assert!(session.candidates()[idx_multi].segments.len() >= 2);
+    assert!(session.select_global(idx_multi, &mut engine).is_none());
+    assert_eq!(session.locked_text(true), "用 Rust 写");
+    assert_eq!(session.remaining_input(), "!");
+
+    session.backspace(&engine);
+    assert_eq!(session.remaining_input(), "yongrustxie!");
+    assert_eq!(session.locked_text(true), "");
+
+    // Multi-segment sentence cannot be tombstoned directly (returns None);
+    // single-word candidate CAN be forgotten using its raw key.
+    session.clear();
     for c in "yongrustxie".chars() {
         session.push_char(c, &engine);
     }
-    // Lock "用" then unlock via Backspace -> remaining must return to full input.
-    let idx = session.candidates().iter().position(|c| c.text == "用").unwrap();
-    assert!(session.select_global(idx, &mut engine).is_none());
-    session.backspace(&engine);
-    assert_eq!(session.remaining_input(), "yongrustxie");
-    assert_eq!(session.locked_text(true), "");
-
-    // M4: Multi-segment sentence cannot be tombstoned directly (returns None);
-    // single-word candidate CAN be forgotten.
+    assert!(session.candidates()[0].segments.len() >= 2);
     assert!(session.forget_highlighted(&mut engine).is_none());
+
     session.clear();
     for c in "yinxing".chars() {
         session.push_char(c, &engine);
@@ -532,4 +545,411 @@ fn wal_replay_forgets_prior_entries_and_rejects_corrupt_images() {
         &[bytemuck::cast_slice(&bad_nodes), &[], &[], &[], &[]],
     );
     assert!(ZhDict::from_bytes(&bad_bytes).is_err());
+}
+
+#[test]
+fn atomic_mixed_words_keep_intact_and_dedup_by_text() {
+    let zh = build_test_zh_dict(&[
+        ("B站", "bi zhan", -5.2),
+        ("U盘", "you pan", -5.4),
+        ("去", "qu", -4.8),
+        ("看", "kan", -4.9),
+        ("实施", "shi shi", -5.0),
+        ("事实", "shi shi", -4.8),
+        ("是", "shi", -4.2),
+        ("时", "shi", -4.5),
+    ]);
+    let engine = Engine::new(
+        zh,
+        None,
+        None,
+        UserMemory::in_memory(MemoryConfig::default()),
+        DecoderConfig::default(),
+    );
+
+    // Atomic mixed-script entries never get spaces inserted inside them.
+    assert_eq!(format_segments_text(&["B站"], true), "B站");
+    assert_eq!(format_segments_text(&["U盘"], true), "U盘");
+    assert_eq!(format_segments_text(&["去", "B站", "看"], true), "去 B站看");
+    assert_eq!(format_segments_text(&["买", "U盘"], true), "买 U盘");
+    assert_eq!(engine.decode_raw("bizhan", None).candidates[0].text, "B站");
+    assert_eq!(engine.decode_raw("youpan", None).candidates[0].text, "U盘");
+    assert_eq!(engine.decode_raw("qubizhankan", None).candidates[0].text, "去 B站看");
+
+    // Candidate dedup by `text` prevents duplicate "实施" (full 6/6 vs partial 4/6 jianpin).
+    let res = engine.decode_raw("shishi", None);
+    let mut seen = HashSet::new();
+    for c in &res.candidates {
+        assert!(seen.insert(c.text.as_str()), "duplicate candidate text: {}", c.text);
+    }
+    let shishi = res.candidates.iter().find(|c| c.text == "实施").unwrap();
+    assert_eq!(shishi.consumed_bytes, 6);
+
+    // Single-syllable single Chinese characters consistently have `CandidateKind::SingleChar`.
+    let shi = engine.decode_raw("shi", None);
+    assert_eq!(shi.candidates[0].text, "是");
+    assert_eq!(shi.candidates[0].kind, CandidateKind::SingleChar);
+    assert_eq!(shi.candidates[1].text, "时");
+    assert_eq!(shi.candidates[1].kind, CandidateKind::SingleChar);
+}
+
+#[test]
+fn multi_syllable_homophones_paginate_with_unified_scoring_and_tombstones() {
+    let homophones: Vec<(&str, &str, f32)> = [
+        "事实", "实施", "实时", "时事", "师事", "视事", "实事", "世事", "逝世", "史诗", "石狮",
+        "失实",
+    ]
+    .iter()
+    .enumerate()
+    .map(|(i, &w)| (w, "shi shi", -4.5 - 0.25 * i as f32))
+    .chain(
+        ["一", "以", "已", "意", "衣", "亿", "易", "依", "医", "义", "议", "异"]
+            .iter()
+            .enumerate()
+            .map(|(i, &ch)| (ch, "yi", -4.0 - 0.25 * i as f32)),
+    )
+    .collect();
+    let zh = build_test_zh_dict(&homophones);
+    let lm = build_test_lm(
+        &[
+            ("伟人", -6.0, -0.4),
+            ("事实", -4.5, -0.3),
+            ("实施", -4.75, -0.3),
+            ("逝世", -6.5, -0.3),
+        ],
+        &[("伟人", "逝世", -1.5)],
+    );
+    let mut engine = Engine::new(
+        zh,
+        None,
+        Some(lm),
+        UserMemory::in_memory(MemoryConfig::default()),
+        DecoderConfig::default(),
+    );
+
+    // Multi-syllable words beyond `node_posting_limit = 8` must be reachable via paging.
+    let res = engine.decode_raw("shishi", None);
+    let texts: Vec<&str> = res.candidates.iter().map(|c| c.text.as_str()).collect();
+    assert!(texts.contains(&"逝世") && texts.contains(&"史诗") && texts.contains(&"石狮"));
+
+    // Supplemental candidates use unified `eval_step_scores` (respecting `prev_context` 2-gram).
+    let with_ctx = engine.decode_raw("shishi", Some(("伟人", Lang::Zh)));
+    let pos_shishi = with_ctx
+        .candidates
+        .iter()
+        .position(|c| c.text == "逝世")
+        .unwrap();
+    let pos_shishi2 = with_ctx
+        .candidates
+        .iter()
+        .position(|c| c.text == "实施")
+        .unwrap();
+    assert!(
+        pos_shishi < pos_shishi2,
+        "context-boosted supplemental word '逝世' should outrank '实施'"
+    );
+
+    // Multi-char tombstone hides supplemental word completely; single-char tombstone demotes
+    // behind non-tombstoned homophones while staying reachable.
+    engine.memory.forget_word("史诗");
+    let after_forget_multi = engine.decode_raw("shishi", None);
+    assert!(!after_forget_multi.candidates.iter().any(|c| c.text == "史诗"));
+
+    engine.memory.forget_word("一");
+    let yi_after = engine.decode_raw("yi", None);
+    let pos_yi = yi_after.candidates.iter().position(|c| c.text == "一").unwrap();
+    let pos_yi_rare = yi_after.candidates.iter().position(|c| c.text == "异").unwrap();
+    assert!(pos_yi > pos_yi_rare, "tombstoned single char must demote below non-tombstoned chars");
+}
+
+#[test]
+fn select_in_page_bounds_and_commit_raw_pinyin_guard() {
+    let mut engine = make_fixture_engine();
+    let mut session = Session::new(2);
+
+    // Out-of-page index (`>= page_size`) must return None without mutating session,
+    // even when a second page of candidates exists (`candidates.len() >= 3 > page_size`).
+    for c in "zhongguorenmin".chars() {
+        session.push_char(c, &engine);
+    }
+    assert!(session.candidates().len() > session.page_size());
+    assert!(session.select_in_page(2, &mut engine).is_none());
+    assert!(session.select_in_page(5, &mut engine).is_none());
+    assert_eq!(session.remaining_input(), "zhongguorenmin");
+    assert_eq!(session.page(), 0);
+
+    // Accidental Enter on pure lowercase valid pinyin must NOT pollute English UserMemory.
+    session.clear();
+    for c in "woshishui".chars() {
+        session.push_char(c, &engine);
+    }
+    assert_eq!(session.commit_raw(&mut engine).as_deref(), Some("woshishui"));
+    assert_eq!(engine.memory.en_word_count(), 0);
+
+    // Pure digits must NOT be learned as English either.
+    for c in "12345".chars() {
+        session.push_char(c, &engine);
+    }
+    assert_eq!(session.commit_raw(&mut engine).as_deref(), Some("12345"));
+    assert_eq!(engine.memory.en_word_count(), 0);
+
+    // `commit_raw_without_learning` commits verbatim without touching UserMemory.
+    for c in "tokio".chars() {
+        session.push_char(c, &engine);
+    }
+    assert_eq!(
+        session.commit_raw_without_learning(&mut engine).as_deref(),
+        Some("tokio")
+    );
+    assert_eq!(engine.memory.en_unigram_boost("tokio"), 0.0);
+
+    // Real non-pinyin English words ("daachorse") and contractions ("don't") ARE learned.
+    for c in "daachorse".chars() {
+        session.push_char(c, &engine);
+    }
+    assert_eq!(session.commit_raw(&mut engine).as_deref(), Some("daachorse"));
+    assert!(engine.memory.en_unigram_boost("daachorse") > 0.5);
+    assert_eq!(
+        engine.decode_raw("yongdaachorse", None).candidates[0].text,
+        "用 daachorse"
+    );
+
+    for c in "don't".chars() {
+        session.push_char(c, &engine);
+    }
+    assert_eq!(session.commit_raw(&mut engine).as_deref(), Some("don't"));
+    assert!(engine.memory.en_unigram_boost("don't") > 0.5);
+}
+
+#[test]
+fn wal_recovers_truncated_tail_and_replays_jianpin_tombstone_clear() {
+    let dir = std::env::temp_dir().join(format!("mei_wal_crash_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let wal = dir.join("user.wal");
+    let syls = parse_pinyin_sequence("mei shu").unwrap();
+
+    {
+        let mut mem = UserMemory::open(&wal, MemoryConfig::default()).unwrap();
+        mem.learn_commit(
+            None,
+            &[LearnedSegment {
+                word: "梅数".into(),
+                lang: Lang::Zh,
+                syllables: syls.clone(),
+            }],
+            false,
+        );
+        mem.forget_word("坏词");
+        assert!(mem.is_tombstoned("坏词"));
+        // Committing a jianpin shortcut (`syllables: []`) clears tombstone and logs "C".
+        mem.learn_commit(
+            None,
+            &[LearnedSegment {
+                word: "坏词".into(),
+                lang: Lang::Zh,
+                syllables: Vec::new(),
+            }],
+            false,
+        );
+        assert!(!mem.is_tombstoned("坏词"));
+    }
+
+    // Append empty-word malformed lines and an incomplete invalid UTF-8 tail (power loss).
+    {
+        let mut f = std::fs::OpenOptions::new().append(true).open(&wal).unwrap();
+        f.write_all(b"U\t99\tZ\tzhong\t\t1.0\n").unwrap();
+        f.write_all(b"B\t99\t\t\xe4\xb8\xad\t1.0\n").unwrap();
+        f.write_all(b"U\t100\tZ\tzhong\t\xe4\xb8").unwrap();
+    }
+
+    let mut reopened = UserMemory::open(&wal, MemoryConfig::default()).unwrap();
+    assert!(reopened.zh_unigram_boost(&syls, "梅数") > 0.5);
+    assert!(!reopened.is_tombstoned("坏词"));
+    assert_eq!(reopened.zh_word_count(), 1);
+    assert_eq!(reopened.bigram_count(), 0);
+
+    reopened.compact().unwrap();
+    let entries: Vec<_> = std::fs::read_dir(&dir)
+        .unwrap()
+        .map(|e| e.unwrap().file_name())
+        .collect();
+    assert_eq!(entries.len(), 1, "compact must not leave stray temp files");
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn corrupt_images_rejected_for_zh_en_and_lm() {
+    // ZhDict: cycle / non-forward child pointer rejected.
+    let zh_cycle_nodes = [
+        ZhTrieNode {
+            syllable_id: 0,
+            postings_len: 0,
+            children_len: 1,
+            _pad: 0,
+            children_off: 1,
+            postings_off: 0,
+        },
+        ZhTrieNode {
+            syllable_id: 1,
+            postings_len: 0,
+            children_len: 1,
+            _pad: 0,
+            children_off: 0,
+            postings_off: 0,
+        },
+    ];
+    let zh_cycle = serialize_image(
+        MAGIC_ZH_DICT,
+        0,
+        &[bytemuck::cast_slice(&zh_cycle_nodes), &[], &[], &[], &[]],
+    );
+    assert!(ZhDict::from_bytes(&zh_cycle).is_err());
+
+    // ZhDict: empty posting string (`str_len == 0`) rejected.
+    let zh_root_post = [ZhTrieNode {
+        syllable_id: 0,
+        postings_len: 1,
+        children_len: 0,
+        _pad: 0,
+        children_off: 0,
+        postings_off: 0,
+    }];
+    let empty_posting = [Posting {
+        str_off: 0,
+        str_len: 0,
+        log_prob_q: quantize_ln(-5.0),
+    }];
+    let zh_empty_str = serialize_image(
+        MAGIC_ZH_DICT,
+        0,
+        &[
+            bytemuck::cast_slice(&zh_root_post),
+            bytemuck::cast_slice(&empty_posting),
+            b"abc",
+            &[],
+            &[],
+        ],
+    );
+    assert!(ZhDict::from_bytes(&zh_empty_str).is_err());
+
+    // EnDict: dirty high bits in `child_bitmap` (>= bit 42) rejected.
+    let en_dirty_bm = [
+        EnTrieNode {
+            child_bitmap: 1u64 << 42,
+            children_off: 1,
+            postings_off: 0,
+            postings_len: 0,
+            _pad: 0,
+            _pad2: 0,
+        },
+        EnTrieNode {
+            child_bitmap: 0,
+            children_off: 0,
+            postings_off: 0,
+            postings_len: 0,
+            _pad: 0,
+            _pad2: 0,
+        },
+    ];
+    let en_dirty_bytes = serialize_image(
+        MAGIC_EN_DICT,
+        0,
+        &[bytemuck::cast_slice(&en_dirty_bm), &[], &[]],
+    );
+    assert!(EnDict::from_bytes(&en_dirty_bytes).is_err());
+
+    // EnDict: cycle (`children_off <= idx`) rejected.
+    let en_cycle = [EnTrieNode {
+        child_bitmap: 1u64,
+        children_off: 0,
+        postings_off: 0,
+        postings_len: 0,
+        _pad: 0,
+        _pad2: 0,
+    }];
+    let en_cycle_bytes = serialize_image(
+        MAGIC_EN_DICT,
+        0,
+        &[bytemuck::cast_slice(&en_cycle), &[], &[]],
+    );
+    assert!(EnDict::from_bytes(&en_cycle_bytes).is_err());
+
+    // EnDict: empty posting string rejected.
+    let en_empty_post_node = [EnTrieNode {
+        child_bitmap: 0,
+        children_off: 0,
+        postings_off: 0,
+        postings_len: 1,
+        _pad: 0,
+        _pad2: 0,
+    }];
+    let en_empty_bytes = serialize_image(
+        MAGIC_EN_DICT,
+        0,
+        &[
+            bytemuck::cast_slice(&en_empty_post_node),
+            bytemuck::cast_slice(&empty_posting),
+            b"abc",
+        ],
+    );
+    assert!(EnDict::from_bytes(&en_empty_bytes).is_err());
+
+    // EnDict::lookup_prefix contract: returns `(word, raw_ln_prob, extra_len)` and respects 0 limits.
+    let en_ok = build_test_en_dict(&[("help", -6.0), ("hello", -5.5)]);
+    assert!(en_ok.lookup_prefix(b"hel", 0, 5).is_empty());
+    assert!(en_ok.lookup_prefix(b"hel", 5, 0).is_empty());
+    let pref = en_ok.lookup_prefix(b"hel", 5, 5);
+    assert_eq!(pref[0].0, "hello");
+    assert!((pref[0].1 - (-5.5)).abs() < 1e-3);
+    assert_eq!(pref[0].2, 2);
+    assert_eq!(pref[1].0, "help");
+    assert!((pref[1].1 - (-6.0)).abs() < 1e-3);
+    assert_eq!(pref[1].2, 1);
+
+    // StaticLm: length mismatch and unsorted hashes/keys rejected.
+    let lm_mismatch = serialize_image(
+        MAGIC_LM,
+        0,
+        &[
+            bytemuck::cast_slice(&[1u64, 2u64]),
+            bytemuck::cast_slice(&[LmUnigram {
+                log_prob_q: -5000,
+                backoff_q: -500,
+            }]),
+            &[],
+            &[],
+        ],
+    );
+    assert!(StaticLm::from_bytes(&lm_mismatch).is_err());
+
+    let lm_unsorted_u = serialize_image(
+        MAGIC_LM,
+        0,
+        &[
+            bytemuck::cast_slice(&[20u64, 10u64]),
+            bytemuck::cast_slice(&[
+                LmUnigram { log_prob_q: -5000, backoff_q: -500 },
+                LmUnigram { log_prob_q: -5000, backoff_q: -500 },
+            ]),
+            &[],
+            &[],
+        ],
+    );
+    assert!(StaticLm::from_bytes(&lm_unsorted_u).is_err());
+
+    let lm_unsorted_b = serialize_image(
+        MAGIC_LM,
+        0,
+        &[
+            bytemuck::cast_slice(&[10u64, 20u64]),
+            bytemuck::cast_slice(&[
+                LmUnigram { log_prob_q: -5000, backoff_q: -500 },
+                LmUnigram { log_prob_q: -5000, backoff_q: -500 },
+            ]),
+            bytemuck::cast_slice(&[2u64, 1u64]),
+            bytemuck::cast_slice(&[-4000i16, -4000i16]),
+        ],
+    );
+    assert!(StaticLm::from_bytes(&lm_unsorted_b).is_err());
 }

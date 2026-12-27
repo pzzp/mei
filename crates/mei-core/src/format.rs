@@ -25,10 +25,10 @@ pub const PROB_SCALE: f32 = 1000.0;
 
 #[inline]
 pub fn quantize_ln(ln_p: f32) -> i16 {
-    debug_assert!(ln_p.is_finite(), "quantize_ln requires finite log-prob");
-    if !ln_p.is_finite() {
-        return -32_000;
-    }
+    assert!(
+        ln_p.is_finite(),
+        "quantize_ln requires finite log-prob, got {ln_p}"
+    );
     (ln_p * PROB_SCALE).clamp(-32_000.0, 32_000.0).round() as i16
 }
 

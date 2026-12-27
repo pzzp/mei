@@ -26,7 +26,7 @@ pub struct ZhBuildOptions {
     /// normalization into `ext_ln_range` to prevent third-party dicts from overpowering
     /// core everyday vocabulary.
     pub is_extension: bool,
-    /// Conservative natural-log probability interval for extension dicts (default `(-13.5, -10.5)`).
+    /// Conservative natural-log probability interval for extension dicts (default `(-16.0, -14.5)`).
     pub ext_ln_range: (f32, f32),
     /// Maximum postings kept per initial-letter shortcut key (default `8`).
     pub max_initial_postings: usize,
@@ -36,7 +36,7 @@ impl Default for ZhBuildOptions {
     fn default() -> Self {
         Self {
             is_extension: false,
-            ext_ln_range: (-13.5, -10.5),
+            ext_ln_range: (-16.0, -14.5),
             max_initial_postings: 8,
         }
     }
@@ -440,7 +440,6 @@ mod tests {
         ];
         let opts = ZhBuildOptions {
             is_extension: true,
-            ext_ln_range: (-13.5, -10.5),
             ..Default::default()
         };
         let (bytes, _) = build_zh_dict(entries, &opts).unwrap();
@@ -473,8 +472,8 @@ mod tests {
             .next()
             .unwrap()
             .1;
-        assert!((-13.51..=-10.49).contains(&hi));
-        assert!((-13.51..=-10.49).contains(&lo));
+        assert!((-16.01..=-14.49).contains(&hi));
+        assert!((-16.01..=-14.49).contains(&lo));
         assert!(hi > lo);
     }
 

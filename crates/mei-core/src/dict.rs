@@ -2,7 +2,7 @@
 
 use crate::format::{
     dequantize_ln, en_char_to_bit, EnTrieNode, FormatError, InitialEntry, MappedImage, Posting,
-    ZhTrieNode, FLAG_EXTENSION_DICT, MAGIC_EN_DICT, MAGIC_ZH_DICT,
+    ZhTrieNode, EN_ALPHABET_SIZE, FLAG_EXTENSION_DICT, MAGIC_EN_DICT, MAGIC_ZH_DICT,
 };
 use crate::syllable::{SyllableId, SyllableRange, SYLLABLE_COUNT};
 use std::path::Path;
@@ -55,6 +55,11 @@ impl ZhDict {
                 return Err(FormatError::InvalidSection("zh trie syllable_id out of range"));
             }
             let c_start = n.children_off as usize;
+            if n.children_len > 0 && c_start <= idx {
+                return Err(FormatError::InvalidSection(
+                    "zh trie children offset must be strictly after parent",
+                ));
+            }
             let c_end = c_start.saturating_add(n.children_len as usize);
             let p_end = (n.postings_off as usize).saturating_add(n.postings_len as usize);
             if c_end > nodes.len() || p_end > postings.len() {
@@ -79,6 +84,9 @@ impl ZhDict {
             }
         }
         for p in postings.iter().chain(init_postings.iter()) {
+            if p.str_len == 0 {
+                return Err(FormatError::InvalidSection("zh posting string empty"));
+            }
             let s_end = (p.str_off as usize).saturating_add(p.str_len as usize);
             if s_end > strings.len() || std::str::from_utf8(&strings[p.str_off as usize..s_end]).is_err() {
                 return Err(FormatError::InvalidSection("zh posting string invalid"));
@@ -255,15 +263,29 @@ impl EnDict {
         if nodes.is_empty() {
             return Err(FormatError::InvalidSection("en trie has no root node"));
         }
-        for n in nodes {
+        for (idx, n) in nodes.iter().enumerate() {
+            if (n.child_bitmap >> EN_ALPHABET_SIZE) != 0 {
+                return Err(FormatError::InvalidSection(
+                    "en trie child_bitmap has invalid high bits",
+                ));
+            }
             let c_len = n.child_bitmap.count_ones() as usize;
-            let c_end = (n.children_off as usize).saturating_add(c_len);
+            let c_start = n.children_off as usize;
+            if c_len > 0 && c_start <= idx {
+                return Err(FormatError::InvalidSection(
+                    "en trie children offset must be strictly after parent",
+                ));
+            }
+            let c_end = c_start.saturating_add(c_len);
             let p_end = (n.postings_off as usize).saturating_add(n.postings_len as usize);
             if c_end > nodes.len() || p_end > postings.len() {
                 return Err(FormatError::InvalidSection("en trie node offset out of bounds"));
             }
         }
         for p in postings {
+            if p.str_len == 0 {
+                return Err(FormatError::InvalidSection("en posting string empty"));
+            }
             let s_end = (p.str_off as usize).saturating_add(p.str_len as usize);
             if s_end > strings.len() || std::str::from_utf8(&strings[p.str_off as usize..s_end]).is_err() {
                 return Err(FormatError::InvalidSection("en posting string invalid"));
@@ -351,14 +373,23 @@ impl EnDict {
             .map(|p| (self.posting_str(p), dequantize_ln(p.log_prob_q)))
     }
 
-    /// Bounded BFS prefix completion from `prefix`, returning top-scoring `(word, ln_prob)`
-    /// excluding exact matches of `prefix` itself (those come from `lookup_exact`).
-    pub fn lookup_prefix(&self, prefix: &[u8], limit: usize, max_extra_len: usize) -> Vec<(&str, f32)> {
+    /// Bounded BFS prefix completion from `prefix`, returning top-scoring
+    /// `(word, raw_ln_prob, extra_len)` entries excluding exact matches of `prefix` itself
+    /// (those come from `lookup_exact`).
+    pub fn lookup_prefix(
+        &self,
+        prefix: &[u8],
+        limit: usize,
+        max_extra_len: usize,
+    ) -> Vec<(&str, f32, usize)> {
+        if limit == 0 || max_extra_len == 0 {
+            return Vec::new();
+        }
         let Some(start_node) = self.walk(prefix) else {
             return Vec::new();
         };
         let nodes = self.nodes();
-        let mut results: Vec<(&str, f32)> = Vec::new();
+        let mut results: Vec<(&str, f32, usize)> = Vec::new();
         let mut queue: Vec<(u32, usize)> = Vec::with_capacity(64);
         let mut head = 0usize;
 
@@ -380,9 +411,7 @@ impl EnDict {
                 let start = n.postings_off as usize;
                 let count = (n.postings_len as usize).min(2);
                 for p in &self.postings_all()[start..start + count] {
-                    // Slight length preference: shorter completions rank above very long ones.
-                    let score = dequantize_ln(p.log_prob_q) - 0.15 * depth as f32;
-                    results.push((self.posting_str(p), score));
+                    results.push((self.posting_str(p), dequantize_ln(p.log_prob_q), depth));
                 }
             }
             if depth < max_extra_len {
@@ -393,7 +422,7 @@ impl EnDict {
             }
         }
 
-        results.sort_by(|a, b| b.1.total_cmp(&a.1));
+        results.sort_by(|a, b| b.1.total_cmp(&a.1).then_with(|| a.2.cmp(&b.2)));
         results.truncate(limit);
         results
     }
