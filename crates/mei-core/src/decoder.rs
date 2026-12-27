@@ -74,6 +74,7 @@ pub struct WordEdge {
     pub explicit_en_case: bool,
     pub is_prefix_completion: bool,
     pub from_user_dict: bool,
+    pub lm_calibrated: bool,
 }
 
 /// A decoded candidate ready for display and selection.
@@ -301,6 +302,7 @@ impl LatticeBuilder {
         explicit_en_case: bool,
         is_prefix_completion: bool,
         from_user_dict: bool,
+        lm_calibrated: bool,
         memory: &UserMemory,
     ) {
         let Some((char_count, static_ln)) = apply_tombstone(text, static_unigram_ln, memory) else {
@@ -336,6 +338,7 @@ impl LatticeBuilder {
                     explicit_en_case,
                     is_prefix_completion,
                     from_user_dict: merged_from_user,
+                    lm_calibrated,
                 };
             } else {
                 old.from_user_dict = merged_from_user;
@@ -362,6 +365,7 @@ impl LatticeBuilder {
                 explicit_en_case,
                 is_prefix_completion,
                 from_user_dict,
+                lm_calibrated,
             });
         }
     }
@@ -407,7 +411,8 @@ fn collect_zh_edges(
                        static_ln: f32,
                        pinyin_pen: f32,
                        precomputed_boost: Option<f32>,
-                       from_user: bool| {
+                       from_user: bool,
+                       lm_calibrated: bool| {
         let user_boost = precomputed_boost.unwrap_or_else(|| {
             if memory.zh_word_count() > 0 && !syls.is_empty() {
                 memory.zh_unigram_boost(syls, word)
@@ -427,6 +432,7 @@ fn collect_zh_edges(
             false,
             false,
             from_user,
+            lm_calibrated,
             memory,
         );
     };
@@ -559,6 +565,7 @@ fn collect_en_edges(
                         explicit_en_case,
                         false,
                         false,
+                        false,
                         memory,
                     );
 
@@ -580,6 +587,7 @@ fn collect_en_edges(
                                 0.0,
                                 ub,
                                 true,
+                                false,
                                 false,
                                 false,
                                 memory,
@@ -609,6 +617,7 @@ fn collect_en_edges(
                             ub,
                             explicit_en_case,
                             true,
+                            false,
                             false,
                             memory,
                         );
@@ -654,6 +663,7 @@ fn collect_en_edges(
                         explicit_en_case,
                         false,
                         true,
+                        false,
                         memory,
                     );
                 }
@@ -675,6 +685,7 @@ fn collect_en_edges(
                             explicit_en_case,
                             true,
                             true,
+                            false,
                             memory,
                         );
                     }
@@ -709,6 +720,7 @@ fn collect_en_edges(
                     true,
                     false,
                     false,
+                    false,
                     memory,
                 );
             }
@@ -728,7 +740,8 @@ fn collect_en_edges(
                     let base = -4.5 - 1.65 * span_len as f32;
                     let ub = memory.en_unigram_boost(text);
                     lattice.insert(
-                        start, end, text, Lang::En, &[], base, 0.0, ub, true, false, false, memory,
+                        start, end, text, Lang::En, &[], base, 0.0, ub, true, false, false, false,
+                        memory,
                     );
                 }
             }
@@ -742,7 +755,7 @@ fn collect_en_edges(
             let text = &input[start..end];
             let ub = memory.en_unigram_boost(text);
             lattice.insert(
-                start, end, text, Lang::En, &[], -8.5, 0.0, ub, true, false, false, memory,
+                start, end, text, Lang::En, &[], -8.5, 0.0, ub, true, false, false, false, memory,
             );
         }
     }
@@ -771,7 +784,10 @@ fn collect_en_edges(
                         .next()
                         .is_some()
                 }) {
-                    continue;
+                    // Once a shorter suffix (e.g. `c++`, `utf-8`) already matches `EnDict`
+                    // directly, stop extending leftward so we never fabricate bogus OOV
+                    // tokens (`ec++`, `gec++`) that swallow preceding Chinese pinyin.
+                    break;
                 }
                 let prefix_bytes = &bytes[tok_start..anchor_start];
                 let prefix_in_en = lex
@@ -786,7 +802,7 @@ fn collect_en_edges(
                 let ub = memory.en_unigram_boost(text);
                 lattice.insert(
                     tok_start, anchor_end, text, Lang::En, &[], base, 0.0, ub, true, false, false,
-                    memory,
+                    false, memory,
                 );
             }
         } else {
@@ -851,8 +867,9 @@ fn walk_zh_dict<F>(
     posting_limit: usize,
     emit: &mut F,
 ) where
-    F: FnMut(usize, usize, &str, &[SyllableId], f32, f32, Option<f32>, bool),
+    F: FnMut(usize, usize, &str, &[SyllableId], f32, f32, Option<f32>, bool, bool),
 {
+    let calibrated = dict.is_lm_calibrated();
     let depth = syl_stack.len();
     if depth >= 8 || pos >= dag.len {
         return;
@@ -887,7 +904,17 @@ fn walk_zh_dict<F>(
             };
             syl_stack.push(syl);
             for (word, ln_p) in dict.node_postings(child, lim) {
-                emit(word_start, next_pos, word, syl_stack, ln_p + layer_bias, next_pen, None, false);
+                emit(
+                    word_start,
+                    next_pos,
+                    word,
+                    syl_stack,
+                    ln_p + layer_bias,
+                    next_pen,
+                    None,
+                    false,
+                    calibrated,
+                );
             }
             walk_zh_dict(
                 dict,
@@ -929,6 +956,7 @@ fn walk_zh_dict<F>(
                             next_pen,
                             None,
                             false,
+                            calibrated,
                         );
                     }
                 }
@@ -963,9 +991,10 @@ fn collect_jianpin_shortcuts<F>(
     cfg: &DecoderConfig,
     emit: &mut F,
 ) where
-    F: FnMut(usize, usize, &str, &[SyllableId], f32, f32, Option<f32>, bool),
+    F: FnMut(usize, usize, &str, &[SyllableId], f32, f32, Option<f32>, bool, bool),
 {
     let len = bytes.len();
+    let sys_calibrated = lex.sys_zh.is_lm_calibrated();
 
     let emit_seq = |initials: &[u8], ends: &[usize], n: usize, emit: &mut F| {
         for k in 2..=n {
@@ -975,16 +1004,27 @@ fn collect_jianpin_shortcuts<F>(
             let end = ends[k - 1];
             let pen = cfg.jianpin_shortcut_penalty - 0.35 * (k as f32 - 2.0);
             for (word, ln_p) in lex.sys_zh.lookup_initials(key, 6) {
-                emit(start, end, word, &[], ln_p, pen, Some(0.0), false);
+                emit(start, end, word, &[], ln_p, pen, Some(0.0), false, sys_calibrated);
             }
             for ext in lex.ext_zhs {
+                let ext_cal = ext.is_lm_calibrated();
                 for (word, ln_p) in ext.lookup_initials(key, 4) {
-                    emit(start, end, word, &[], ln_p + cfg.ext_dict_bias, pen, Some(0.0), false);
+                    emit(
+                        start,
+                        end,
+                        word,
+                        &[],
+                        ln_p + cfg.ext_dict_bias,
+                        pen,
+                        Some(0.0),
+                        false,
+                        ext_cal,
+                    );
                 }
             }
             if memory.zh_word_count() > 0 {
                 for (word, syls, boost) in memory.lookup_zh_initials(key) {
-                    emit(start, end, word, syls, -9.0, pen + 0.3, Some(boost), true);
+                    emit(start, end, word, syls, -9.0, pen + 0.3, Some(boost), true, false);
                 }
             }
         }
@@ -1058,7 +1098,7 @@ fn walk_user_zh_exact<F>(
     memory: &UserMemory,
     emit: &mut F,
 ) where
-    F: FnMut(usize, usize, &str, &[SyllableId], f32, f32, Option<f32>, bool),
+    F: FnMut(usize, usize, &str, &[SyllableId], f32, f32, Option<f32>, bool, bool),
 {
     let depth = syl_stack.len();
     if depth >= 8 || pos >= dag.len {
@@ -1087,7 +1127,17 @@ fn walk_user_zh_exact<F>(
         syl_stack.push(syl);
         if memory.has_zh_prefix(syl_stack) {
             for (word, boost) in memory.lookup_zh_exact(syl_stack) {
-                emit(word_start, next_pos, word, syl_stack, -9.5, next_pen, Some(boost), true);
+                emit(
+                    word_start,
+                    next_pos,
+                    word,
+                    syl_stack,
+                    -9.5,
+                    next_pen,
+                    Some(boost),
+                    true,
+                    false,
+                );
             }
             if depth + 1 < 8 {
                 walk_user_zh_exact(
@@ -1257,19 +1307,23 @@ fn eval_step_scores(
                 && let Some(bg) = StaticLm::bigram_in_slice(prev.bg_keys, prev.bg_probs, p, c)
             {
                 let down_diff = (e.static_unigram_ln - lm.unigram_ln(c)).min(0.0);
-                let reading_adj = if e.char_count >= 2 { 0.35 * down_diff } else { down_diff };
+                let reading_adj = if e.lm_calibrated || e.char_count == 1 {
+                    down_diff
+                } else {
+                    0.35 * down_diff
+                };
                 (bg, reading_adj)
             } else {
                 // Probabilistic mixture `P_mix = 0.85 * P_lm + 0.15 * P_dict` in natural-log
                 // space (`logaddexp`), applied identically to `Some(c)` and `None` (`lm.unk_ln()`).
-                // Unlike geometric mean, a mixture stays strictly monotonic and never drags down
-                // high-frequency compounds that KenLM sub-segmented to `<unk>` (`要的`, `爱的`,
-                // `写一个`, `中国人民`), while letting strong LM unigrams dominate normal words.
+                // For LM-calibrated dictionaries (`static_unigram_ln = lm_u + ln P(reading|word)`),
+                // `down_diff` is the exact conditional reading log-prob for both 1-char and
+                // multi-char polyphones (`的/di`, `大夫/da'fu`, `成都/cheng'dou`).
                 let lm_u = match e.lm_id {
                     Some(c) => lm.unigram_ln(c),
                     None => lm.unk_ln(),
                 };
-                if e.lm_id.is_some() && e.char_count == 1 {
+                if e.lm_id.is_some() && (e.char_count == 1 || e.lm_calibrated) {
                     let down_diff = (e.static_unigram_ln - lm_u).min(0.0);
                     (prev.backoff + lm_u, down_diff)
                 } else {
@@ -1658,7 +1712,11 @@ fn collect_exact_zh_edges(
     cfg: &DecoderConfig,
 ) -> Vec<WordEdge> {
     let mut builder = LatticeBuilder::with_capacity(cfg.pagination_posting_limit);
-    let mut emit = |word: &str, static_ln: f32, precomputed_boost: Option<f32>, from_user: bool| {
+    let mut emit = |word: &str,
+                    static_ln: f32,
+                    precomputed_boost: Option<f32>,
+                    from_user: bool,
+                    lm_calibrated: bool| {
         let user_boost = precomputed_boost.unwrap_or_else(|| {
             if memory.zh_word_count() > 0 {
                 memory.zh_unigram_boost(syllables, word)
@@ -1678,21 +1736,24 @@ fn collect_exact_zh_edges(
             false,
             false,
             from_user,
+            lm_calibrated,
             memory,
         );
     };
 
+    let sys_cal = lex.sys_zh.is_lm_calibrated();
     for (word, ln_p) in lex.sys_zh.lookup_exact(syllables, cfg.pagination_posting_limit) {
-        emit(word, ln_p, None, false);
+        emit(word, ln_p, None, false, sys_cal);
     }
     for ext in lex.ext_zhs {
+        let ext_cal = ext.is_lm_calibrated();
         for (word, ln_p) in ext.lookup_exact(syllables, 16) {
-            emit(word, ln_p + cfg.ext_dict_bias, None, false);
+            emit(word, ln_p + cfg.ext_dict_bias, None, false, ext_cal);
         }
     }
     if memory.zh_word_count() > 0 {
         for (word, boost) in memory.lookup_zh_exact(syllables) {
-            emit(word, -9.5, Some(boost), true);
+            emit(word, -9.5, Some(boost), true, false);
         }
     }
 

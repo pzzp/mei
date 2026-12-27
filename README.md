@@ -4,7 +4,7 @@
 
 ## 核心特性
 
-- **零拷贝 `mmap` 架构**：静态中文词库、英文词库与 2-gram 语言模型均编译为 8 字节对齐 + CRC32 校验的二进制镜像，`mmap` 秒开（~25 ms），无堆指针。
+- **零拷贝 `mmap` 架构**：静态中文词库（默认采用 Fcitx5 `libime` `dict_sc.txt` 原配底座，~8.5 MB）、英文词库（`en_dict.txt` 真实词频 + 科技/混输补集）与 2-gram 语言模型均编译为 8 字节对齐 + CRC32 校验的二进制镜像，`mmap` 秒开（~15 ms），无堆指针。
 - **统一词图联合解码（Unified Lattice）**：
   - 414 标准全拼音节按 ASCII 字典序编码为 `SyllableId(u16)`，任意前缀/声母对应连续区间。
   - **Weighted Syllable DAG** 统一承载：精确全拼、尾缀补全、全简混拼、可配置声韵母模糊音（`z/zh`, `c/ch`, `s/sh`, `l/n`, `f/h`, `r/l`, `an/ang`, `en/eng`, `in/ing`, `ian/iang`, `uan/uang`）、高频手误容错（相邻字母换位如 `zhognguo`/`nihoa`/`shiuguo`、重键连击如 `zhonggguo`）及隔音符 `'`。
@@ -16,9 +16,9 @@
 ## Workspace 结构
 
 - `crates/mei-core/` — 纯 Rust 核心引擎（零平台/UI 依赖）：音节表、二进制镜像格式、词典与 2-gram LM、DAG、词图解码器、动态用户记忆、会话状态机。
-- `crates/mei-dictc/` — 词库与语言模型编译器：`.dict.yaml` / `.scel` / `.tsv` / ARPA 解析与二进制构建。
-- `crates/mei-cli/` — 命令行工具：`build`（编译主库与 LM）、`import`（导入第三方词库）、`tui`（交互式终端输入法模拟器）、`eval`（离线评测与延迟基准）、`trace`（单句因果打分诊断）。
-- `eval/cases.json` — 覆盖日常整句、多音字、简拼、模糊音、手误纠错、中英混输与纯中文防误切的 114 条离线评测用例。
+- `crates/mei-dictc/` — 词库与语言模型编译器：Fcitx5 `libime` / `.dict.yaml` / `.scel` / `.tsv` / ARPA 解析与二进制构建。
+- `crates/mei-cli/` — 命令行工具：`build`（编译主库与 LM，支持 `--source libime|rime-ice`）、`import`（导入第三方词库）、`tui`（交互式终端输入法模拟器）、`eval`（离线评测与延迟基准）、`trace`（单句因果打分诊断）。
+- `eval/cases.json` — 覆盖日常整句、多音字、简拼、模糊音、手误纠错、中英混输与纯中文防误切的 121 条离线评测用例。
 
 ## 快速上手
 
@@ -26,7 +26,10 @@
 
 ```bash
 cargo build --release --bin mei-cli
+# 默认使用 Fcitx5 libime 原配词库（dict_sc.txt + lm_sc.arpa + en_dict.txt）
 ./target/release/mei-cli build
+# 也可切换为雾凇拼音 rime-ice 主词库进行对比
+./target/release/mei-cli build --source rime-ice
 ```
 
 ### 2. 启动 TUI 输入法模拟器体验打字手感

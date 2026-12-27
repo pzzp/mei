@@ -19,6 +19,10 @@ pub const MAGIC_LM: [u8; 8] = *b"MEILM001";
 /// Flag bit 0 in `ImageHeader.flags`: marks an extension/third-party dictionary.
 pub const FLAG_EXTENSION_DICT: u32 = 1 << 0;
 
+/// Flag bit 1 in `ImageHeader.flags`: marks a Chinese dictionary whose posting scores
+/// are calibrated directly against `StaticLm` (`ln P(word) + ln P(reading | word)`).
+pub const FLAG_LM_CALIBRATED: u32 = 1 << 1;
+
 /// Quantization scale for natural-log probabilities stored in `i16`.
 /// Covers `ln(P)` in `[-32.7, +32.7]` with `0.001` resolution.
 pub const PROB_SCALE: f32 = 1000.0;

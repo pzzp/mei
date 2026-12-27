@@ -9,10 +9,12 @@ use mei_core::memory::{MemoryConfig, UserMemory};
 use mei_core::session::Engine;
 use mei_core::syllable::FuzzyFlags;
 use mei_dictc::{
-    load_cn_en_txt, load_en_yaml, load_scel, load_tsv, load_zh_yaml, load_zh_yaml_with_chars,
-    write_en_dict, write_lm_from_arpa, write_zh_dict, CharPinyinTable, EnBuildOptions, EnEntry,
-    LmBuildOptions, ZhBuildOptions,
+    load_cn_en_txt, load_en_yaml, load_libime_en, load_libime_zh, load_scel, load_tsv,
+    load_zh_yaml, load_zh_yaml_with_chars, score_libime_zh_entries, write_en_dict,
+    write_lm_from_arpa, write_zh_dict, write_zh_dict_scored, CharPinyinTable, EnBuildOptions,
+    EnEntry, LmBuildOptions, ZhBuildOptions,
 };
+use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 use std::time::Instant;
 
@@ -40,10 +42,21 @@ impl From<FuzzyArg> for FuzzyFlags {
     }
 }
 
+#[derive(Clone, Copy, Debug, ValueEnum)]
+enum DictSourceArg {
+    Libime,
+    RimeIce,
+}
+
 #[derive(Subcommand)]
 enum Commands {
-    /// Compile raw rime-ice dictionaries and ARPA 2-gram LM into zero-copy binary images.
+    /// Compile raw dictionaries and ARPA 2-gram LM into zero-copy binary images.
     Build {
+        /// Core dictionary source (`libime` pairs `dict_sc.txt` + `lm_sc.arpa`; `rime-ice` compiles Rime YAML).
+        #[arg(long, value_enum, default_value_t = DictSourceArg::Libime)]
+        source: DictSourceArg,
+        #[arg(long, default_value = "data/raw/fcitx")]
+        fcitx: PathBuf,
         #[arg(long, default_value = "data/raw/rime-ice")]
         rime_ice: PathBuf,
         #[arg(long, default_value = "data/raw/lm_sc.arpa")]
@@ -110,11 +123,13 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let cli = Cli::parse();
     match cli.command {
         Commands::Build {
+            source,
+            fcitx,
             rime_ice,
             arpa,
             out_dir,
             min_bigram_ln,
-        } => cmd_build(&rime_ice, &arpa, &out_dir, min_bigram_ln),
+        } => cmd_build(source, &fcitx, &rime_ice, &arpa, &out_dir, min_bigram_ln),
         Commands::Import {
             input,
             output,
@@ -157,101 +172,194 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 }
 
 fn cmd_build(
+    source: DictSourceArg,
+    fcitx: &Path,
     rime_ice: &Path,
     arpa: &Path,
     out_dir: &Path,
     min_bigram_ln: Option<f32>,
 ) -> Result<(), Box<dyn std::error::Error>> {
-    if !rime_ice.is_dir() {
-        return Err(format!("rime-ice directory not found: {}", rime_ice.display()).into());
-    }
     std::fs::create_dir_all(out_dir)?;
 
-    // 1. Chinese system dictionary from curated rime-ice tables (`8105 + base + ext + others`).
-    //    `tencent.dict.yaml` (flat weight=100 web phrases) is compiled separately as an optional
-    //    extension dict so it never overrides the 2-gram language model or bloats the core trie.
-    let t0 = Instant::now();
-    let mut zh_entries = Vec::new();
-    let mut zh_total_parsed = 0usize;
-    let mut zh_total_skipped = 0usize;
-    let mut char_table = CharPinyinTable::new();
+    // 1. Static 2-gram LM from ARPA (built first so `libime` mode pairs `dict_sc.txt` directly
+    //    with the exact quantized LM unigrams).
+    let lm_out = out_dir.join("zh_lm.meilm");
+    let compiled_lm = if arpa.exists() {
+        let t_lm = Instant::now();
+        let lm_stats = write_lm_from_arpa(arpa, &lm_out, &LmBuildOptions { min_bigram_ln })?;
+        println!(
+            "[zh_lm]  {} unigrams, {} bigrams (skipped {}, pruned {}, collisions {}), {:.2} MB in {:.2}s",
+            lm_stats.unigram_count,
+            lm_stats.bigram_count,
+            lm_stats.skipped_bigrams,
+            lm_stats.pruned_bigrams,
+            lm_stats.hash_collisions,
+            lm_stats.image_bytes as f64 / (1024.0 * 1024.0),
+            t_lm.elapsed().as_secs_f64()
+        );
+        Some(StaticLm::open(&lm_out)?)
+    } else {
+        println!("[zh_lm]  skipped ({} not found)", arpa.display());
+        None
+    };
 
-    for rel in [
-        "cn_dicts/8105.dict.yaml",
-        "cn_dicts/base.dict.yaml",
-        "cn_dicts/ext.dict.yaml",
-        "cn_dicts/others.dict.yaml",
-    ] {
-        let p = rime_ice.join(rel);
-        if p.exists() {
-            let (entries, st) = load_zh_yaml_with_chars(&p, &mut char_table)?;
-            zh_total_parsed += st.entries;
-            zh_total_skipped += st.skipped;
-            zh_entries.extend(entries);
+    // 2. Chinese system dictionary (`zh_sys.meidict`) and optional third-party extensions.
+    let t0 = Instant::now();
+    let zh_out = out_dir.join("zh_sys.meidict");
+    match source {
+        DictSourceArg::Libime => {
+            let dict_sc = fcitx.join("dict_sc.txt");
+            if !dict_sc.is_file() {
+                return Err(format!("libime dict_sc.txt not found: {}", dict_sc.display()).into());
+            }
+            let lm = compiled_lm.as_ref().ok_or_else(|| {
+                format!(
+                    "libime build requires ARPA LM to score dict_sc.txt (missing {})",
+                    arpa.display()
+                )
+            })?;
+            // Filter out Traditional/CJK-Ext-A glyphs when the standard Simplified 8105 table exists.
+            let allow_path = rime_ice.join("cn_dicts/8105.dict.yaml");
+            let allowed_chars: Option<HashSet<char>> = if allow_path.is_file() {
+                let (chars, _) = load_zh_yaml(&allow_path)?;
+                let set: HashSet<char> = chars
+                    .into_iter()
+                    .filter_map(|e| {
+                        let mut it = e.word.chars();
+                        match (it.next(), it.next()) {
+                            (Some(ch), None) => Some(ch),
+                            _ => None,
+                        }
+                    })
+                    .collect();
+                Some(set)
+            } else {
+                None
+            };
+            let (raw_entries, st) = load_libime_zh(&dict_sc, allowed_chars.as_ref())?;
+            if raw_entries.is_empty() {
+                return Err(format!("no valid entries parsed from {}", dict_sc.display()).into());
+            }
+            let scored = score_libime_zh_entries(raw_entries, lm);
+            let zh_stats = write_zh_dict_scored(&zh_out, scored, &ZhBuildOptions::default())?;
+            println!(
+                "[zh_sys] (libime) parsed {} (skipped {}) -> {} unique, {} nodes, {} initials, {:.2} MB in {:.2}s",
+                st.entries,
+                st.skipped,
+                zh_stats.unique_entries,
+                zh_stats.node_count,
+                zh_stats.initial_key_count,
+                zh_stats.image_bytes as f64 / (1024.0 * 1024.0),
+                t0.elapsed().as_secs_f64()
+            );
+        }
+        DictSourceArg::RimeIce => {
+            if !rime_ice.is_dir() {
+                return Err(format!("rime-ice directory not found: {}", rime_ice.display()).into());
+            }
+            let mut zh_entries = Vec::new();
+            let mut zh_total_parsed = 0usize;
+            let mut zh_total_skipped = 0usize;
+            let mut char_table = CharPinyinTable::new();
+
+            for rel in [
+                "cn_dicts/8105.dict.yaml",
+                "cn_dicts/base.dict.yaml",
+                "cn_dicts/ext.dict.yaml",
+                "cn_dicts/others.dict.yaml",
+            ] {
+                let p = rime_ice.join(rel);
+                if p.exists() {
+                    let (entries, st) = load_zh_yaml_with_chars(&p, &mut char_table)?;
+                    zh_total_parsed += st.entries;
+                    zh_total_skipped += st.skipped;
+                    zh_entries.extend(entries);
+                }
+            }
+            if zh_entries.is_empty() {
+                return Err(format!(
+                    "no Chinese dictionary entries found under {}",
+                    rime_ice.display()
+                )
+                .into());
+            }
+            let zh_stats = write_zh_dict(&zh_out, zh_entries, &ZhBuildOptions::default())?;
+            println!(
+                "[zh_sys] (rime-ice) parsed {} (skipped {}) -> {} unique, {} nodes, {} initials, {:.2} MB in {:.2}s",
+                zh_total_parsed,
+                zh_total_skipped,
+                zh_stats.unique_entries,
+                zh_stats.node_count,
+                zh_stats.initial_key_count,
+                zh_stats.image_bytes as f64 / (1024.0 * 1024.0),
+                t0.elapsed().as_secs_f64()
+            );
+
+            let tencent_path = rime_ice.join("cn_dicts/tencent.dict.yaml");
+            if tencent_path.exists() {
+                let tt = Instant::now();
+                let (t_entries, t_parse) = load_zh_yaml_with_chars(&tencent_path, &mut char_table)?;
+                let t_out = out_dir.join("ext_tencent.meidict");
+                let t_stats = write_zh_dict(
+                    &t_out,
+                    t_entries,
+                    &ZhBuildOptions {
+                        is_extension: true,
+                        ..Default::default()
+                    },
+                )?;
+                println!(
+                    "[ext_tx] parsed {} (skipped {}) -> {} unique, {:.2} MB in {:.2}s (optional)",
+                    t_parse.entries,
+                    t_parse.skipped,
+                    t_stats.unique_entries,
+                    t_stats.image_bytes as f64 / (1024.0 * 1024.0),
+                    tt.elapsed().as_secs_f64()
+                );
+            }
         }
     }
-    if zh_entries.is_empty() {
-        return Err(format!("no Chinese dictionary entries found under {}", rime_ice.display()).into());
-    }
-    let zh_out = out_dir.join("zh_sys.meidict");
-    let zh_stats = write_zh_dict(&zh_out, zh_entries, &ZhBuildOptions::default())?;
-    println!(
-        "[zh_sys] parsed {} (skipped {}) -> {} unique, {} nodes, {} initials, {:.2} MB in {:.2}s",
-        zh_total_parsed,
-        zh_total_skipped,
-        zh_stats.unique_entries,
-        zh_stats.node_count,
-        zh_stats.initial_key_count,
-        zh_stats.image_bytes as f64 / (1024.0 * 1024.0),
-        t0.elapsed().as_secs_f64()
-    );
 
-    let tencent_path = rime_ice.join("cn_dicts/tencent.dict.yaml");
-    if tencent_path.exists() {
-        let tt = Instant::now();
-        let (t_entries, t_parse) = load_zh_yaml_with_chars(&tencent_path, &mut char_table)?;
-        let t_out = out_dir.join("ext_tencent.meidict");
-        let t_stats = write_zh_dict(
-            &t_out,
-            t_entries,
-            &ZhBuildOptions {
-                is_extension: true,
-                ..Default::default()
-            },
-        )?;
-        println!(
-            "[ext_tx] parsed {} (skipped {}) -> {} unique, {:.2} MB in {:.2}s (optional)",
-            t_parse.entries,
-            t_parse.skipped,
-            t_stats.unique_entries,
-            t_stats.image_bytes as f64 / (1024.0 * 1024.0),
-            tt.elapsed().as_secs_f64()
-        );
-    }
-
-    // 2. English dictionary from melt_eng.dict.yaml (or en_dicts/en + en_ext) + developer essentials.
+    // 3. English & mixed-script dictionary (`en_sys.meidict`).
     let t1 = Instant::now();
     let mut en_entries: Vec<EnEntry> = Vec::new();
-    let melt_eng = rime_ice.join("melt_eng.dict.yaml");
-    if melt_eng.exists() {
-        let (es, _st) = load_en_yaml(&melt_eng)?;
-        en_entries.extend(es);
-    } else {
-        for rel in ["en_dicts/en.dict.yaml", "en_dicts/en_ext.dict.yaml"] {
-            let p = rime_ice.join(rel);
-            if p.exists() {
-                let (es, _) = load_en_yaml(&p)?;
+    match source {
+        DictSourceArg::Libime => {
+            let en_txt = fcitx.join("en_dict.txt");
+            if en_txt.is_file() {
+                let (es, _) = load_libime_en(&en_txt)?;
                 en_entries.extend(es);
+            }
+            // Supplement curated developer terms (`C++`, `UTF-8`, `GitHub`, `K8s`, ...) and
+            // ZH-EN mixed compounds (`B站`, `U盘`, `T恤`) without flattening `en_dict.txt`
+            // general-vocabulary frequencies.
+            let en_ext = rime_ice.join("en_dicts/en_ext.dict.yaml");
+            if en_ext.is_file() {
+                let (es, _) = load_en_yaml(&en_ext)?;
+                en_entries.extend(es);
+            }
+        }
+        DictSourceArg::RimeIce => {
+            let melt_eng = rime_ice.join("melt_eng.dict.yaml");
+            if melt_eng.exists() {
+                let (es, _) = load_en_yaml(&melt_eng)?;
+                en_entries.extend(es);
+            } else {
+                for rel in ["en_dicts/en.dict.yaml", "en_dicts/en_ext.dict.yaml"] {
+                    let p = rime_ice.join(rel);
+                    if p.exists() {
+                        let (es, _) = load_en_yaml(&p)?;
+                        en_entries.extend(es);
+                    }
+                }
             }
         }
     }
     let cn_en = rime_ice.join("en_dicts/cn_en.txt");
-    if cn_en.exists() {
+    if cn_en.is_file() {
         let (es, _) = load_cn_en_txt(&cn_en)?;
         en_entries.extend(es);
     }
-    // Supplement only modern tech terms absent from rime-ice `en_dicts/` at standard weight (1.0),
-    // with no privileged weight boosts that would override Chinese single syllables (e.g. tui/gui/go).
     for &word in SUPPLEMENTAL_EN_WORDS {
         en_entries.push(EnEntry {
             word: word.to_string(),
@@ -269,29 +377,6 @@ fn cmd_build(
         en_stats.image_bytes as f64 / (1024.0 * 1024.0),
         t1.elapsed().as_secs_f64()
     );
-
-    // 3. Static 2-gram LM from ARPA.
-    if arpa.exists() {
-        let t2 = Instant::now();
-        let lm_out = out_dir.join("zh_lm.meilm");
-        let lm_stats = write_lm_from_arpa(
-            arpa,
-            &lm_out,
-            &LmBuildOptions { min_bigram_ln },
-        )?;
-        println!(
-            "[zh_lm]  {} unigrams, {} bigrams (skipped {}, pruned {}, collisions {}), {:.2} MB in {:.2}s",
-            lm_stats.unigram_count,
-            lm_stats.bigram_count,
-            lm_stats.skipped_bigrams,
-            lm_stats.pruned_bigrams,
-            lm_stats.hash_collisions,
-            lm_stats.image_bytes as f64 / (1024.0 * 1024.0),
-            t2.elapsed().as_secs_f64()
-        );
-    } else {
-        println!("[zh_lm]  skipped ({} not found)", arpa.display());
-    }
 
     Ok(())
 }

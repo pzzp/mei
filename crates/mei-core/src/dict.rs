@@ -2,7 +2,8 @@
 
 use crate::format::{
     dequantize_ln, en_char_to_bit, EnTrieNode, FormatError, InitialEntry, MappedImage, Posting,
-    ZhTrieNode, EN_ALPHABET_SIZE, FLAG_EXTENSION_DICT, MAGIC_EN_DICT, MAGIC_ZH_DICT,
+    ZhTrieNode, EN_ALPHABET_SIZE, FLAG_EXTENSION_DICT, FLAG_LM_CALIBRATED, MAGIC_EN_DICT,
+    MAGIC_ZH_DICT,
 };
 use crate::syllable::{SyllableId, SyllableRange, SYLLABLE_COUNT};
 use std::path::Path;
@@ -98,6 +99,11 @@ impl ZhDict {
     #[inline]
     pub fn is_extension(&self) -> bool {
         (self.image.flags() & FLAG_EXTENSION_DICT) != 0
+    }
+
+    #[inline]
+    pub fn is_lm_calibrated(&self) -> bool {
+        (self.image.flags() & FLAG_LM_CALIBRATED) != 0
     }
 
     #[inline]

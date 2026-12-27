@@ -46,7 +46,7 @@ impl Default for DagConfig {
             prefix_penalty: -0.35,
             jianpin_1_penalty: -2.4,
             jianpin_2_penalty: -1.5,
-            fuzzy_penalty: -0.55,
+            fuzzy_penalty: -0.75,
             typo_swap_penalty: -3.4,
             typo_dup_penalty: -3.2,
         }
@@ -116,7 +116,7 @@ impl SyllableDag {
                 let s = std::str::from_utf8(&bytes[start..len]).expect("ascii");
                 if let Some(range) = lookup_prefix_range(s) {
                     let pen = if tail_span == 1 && len > 1 {
-                        cfg.prefix_penalty - 0.45
+                        cfg.prefix_penalty - 1.30
                     } else {
                         cfg.prefix_penalty
                     };

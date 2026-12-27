@@ -270,7 +270,7 @@ fn score_en_entry(entry: &KeyedEnEntry, opts: &EnBuildOptions) -> f32 {
     } else {
         -opts.len_penalty_per_char * len.saturating_sub(4) as f32
     };
-    let weight_adj = (0.4 * ((entry.weight + 1.0) * 0.5).ln()) as f32;
+    let weight_adj = (0.45 * ((entry.weight + 0.01) / 1.01).ln()) as f32;
     // Slight preference when `word` matches `code` directly rather than expanding an alias.
     let alias_adj = if entry.word.eq_ignore_ascii_case(&entry.code_lower) {
         0.0

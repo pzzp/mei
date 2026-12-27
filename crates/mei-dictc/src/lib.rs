@@ -4,6 +4,7 @@
 //! ARPA n-gram language models into zero-copy binary images consumed by `mei-core`.
 
 pub mod en_builder;
+pub mod libime_parser;
 pub mod lm_builder;
 pub mod scel_parser;
 pub mod tsv_parser;
@@ -15,6 +16,10 @@ use mei_core::syllable::SyllableId;
 use std::fmt;
 
 pub use en_builder::{build_en_dict, write_en_dict, EnBuildOptions, EnBuildStats};
+pub use libime_parser::{
+    load_libime_en, load_libime_zh, parse_libime_en_str, parse_libime_zh_str,
+    score_libime_zh_entries, LibimeZhEntry,
+};
 pub use lm_builder::{
     build_lm_from_file, build_lm_from_reader, write_lm_from_arpa, LmBuildOptions, LmBuildStats,
 };
@@ -24,7 +29,10 @@ pub use yaml_parser::{
     load_cn_en_txt, load_en_yaml, load_zh_yaml, load_zh_yaml_with_chars, parse_cn_en_txt_str,
     parse_en_yaml_str, parse_zh_yaml_str, CharPinyinTable,
 };
-pub use zh_builder::{build_zh_dict, write_zh_dict, ZhBuildOptions, ZhBuildStats};
+pub use zh_builder::{
+    build_zh_dict, build_zh_dict_scored, write_zh_dict, write_zh_dict_scored, ScoredZhEntry,
+    ZhBuildOptions, ZhBuildStats,
+};
 
 /// Canonical Chinese dictionary entry shared across all parsers and `zh_builder`.
 #[derive(Debug, Clone, PartialEq)]

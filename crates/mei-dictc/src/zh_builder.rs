@@ -4,7 +4,7 @@ use crate::{CompileError, ZhEntry};
 use mei_core::dict::ZhDict;
 use mei_core::format::{
     quantize_ln, serialize_image, InitialEntry, Posting, ZhTrieNode, FLAG_EXTENSION_DICT,
-    MAGIC_ZH_DICT,
+    FLAG_LM_CALIBRATED, MAGIC_ZH_DICT,
 };
 use mei_core::syllable::{pack_syllable_initials, SyllableId, SYLLABLE_COUNT};
 use std::collections::{HashMap, VecDeque};
@@ -18,7 +18,17 @@ use std::path::Path;
 const MAIN_LN_TEMPERATURE: f64 = 0.84;
 const MAIN_LN_MIN: f64 = -18.0;
 const MAIN_LN_MAX: f64 = -2.5;
+const SCORED_LN_MAX: f32 = -0.01;
 const MIN_EFFECTIVE_DENOM_RATIO: f64 = 30.0;
+
+/// Chinese dictionary entry with pre-calibrated natural-log probability `ln P(word, reading)`,
+/// used when entries are scored directly against a `StaticLm` (e.g. Fcitx5 `libime` `dict_sc.txt`).
+#[derive(Debug, Clone, PartialEq)]
+pub struct ScoredZhEntry {
+    pub word: String,
+    pub syllables: Vec<SyllableId>,
+    pub ln_prob: f32,
+}
 
 #[derive(Debug, Clone)]
 pub struct ZhBuildOptions {
@@ -57,7 +67,7 @@ struct TempNode {
     postings: Vec<(u32, u16, i16)>,
 }
 
-/// Compiles `entries` into a validated `ZhDict` binary image.
+/// Compiles frequency-weighted `entries` into a validated `ZhDict` binary image.
 pub fn build_zh_dict(
     entries: Vec<ZhEntry>,
     opts: &ZhBuildOptions,
@@ -76,10 +86,7 @@ pub fn build_zh_dict(
         })
         .collect();
 
-    // Sort by `(syllables, word)` so duplicates are adjacent AND trie insertion runs in O(1)
-    // per step with children automatically in strictly ascending `syllable_id` order.
     deduped.sort_by(|a, b| a.syllables.cmp(&b.syllables).then_with(|| a.word.cmp(&b.word)));
-
     let mut write_idx = 0usize;
     for read_idx in 0..deduped.len() {
         if write_idx > 0
@@ -99,22 +106,85 @@ pub fn build_zh_dict(
     deduped.truncate(write_idx);
 
     let scores_q = score_entries(&deduped, opts);
+    let keyed: Vec<(String, Vec<SyllableId>, i16)> = deduped
+        .into_iter()
+        .zip(scores_q)
+        .map(|(e, q)| (e.word, e.syllables, q))
+        .collect();
+    compile_zh_dict(keyed, input_entries, opts, false)
+}
 
+/// Compiles pre-calibrated `ScoredZhEntry` items (`ln P(word, reading)`) into a validated
+/// `ZhDict` binary image without re-normalizing probabilities.
+pub fn build_zh_dict_scored(
+    entries: Vec<ScoredZhEntry>,
+    opts: &ZhBuildOptions,
+) -> Result<(Vec<u8>, ZhBuildStats), CompileError> {
+    let input_entries = entries.len();
+    let mut deduped: Vec<ScoredZhEntry> = entries
+        .into_iter()
+        .filter(|e| {
+            !e.word.is_empty()
+                && !e.syllables.is_empty()
+                && e.ln_prob.is_finite()
+                && e.syllables
+                    .iter()
+                    .all(|s| s.0 >= 1 && (s.0 as usize) <= SYLLABLE_COUNT)
+        })
+        .collect();
+
+    deduped.sort_by(|a, b| a.syllables.cmp(&b.syllables).then_with(|| a.word.cmp(&b.word)));
+    let mut write_idx = 0usize;
+    for read_idx in 0..deduped.len() {
+        if write_idx > 0
+            && deduped[write_idx - 1].syllables == deduped[read_idx].syllables
+            && deduped[write_idx - 1].word == deduped[read_idx].word
+        {
+            if deduped[read_idx].ln_prob > deduped[write_idx - 1].ln_prob {
+                deduped[write_idx - 1].ln_prob = deduped[read_idx].ln_prob;
+            }
+        } else {
+            if write_idx != read_idx {
+                deduped.swap(write_idx, read_idx);
+            }
+            write_idx += 1;
+        }
+    }
+    deduped.truncate(write_idx);
+
+    let keyed: Vec<(String, Vec<SyllableId>, i16)> = deduped
+        .into_iter()
+        .map(|e| {
+            let clamped = e.ln_prob.clamp(MAIN_LN_MIN as f32, SCORED_LN_MAX);
+            (e.word, e.syllables, quantize_ln(clamped))
+        })
+        .collect();
+    compile_zh_dict(keyed, input_entries, opts, !opts.is_extension)
+}
+
+/// Shared trie / BFS / initial-shortcut / binary serialization core.
+/// Assumes `entries` is already sorted and deduplicated by `(syllables, word)`.
+fn compile_zh_dict(
+    entries: Vec<(String, Vec<SyllableId>, i16)>,
+    input_entries: usize,
+    opts: &ZhBuildOptions,
+    lm_calibrated: bool,
+) -> Result<(Vec<u8>, ZhBuildStats), CompileError> {
     // Intern all unique words into a single UTF-8 string pool.
     let mut strings = Vec::new();
-    let mut str_intern: HashMap<&str, (u32, u16)> = HashMap::with_capacity(deduped.len());
-    let mut str_spans: Vec<(u32, u16)> = Vec::with_capacity(deduped.len());
+    let mut str_intern: HashMap<&str, (u32, u16)> = HashMap::with_capacity(entries.len());
+    let mut str_spans: Vec<(u32, u16)> = Vec::with_capacity(entries.len());
 
-    for e in &deduped {
-        let span = if let Some(&existing) = str_intern.get(e.word.as_str()) {
+    for (word, _, _) in &entries {
+        let span = if let Some(&existing) = str_intern.get(word.as_str()) {
             existing
         } else {
             let off = u32::try_from(strings.len())
                 .map_err(|_| CompileError::InvalidInput("zh string pool exceeds u32".into()))?;
-            let len = u16::try_from(e.word.len())
+            let len = u16::try_from(word.len())
                 .map_err(|_| CompileError::InvalidInput("word exceeds u16 byte length".into()))?;
-            strings.extend_from_slice(e.word.as_bytes());
-            str_intern.insert(e.word.as_str(), (off, len));
+            strings.extend_from_slice(word.as_bytes());
+            str_intern.insert(word.as_str(), (off, len));
             (off, len)
         };
         str_spans.push(span);
@@ -127,11 +197,9 @@ pub fn build_zh_dict(
     }];
     let mut raw_initials: Vec<(u64, u32, u16, i16)> = Vec::new();
 
-    for ((entry, &log_prob_q), &(str_off, str_len)) in
-        deduped.iter().zip(&scores_q).zip(&str_spans)
-    {
+    for ((_, syllables, log_prob_q), &(str_off, str_len)) in entries.iter().zip(&str_spans) {
         let mut cur = 0u32;
-        for &syl in &entry.syllables {
+        for &syl in syllables {
             let sid = syl.0;
             if let Some(&(last_sid, child_id)) = temp_nodes[cur as usize].children.last()
                 && last_sid == sid
@@ -156,19 +224,19 @@ pub fn build_zh_dict(
         }
         temp_nodes[cur as usize]
             .postings
-            .push((str_off, str_len, log_prob_q));
+            .push((str_off, str_len, *log_prob_q));
 
-        if (2..=8).contains(&entry.syllables.len())
+        if (2..=8).contains(&syllables.len())
             && opts.max_initial_postings > 0
-            && let Some(key) = pack_syllable_initials(&entry.syllables)
+            && let Some(key) = pack_syllable_initials(syllables)
         {
-            raw_initials.push((key, str_off, str_len, log_prob_q));
+            raw_initials.push((key, str_off, str_len, *log_prob_q));
         }
     }
 
     // BFS flatten into contiguous `ZhTrieNode[]` and `Posting[]`.
     let mut bfs_nodes: Vec<ZhTrieNode> = Vec::with_capacity(temp_nodes.len());
-    let mut postings: Vec<Posting> = Vec::with_capacity(deduped.len());
+    let mut postings: Vec<Posting> = Vec::with_capacity(entries.len());
     let mut queue: VecDeque<u32> = VecDeque::with_capacity(temp_nodes.len());
 
     bfs_nodes.push(ZhTrieNode {
@@ -273,11 +341,13 @@ pub fn build_zh_dict(
         });
     }
 
-    let flags = if opts.is_extension {
-        FLAG_EXTENSION_DICT
-    } else {
-        0
-    };
+    let mut flags = 0u32;
+    if opts.is_extension {
+        flags |= FLAG_EXTENSION_DICT;
+    }
+    if lm_calibrated {
+        flags |= FLAG_LM_CALIBRATED;
+    }
     let bytes = serialize_image(
         MAGIC_ZH_DICT,
         flags,
@@ -295,7 +365,7 @@ pub fn build_zh_dict(
 
     let stats = ZhBuildStats {
         input_entries,
-        unique_entries: deduped.len(),
+        unique_entries: entries.len(),
         node_count: bfs_nodes.len(),
         initial_key_count: initials.len(),
         string_pool_bytes: strings.len(),
@@ -311,6 +381,17 @@ pub fn write_zh_dict<P: AsRef<Path>>(
     opts: &ZhBuildOptions,
 ) -> Result<ZhBuildStats, CompileError> {
     let (bytes, stats) = build_zh_dict(entries, opts)?;
+    fs::write(path, bytes)?;
+    Ok(stats)
+}
+
+/// Compiles pre-calibrated `ScoredZhEntry` items and writes the resulting `.meidict` to `path`.
+pub fn write_zh_dict_scored<P: AsRef<Path>>(
+    path: P,
+    entries: Vec<ScoredZhEntry>,
+    opts: &ZhBuildOptions,
+) -> Result<ZhBuildStats, CompileError> {
+    let (bytes, stats) = build_zh_dict_scored(entries, opts)?;
     fs::write(path, bytes)?;
     Ok(stats)
 }
@@ -475,6 +556,43 @@ mod tests {
         assert!((-16.01..=-14.49).contains(&hi));
         assert!((-16.01..=-14.49).contains(&lo));
         assert!(hi > lo);
+    }
+
+    #[test]
+    fn scored_zh_dict_preserves_calibrated_log_probs() {
+        let entries = vec![
+            ScoredZhEntry {
+                word: "的".into(),
+                syllables: vec![lookup_exact("de").unwrap()],
+                ln_prob: -3.11,
+            },
+            ScoredZhEntry {
+                word: "的".into(),
+                syllables: vec![lookup_exact("di").unwrap()],
+                ln_prob: -11.13,
+            },
+            ScoredZhEntry {
+                word: "地".into(),
+                syllables: vec![lookup_exact("di").unwrap()],
+                ln_prob: -7.07,
+            },
+            ScoredZhEntry {
+                word: "地".into(),
+                syllables: vec![lookup_exact("di").unwrap()],
+                ln_prob: -9.50, // duplicate lower prob ignored
+            },
+        ];
+        let (bytes, stats) = build_zh_dict_scored(entries, &ZhBuildOptions::default()).unwrap();
+        assert_eq!(stats.unique_entries, 3);
+        let dict = ZhDict::from_bytes(&bytes).unwrap();
+        assert!(dict.is_lm_calibrated());
+        assert!(!dict.is_extension());
+        let di_hits: Vec<(&str, f32)> = dict.lookup_exact(&[lookup_exact("di").unwrap()], 5).collect();
+        assert_eq!(di_hits.len(), 2);
+        assert_eq!(di_hits[0].0, "地");
+        assert!((di_hits[0].1 - (-7.07)).abs() < 0.01);
+        assert_eq!(di_hits[1].0, "的");
+        assert!((di_hits[1].1 - (-11.13)).abs() < 0.01);
     }
 
     #[test]

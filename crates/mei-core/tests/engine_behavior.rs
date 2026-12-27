@@ -6,7 +6,7 @@ use mei_core::decoder::{format_segments_text, CandidateKind, DecoderConfig};
 use mei_core::dict::{EnDict, ZhDict};
 use mei_core::format::{
     en_char_to_bit, hash_word, quantize_ln, serialize_image, EnTrieNode, InitialEntry, LmUnigram,
-    Posting, ZhTrieNode, MAGIC_EN_DICT, MAGIC_LM, MAGIC_ZH_DICT,
+    Posting, ZhTrieNode, FLAG_LM_CALIBRATED, MAGIC_EN_DICT, MAGIC_LM, MAGIC_ZH_DICT,
 };
 use mei_core::lm::StaticLm;
 use mei_core::memory::{Lang, LearnedSegment, MemoryConfig, UserMemory};
@@ -17,6 +17,10 @@ use std::io::Write;
 
 /// Minimal test builder for `ZhDict` images so `mei-core` tests remain self-contained.
 fn build_test_zh_dict(entries: &[(&str, &str, f32)]) -> ZhDict {
+    build_test_zh_dict_with_flags(entries, 0)
+}
+
+fn build_test_zh_dict_with_flags(entries: &[(&str, &str, f32)], flags: u32) -> ZhDict {
     #[derive(Default)]
     struct Node {
         children: BTreeMap<u16, usize>,
@@ -127,7 +131,7 @@ fn build_test_zh_dict(entries: &[(&str, &str, f32)]) -> ZhDict {
 
     let bytes = serialize_image(
         MAGIC_ZH_DICT,
-        0,
+        flags,
         &[
             bytemuck::cast_slice(&nodes),
             bytemuck::cast_slice(&postings),
@@ -980,4 +984,70 @@ fn corrupt_images_rejected_for_zh_en_and_lm() {
         ],
     );
     assert!(StaticLm::from_bytes(&lm_unsorted_b).is_err());
+}
+
+#[test]
+fn calibrated_multichar_polyphone_applies_conditional_reading_penalty() {
+    // Models `大夫` (`lm_u = -11.16`, `da'fu` cond_ln = -1.32 -> -12.48, `dai'fu` cond_ln = -0.31 -> -11.47)
+    // competing against `答复` (`lm_u = -11.67`, `da'fu` cond_ln = 0.0 -> -11.67).
+    let zh = build_test_zh_dict_with_flags(
+        &[
+            ("答复", "da fu", -11.67),
+            ("大夫", "da fu", -12.48),
+            ("大夫", "dai fu", -11.47),
+            ("代付", "dai fu", -14.01),
+        ],
+        FLAG_LM_CALIBRATED,
+    );
+    let lm = build_test_lm(
+        &[
+            ("<unk>", -14.44, 0.0),
+            ("答复", -11.67, -0.4),
+            ("大夫", -11.16, -0.36),
+            ("代付", -14.01, 0.0),
+        ],
+        &[],
+    );
+    let engine = Engine::new(
+        zh,
+        None,
+        Some(lm),
+        UserMemory::in_memory(MemoryConfig::default()),
+        DecoderConfig::default(),
+    );
+
+    let dafu = engine.decode_raw("dafu", None);
+    let dafu_texts: Vec<&str> = dafu.candidates.iter().take(2).map(|c| c.text.as_str()).collect();
+    assert_eq!(dafu_texts, vec!["答复", "大夫"]);
+
+    let daifu = engine.decode_raw("daifu", None);
+    assert_eq!(daifu.candidates[0].text, "大夫");
+}
+
+#[test]
+fn symbol_anchored_known_en_token_does_not_swallow_preceding_pinyin() {
+    let zh = build_test_zh_dict(&[
+        ("写", "xie", -8.0),
+        ("一", "yi", -4.7),
+        ("个", "ge", -5.2),
+        ("程序", "cheng xu", -9.0),
+    ]);
+    let en = build_test_en_dict(&[("C++", -9.5)]);
+    let engine = Engine::new(
+        zh,
+        Some(en),
+        None,
+        UserMemory::in_memory(MemoryConfig::default()),
+        DecoderConfig::default(),
+    );
+    let res = engine.decode_raw("xieyigec++chengxu", None);
+    assert_eq!(res.candidates[0].text, "写一个 C++ 程序");
+    assert!(
+        !res.candidates
+            .iter()
+            .filter(|c| c.kind != CandidateKind::RawAscii)
+            .any(|c| c.text.contains("gec++")),
+        "known suffix `c++` must not fabricate bogus OOV `gec++`: {:?}",
+        res.candidates.iter().map(|c| &c.text).collect::<Vec<_>>()
+    );
 }
