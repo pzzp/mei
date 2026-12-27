@@ -16,6 +16,7 @@ const LM_SECTION_COUNT: usize = 4;
 /// `((prev_lm_id as u64) << 32) | (curr_lm_id as u64)`.
 pub struct StaticLm {
     image: MappedImage,
+    unk_ln: f32,
 }
 
 impl StaticLm {
@@ -47,12 +48,31 @@ impl StaticLm {
         if b_keys.windows(2).any(|p| p[0] >= p[1]) {
             return Err(FormatError::InvalidSection("lm bigram keys not strictly sorted"));
         }
-        Ok(Self { image })
+        let unk_hash = hash_word("<unk>");
+        let unk_ln = u_hashes
+            .binary_search(&unk_hash)
+            .ok()
+            .map(|idx| dequantize_ln(u_entries[idx].log_prob_q))
+            .unwrap_or_else(|| {
+                u_entries
+                    .iter()
+                    .map(|e| dequantize_ln(e.log_prob_q))
+                    .reduce(f32::min)
+                    .unwrap_or(-14.5)
+            });
+        Ok(Self { image, unk_ln })
     }
 
     #[inline]
     pub fn unigram_count(&self) -> usize {
         self.unigram_hashes().len()
+    }
+
+    /// Natural-log unigram floor for words absent from the LM (`<unk>` if present,
+    /// otherwise the minimum unigram probability in the model).
+    #[inline]
+    pub fn unk_ln(&self) -> f32 {
+        self.unk_ln
     }
 
     #[inline]

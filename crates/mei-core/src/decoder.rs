@@ -1178,6 +1178,13 @@ struct StepScores {
 }
 
 #[inline]
+fn log_add_exp(a: f32, b: f32) -> f32 {
+    let hi = a.max(b);
+    let lo = a.min(b);
+    hi + (lo - hi).exp().ln_1p()
+}
+
+#[inline]
 fn is_explicit_en_text(text: &str, lang: Lang) -> bool {
     lang == Lang::En && text.bytes().any(|b| !b.is_ascii_lowercase())
 }
@@ -1245,36 +1252,40 @@ fn eval_step_scores(
     cfg: &DecoderConfig,
 ) -> StepScores {
     let (lm_score, reading_adj) = match (e.lang, lm) {
-        (Lang::Zh, Some(lm)) => match e.lm_id {
-            Some(c) => {
-                let lm_u = lm.unigram_ln(c);
-                let down_diff = (e.static_unigram_ln - lm_u).min(0.0);
-                if let Some(bg) = prev
-                    .lm_id
-                    .and_then(|p| StaticLm::bigram_in_slice(prev.bg_keys, prev.bg_probs, p, c))
-                {
-                    let reading_adj = if e.char_count >= 2 { 0.35 * down_diff } else { down_diff };
-                    (bg, reading_adj)
-                } else if e.char_count >= 2 {
-                    // Equivalent to `lm_u + 0.35 * (static - lm_u)`: matches the bigram-hit
-                    // `0.35 * down_diff` when `static <= lm_u` and smoothly blends curated
-                    // compound frequency upward when ARPA sub-segmented the phrase.
-                    (prev.backoff + 0.65 * lm_u + 0.35 * e.static_unigram_ln, 0.0)
-                } else {
+        (Lang::Zh, Some(lm)) => {
+            if let (Some(p), Some(c)) = (prev.lm_id, e.lm_id)
+                && let Some(bg) = StaticLm::bigram_in_slice(prev.bg_keys, prev.bg_probs, p, c)
+            {
+                let down_diff = (e.static_unigram_ln - lm.unigram_ln(c)).min(0.0);
+                let reading_adj = if e.char_count >= 2 { 0.35 * down_diff } else { down_diff };
+                (bg, reading_adj)
+            } else {
+                // Probabilistic mixture `P_mix = 0.85 * P_lm + 0.15 * P_dict` in natural-log
+                // space (`logaddexp`), applied identically to `Some(c)` and `None` (`lm.unk_ln()`).
+                // Unlike geometric mean, a mixture stays strictly monotonic and never drags down
+                // high-frequency compounds that KenLM sub-segmented to `<unk>` (`要的`, `爱的`,
+                // `写一个`, `中国人民`), while letting strong LM unigrams dominate normal words.
+                let lm_u = match e.lm_id {
+                    Some(c) => lm.unigram_ln(c),
+                    None => lm.unk_ln(),
+                };
+                if e.lm_id.is_some() && e.char_count == 1 {
+                    let down_diff = (e.static_unigram_ln - lm_u).min(0.0);
                     (prev.backoff + lm_u, down_diff)
+                } else {
+                    const LN_LM_WEIGHT: f32 = -0.162_518_93; // ln(0.85)
+                    const LN_DICT_WEIGHT: f32 = -1.897_12;   // ln(0.15)
+                    let mix_u = log_add_exp(lm_u + LN_LM_WEIGHT, e.static_unigram_ln + LN_DICT_WEIGHT);
+                    let oov_len_adj = if e.lm_id.is_none() && !e.from_user_dict && e.char_count >= 3
+                    {
+                        -1.2 * (e.char_count as f32 - 2.0)
+                    } else {
+                        0.0
+                    };
+                    (prev.backoff + mix_u + oov_len_adj, 0.0)
                 }
             }
-            None => {
-                // Continuous length decay for OOV static phrases (no discontinuity cliff),
-                // exempting user-learned compounds so newly created phrases rank cleanly.
-                let oov_len_adj = if !e.from_user_dict && e.char_count >= 3 {
-                    -1.2 * (e.char_count as f32 - 2.0)
-                } else {
-                    0.0
-                };
-                (prev.backoff + e.static_unigram_ln + oov_len_adj, 0.0)
-            }
-        },
+        }
         (Lang::En, Some(_)) => {
             let trans = match (prev.lm_id, e.lm_id) {
                 (Some(p), Some(c)) => StaticLm::bigram_in_slice(prev.bg_keys, prev.bg_probs, p, c)

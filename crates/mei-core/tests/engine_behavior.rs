@@ -548,6 +548,34 @@ fn wal_replay_forgets_prior_entries_and_rejects_corrupt_images() {
 }
 
 #[test]
+fn lm_oov_word_never_inverts_higher_frequency_word_at_lm_unk_floor() {
+    // Models the exact `要的` (high dict freq, sub-segmented to `<unk>` floor in ARPA)
+    // vs `药的` (lower dict freq, completely OOV in ARPA) monotonicity invariant.
+    let zh = build_test_zh_dict(&[
+        ("要的", "yao de", -8.08),
+        ("药的", "yao de", -9.68),
+        ("腰的", "yao de", -11.31),
+    ]);
+    let lm = build_test_lm(
+        &[
+            ("<unk>", -14.44, 0.0),
+            ("要的", -14.42, 0.0),
+        ],
+        &[],
+    );
+    let engine = Engine::new(
+        zh,
+        None,
+        Some(lm),
+        UserMemory::in_memory(MemoryConfig::default()),
+        DecoderConfig::default(),
+    );
+    let res = engine.decode_raw("yaode", None);
+    let texts: Vec<&str> = res.candidates.iter().take(3).map(|c| c.text.as_str()).collect();
+    assert_eq!(texts, vec!["要的", "药的", "腰的"]);
+}
+
+#[test]
 fn atomic_mixed_words_keep_intact_and_dedup_by_text() {
     let zh = build_test_zh_dict(&[
         ("B站", "bi zhan", -5.2),

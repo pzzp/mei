@@ -30,6 +30,8 @@
     { "id": "zh_28", "category": "daily", "input": "shujujiegouhesuanfa", "expected": ["数据结构和算法"] },
     { "id": "zh_29", "category": "daily", "input": "cangmangdetianyashiwodeai", "expected": ["苍茫的天涯是我的爱"] },
     { "id": "zh_30", "category": "daily", "input": "zhunigongzuoshunlishentijiankang", "expected": ["祝你工作顺利身体健康"] },
+    { "id": "zh_31", "category": "daily", "input": "yaode", "expected": ["要的"] },
+    { "id": "zh_32", "category": "daily", "input": "aide", "expected": ["爱的"] },
 
     { "id": "poly_01", "category": "polyphone", "input": "yinhang", "expected": ["银行"] },
     { "id": "poly_02", "category": "polyphone", "input": "yinxing", "expected": ["隐形", "银杏", "阴性"], "forbidden_top1": ["银行"] },
