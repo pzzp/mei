@@ -16,15 +16,12 @@ use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 
 #[cfg(any(windows, test))]
-const DEFAULT_PAGE_SIZE: usize = 7;
-
-#[cfg(any(windows, test))]
 #[derive(Debug, PartialEq, Eq)]
 struct Args {
     data_dir: Option<PathBuf>,
     wal: Option<PathBuf>,
     ext_dicts: Vec<PathBuf>,
-    page_size: usize,
+    page_size: Option<usize>,
     show_help: bool,
 }
 
@@ -39,7 +36,7 @@ impl Args {
             data_dir: None,
             wal: None,
             ext_dicts: Vec::new(),
-            page_size: DEFAULT_PAGE_SIZE,
+            page_size: None,
             show_help: false,
         };
         let mut it = iter.into_iter().map(Into::into);
@@ -69,7 +66,7 @@ impl Args {
                     if n == 0 {
                         return Err("--page-size must be >= 1".into());
                     }
-                    args.page_size = n;
+                    args.page_size = Some(n);
                 }
                 _ => return Err(format!("unknown argument: {arg}")),
             }
@@ -113,6 +110,14 @@ fn resolve_wal_path(explicit: Option<&Path>, app_data: Option<&Path>, is_windows
         return dir.join("Mei").join("user.wal");
     }
     PathBuf::from("data").join("user.wal")
+}
+
+#[cfg(any(windows, test))]
+fn resolve_config_path(app_data: Option<&Path>, is_windows: bool) -> PathBuf {
+    if is_windows && let Some(dir) = app_data {
+        return dir.join("Mei").join("config.toml");
+    }
+    PathBuf::from("data").join("config.toml")
 }
 
 #[cfg(any(windows, test))]
@@ -185,6 +190,7 @@ fn load_engine(
 
 #[cfg(windows)]
 fn run_windows() -> Result<(), Box<dyn std::error::Error>> {
+    use mei_server::config::ServerConfig;
     use mei_server::dispatcher::ServerDispatcher;
     use mei_server::{pipe_win, ui_win};
     use std::sync::atomic::{AtomicBool, Ordering};
@@ -215,13 +221,23 @@ fn run_windows() -> Result<(), Box<dyn std::error::Error>> {
         program_data.as_deref(),
     );
     let wal_path = resolve_wal_path(args.wal.as_deref(), app_data.as_deref(), true);
+    let config_path = resolve_config_path(app_data.as_deref(), true);
     let auto_exts = discover_auto_ext_dicts(app_data.as_deref());
 
+    let mut config = ServerConfig::load(&config_path);
+    if let Some(ps) = args.page_size {
+        config.page_size = ps.clamp(1, mei_ipc::MAX_CANDIDATES_PER_PAGE);
+    }
+
     let engine = load_engine(&data_dir, &wal_path, &auto_exts, &args.ext_dicts)?;
-    let dispatcher = Arc::new(Mutex::new(ServerDispatcher::new(engine, args.page_size)));
+    let dispatcher = Arc::new(Mutex::new(ServerDispatcher::with_config(engine, config)));
     let shutdown = Arc::new(AtomicBool::new(false));
 
-    let window = ui_win::CandidateWindow::create(Arc::clone(&dispatcher), Arc::clone(&shutdown))?;
+    let window = ui_win::CandidateWindow::create(
+        Arc::clone(&dispatcher),
+        Arc::clone(&shutdown),
+        config_path,
+    )?;
     let ui_handle = window.handle();
 
     let pipe_disp = Arc::clone(&dispatcher);
@@ -266,7 +282,7 @@ mod tests {
         assert_eq!(empty.data_dir, None);
         assert_eq!(empty.wal, None);
         assert!(empty.ext_dicts.is_empty());
-        assert_eq!(empty.page_size, DEFAULT_PAGE_SIZE);
+        assert_eq!(empty.page_size, None);
         assert!(!empty.show_help);
 
         let parsed = Args::parse([
@@ -286,7 +302,7 @@ mod tests {
             parsed.ext_dicts,
             vec![PathBuf::from("/tmp/a.meidict"), PathBuf::from("/tmp/b.meidict")]
         );
-        assert_eq!(parsed.page_size, 5);
+        assert_eq!(parsed.page_size, Some(5));
 
         assert!(Args::parse(["--page-size", "0"]).is_err());
         assert!(Args::parse(["--unknown"]).is_err());
@@ -323,6 +339,14 @@ mod tests {
         assert_eq!(
             resolve_wal_path(None, Some(&app_data), false),
             PathBuf::from("data").join("user.wal")
+        );
+        assert_eq!(
+            resolve_config_path(Some(&app_data), true),
+            app_data.join("Mei").join("config.toml")
+        );
+        assert_eq!(
+            resolve_config_path(Some(&app_data), false),
+            PathBuf::from("data").join("config.toml")
         );
 
         // Extension dict discovery picks only `.meidict` files, sorted.

@@ -145,6 +145,10 @@ pub enum Request {
         session_id: u64,
         mode: InputModeWire,
     },
+    ForgetCandidate {
+        session_id: u64,
+        index_in_page: u8,
+    },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -158,6 +162,16 @@ pub enum Response {
     Error(String),
 }
 
+/// Single candidate entry displayed in the server-side floating candidate bar.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CandidateItem {
+    pub text: String,
+    /// `true` when this is a single-word candidate that can be forgotten/tombstoned.
+    pub can_forget: bool,
+    /// `true` when this word is currently present in `UserMemory`.
+    pub from_user: bool,
+}
+
 /// Server-side UI snapshot passed from the dispatcher to the Direct2D popup window.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CandidateWindowState {
@@ -167,7 +181,7 @@ pub struct CandidateWindowState {
     pub highlighted: u8,
     pub input_mode: InputModeWire,
     pub preedit_text: String,
-    pub items: Vec<String>,
+    pub items: Vec<CandidateItem>,
     pub caret: CaretRect,
 }
 
@@ -457,6 +471,15 @@ pub fn encode_request(req: &Request) -> io::Result<Vec<u8>> {
             e.u8(*mode as u8);
             e.finish()
         }
+        Request::ForgetCandidate {
+            session_id,
+            index_in_page,
+        } => {
+            let mut e = Encoder::new(9);
+            e.u64(*session_id);
+            e.u8(*index_in_page);
+            e.finish()
+        }
     }
 }
 
@@ -514,6 +537,10 @@ pub fn decode_request(buf: &[u8]) -> io::Result<Request> {
         8 => Request::SetInputMode {
             session_id: d.u64()?,
             mode: InputModeWire::from_u8(d.u8()?)?,
+        },
+        9 => Request::ForgetCandidate {
+            session_id: d.u64()?,
+            index_in_page: d.u8()?,
         },
         _ => return Err(invalid_data("unknown Request tag")),
     };
@@ -658,6 +685,10 @@ mod tests {
             Request::SetInputMode {
                 session_id: 7,
                 mode: InputModeWire::En,
+            },
+            Request::ForgetCandidate {
+                session_id: 7,
+                index_in_page: 2,
             },
         ];
 

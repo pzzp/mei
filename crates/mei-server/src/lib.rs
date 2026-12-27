@@ -1,3 +1,4 @@
+pub mod config;
 pub mod dispatcher;
 
 #[cfg(windows)]

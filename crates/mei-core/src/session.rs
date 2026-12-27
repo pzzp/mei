@@ -9,7 +9,7 @@ use crate::decoder::{
 use crate::dict::{EnDict, ZhDict};
 use crate::lm::StaticLm;
 use crate::memory::{Lang, LearnedSegment, UserMemory};
-use crate::syllable::{lookup_exact, FuzzyFlags};
+use crate::syllable::{lookup_exact, lookup_prefix_range, FuzzyFlags};
 use std::io;
 
 /// Returns the number of UTF-16 code units required to encode `s` (for Windows TSF ACP offsets).
@@ -547,6 +547,15 @@ impl Session {
         self.page_size
     }
 
+    pub fn set_page_size(&mut self, page_size: usize) {
+        let clamped = page_size.clamp(1, 9);
+        if self.page_size != clamped {
+            self.page_size = clamped;
+            self.page = 0;
+            self.highlighted = 0;
+        }
+    }
+
     #[inline]
     pub fn page_count(&self) -> usize {
         if self.candidates.is_empty() {
@@ -806,13 +815,16 @@ impl Session {
         Some(committed)
     }
 
-    /// Deletes/forgets the currently highlighted single-word candidate from `UserMemory`
+    /// Deletes/forgets the single-word candidate at `index_in_page` from `UserMemory`
     /// using its raw underlying dictionary key (not space-formatted display text),
     /// clearing any matching `last_committed` and `recent_commit` in this session.
-    /// Returns `None` if the highlighted candidate is a multi-segment sentence.
-    pub fn forget_highlighted(&mut self, engine: &mut Engine) -> Option<String> {
-        let idx = self.highlighted_global_index()?;
-        let cand = &self.candidates[idx];
+    /// Returns `None` if out of bounds or if the candidate is a multi-segment sentence.
+    pub fn forget_in_page(&mut self, index_in_page: usize, engine: &mut Engine) -> Option<String> {
+        if index_in_page >= self.page_size {
+            return None;
+        }
+        let idx = self.page * self.page_size + index_in_page;
+        let cand = self.candidates.get(idx)?;
         if cand.segments.len() != 1 {
             return None;
         }
@@ -828,6 +840,12 @@ impl Session {
         engine.forget_word(&raw_word);
         self.redecode(engine);
         Some(raw_word)
+    }
+
+    /// Deletes/forgets the currently highlighted single-word candidate from `UserMemory`.
+    pub fn forget_highlighted(&mut self, engine: &mut Engine) -> Option<String> {
+        self.highlighted_global_index()?;
+        self.forget_in_page(self.highlighted, engine)
     }
 
     /// Forces a fresh decode (e.g. after toggling fuzzy pinyin or mounting a dict).
@@ -958,37 +976,71 @@ fn is_learnable_en_token(raw: &str) -> bool {
             b.is_ascii_alphanumeric()
                 || matches!(b, b'-' | b'_' | b'+' | b'.' | b'#' | b'\'')
         })
-        && !is_pure_valid_pinyin(raw)
+        && !is_pinyin_like(raw)
 }
 
 /// Returns `true` if `s` consists strictly of lowercase ASCII letters (optionally separated
-/// by `'` syllable separators) that can be completely partitioned into canonical full-pinyin
-/// syllables. E.g. `xi'an` -> `true`, `don't` -> `false`.
-fn is_pure_valid_pinyin(s: &str) -> bool {
+/// by `'` syllable separators) that look like full pinyin or half-typed pinyin (full
+/// syllables + optional trailing pinyin prefix or single-letter mid-jianpin such as
+/// `xi'an`, `shuruf`, `shurf`, `zhongg`, `ruf`, `shad`). Prevents accidental `Enter` on
+/// unfinished Chinese pinyin from polluting the English user dictionary while allowing
+/// real OOV English tokens (`daachorse`, `tokio`, `serde`, `don't`, `Rust`, `k8s`).
+fn is_pinyin_like(s: &str) -> bool {
     if s.is_empty() || s.len() > 24 {
         return false;
     }
-    s.split('\'').all(is_pure_valid_pinyin_part)
+    let parts: Vec<&str> = s.split('\'').collect();
+    let last_idx = parts.len() - 1;
+    parts
+        .iter()
+        .enumerate()
+        .all(|(idx, part)| is_pinyin_like_part(part, idx == last_idx))
 }
 
-fn is_pure_valid_pinyin_part(s: &str) -> bool {
+fn is_pinyin_like_part(s: &str, allow_trailing_prefix: bool) -> bool {
     let bytes = s.as_bytes();
     let n = bytes.len();
     if n == 0 || n > 24 || !bytes.iter().all(|b| b.is_ascii_lowercase()) {
         return false;
     }
-    let mut dp = [false; 25];
-    dp[0] = true;
+    // State: dp[pos][used_mid_jp] = reachable, with exact_ge2 tracked so pure consonant
+    // abbreviations like `npm` or `ssh` require at least one real >=2-letter syllable when
+    // using a mid-word initial (`shurf` = `shu` + `r` + `f`).
+    // `dp[pos]`: bit 0 = reached via exact syllables only;
+    //            bit 1 = reached using 1 mid-word 1-letter initial (after >=1 exact syl).
+    let mut dp = [0u8; 25];
+    dp[0] = 1;
     for i in 0..n {
-        if !dp[i] {
+        let mask = dp[i];
+        if mask == 0 {
             continue;
         }
         let max_span = (n - i).min(6);
         for span in 1..=max_span {
             if lookup_exact(&s[i..i + span]).is_some() {
-                dp[i + span] = true;
+                dp[i + span] |= mask;
+            }
+        }
+        // Allow at most one 1-letter consonant initial mid-word (e.g. `r` in `shurf`)
+        // after at least one complete syllable (`i >= 2`) before another consonant.
+        if (mask & 1) != 0
+            && i >= 2
+            && i + 1 < n
+            && !matches!(bytes[i], b'a' | b'e' | b'i' | b'o' | b'u' | b'v')
+            && !matches!(bytes[i + 1], b'a' | b'e' | b'i' | b'o' | b'u' | b'v')
+            && lookup_prefix_range(&s[i..i + 1]).is_some()
+        {
+            dp[i + 1] |= 2;
+        }
+        // Allow trailing incomplete pinyin prefix at the very end (e.g. `f` in `shuruf`,
+        // `d` in `shad`, `g` in `zhongg`, `f` in `shurf`), requiring >= 2 bytes of exact
+        // pinyin before it so short English OOVs aren't swallowed.
+        if allow_trailing_prefix && i >= 2 {
+            let tail_len = n - i;
+            if (1..=5).contains(&tail_len) && lookup_prefix_range(&s[i..n]).is_some() {
+                return true;
             }
         }
     }
-    dp[n]
+    dp[n] != 0
 }

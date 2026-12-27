@@ -4,10 +4,12 @@
 //! and a map of per-client/per-window `Session`s. Runs and tests natively on both Linux
 //! and Windows.
 
+use crate::config::ServerConfig;
+use mei_core::memory::Lang;
 use mei_core::session::{Engine, InputMode, Session};
 use mei_ipc::{
-    CandidateWindowState, CaretRect, InputModeWire, KeyModifiers, KeyResponse, PreeditPayload,
-    Request, Response,
+    CandidateItem, CandidateWindowState, CaretRect, InputModeWire, KeyModifiers, KeyResponse,
+    PreeditPayload, Request, Response,
 };
 use std::collections::HashMap;
 
@@ -33,6 +35,7 @@ pub const VK_DELETE: u16 = 0x2E;
 pub const VK_LSHIFT: u16 = 0xA0;
 pub const VK_RSHIFT: u16 = 0xA1;
 pub const VK_OEM_PLUS: u16 = 0xBB; // '=' / '+'
+pub const VK_OEM_COMMA: u16 = 0xBC; // ',' / '<'
 pub const VK_OEM_MINUS: u16 = 0xBD; // '-' / '_'
 pub const VK_OEM_PERIOD: u16 = 0xBE; // '.' / '>'
 
@@ -88,18 +91,76 @@ pub struct ServerDispatcher {
     sessions: HashMap<u64, ClientSession>,
     active_session: Option<u64>,
     next_session_id: u64,
-    page_size: usize,
+    config: ServerConfig,
 }
 
 impl ServerDispatcher {
     pub fn new(engine: Engine, page_size: usize) -> Self {
+        Self::with_config(
+            engine,
+            ServerConfig {
+                page_size,
+                ..ServerConfig::default()
+            },
+        )
+    }
+
+    pub fn with_config(mut engine: Engine, mut config: ServerConfig) -> Self {
+        config.page_size = config.page_size.clamp(1, mei_ipc::MAX_CANDIDATES_PER_PAGE);
+        engine.config.dag.fuzzy = config.fuzzy;
+        engine.config.auto_space_zh_en = config.auto_space;
         Self {
             engine,
             sessions: HashMap::new(),
             active_session: None,
             next_session_id: 1,
-            page_size: page_size.clamp(1, mei_ipc::MAX_CANDIDATES_PER_PAGE),
+            config,
         }
+    }
+
+    pub fn config(&self) -> &ServerConfig {
+        &self.config
+    }
+
+    /// Applies updated configuration live to the engine and all active sessions.
+    pub fn apply_config(&mut self, mut config: ServerConfig) -> Option<CandidateWindowState> {
+        config.page_size = config.page_size.clamp(1, mei_ipc::MAX_CANDIDATES_PER_PAGE);
+        let needs_redecode = self.config.fuzzy != config.fuzzy
+            || self.config.auto_space != config.auto_space;
+        self.engine.config.dag.fuzzy = config.fuzzy;
+        self.engine.config.auto_space_zh_en = config.auto_space;
+        for cs in self.sessions.values_mut() {
+            cs.session.set_page_size(config.page_size);
+            cs.session.set_full_width_punct(config.full_width_punct);
+            if needs_redecode && cs.session.is_composing() {
+                cs.session.redecode(&self.engine);
+            }
+        }
+        self.config = config;
+        self.active_session.map(|sid| self.build_ui_state(sid))
+    }
+
+    /// Forgets/tombstones candidate `index_in_page` of the currently active session.
+    pub fn forget_active_candidate(
+        &mut self,
+        index_in_page: usize,
+    ) -> Option<CandidateWindowState> {
+        let sid = self.active_session?;
+        self.forget_candidate(sid, index_in_page)
+    }
+
+    fn forget_candidate(
+        &mut self,
+        session_id: u64,
+        index_in_page: usize,
+    ) -> Option<CandidateWindowState> {
+        let cs = self.sessions.get_mut(&session_id)?;
+        if !cs.session.is_composing() {
+            return None;
+        }
+        cs.session.forget_in_page(index_in_page, &mut self.engine)?;
+        let _ = self.engine.flush_memory();
+        Some(self.build_ui_state(session_id))
     }
 
     pub fn engine(&self) -> &Engine {
@@ -144,7 +205,8 @@ impl ServerDispatcher {
             Request::CreateSession { client_pid: _ } => {
                 let id = self.next_session_id;
                 self.next_session_id += 1;
-                let cs = ClientSession::new(self.page_size);
+                let mut cs = ClientSession::new(self.config.page_size);
+                cs.session.set_full_width_punct(self.config.full_width_punct);
                 let mode = mode_to_wire(cs.session.input_mode());
                 self.sessions.insert(id, cs);
                 (
@@ -233,6 +295,16 @@ impl ServerDispatcher {
                 } else {
                     None
                 };
+                (Response::Ack, ui)
+            }
+            Request::ForgetCandidate {
+                session_id,
+                index_in_page,
+            } => {
+                if !self.sessions.contains_key(&session_id) {
+                    return (Response::Error("unknown session".into()), None);
+                }
+                let ui = self.forget_candidate(session_id, index_in_page as usize);
                 (Response::Ack, ui)
             }
             Request::KeyEvent {
@@ -696,8 +768,26 @@ impl ServerDispatcher {
             );
         };
 
-        // Page navigation with `-` / `=` (when NOT continuing a tech token like `utf-8` / `c++`).
-        if (vk == VK_OEM_MINUS && c == '-') || (vk == VK_OEM_PLUS && c == '=') {
+        // Page navigation with `,` / `.` (when enabled in ServerConfig; Shift+, / Shift+. stay `<`/`>`).
+        if self.config.page_keys.allows_comma_period()
+            && ((vk == VK_OEM_COMMA && c == ',') || (vk == VK_OEM_PERIOD && c == '.'))
+        {
+            if test_only {
+                return Self::eaten_test(mode_w);
+            }
+            let cs = self.sessions.get_mut(&session_id).unwrap();
+            if c == ',' {
+                cs.session.prev_page();
+            } else {
+                cs.session.next_page();
+            }
+            return self.finish_composing_response(session_id, None);
+        }
+
+        // Page navigation with `-` / `=` (when enabled and NOT continuing a tech token like `utf-8`).
+        if self.config.page_keys.allows_minus_equal()
+            && ((vk == VK_OEM_MINUS && c == '-') || (vk == VK_OEM_PLUS && c == '='))
+        {
             let cs = &self.sessions[&session_id];
             let tech_hyphen = c == '-' && is_tech_token_continuation(cs.session.raw_input());
             if !tech_hyphen {
@@ -842,10 +932,30 @@ impl ServerDispatcher {
         let auto_space = self.engine.config.auto_space_zh_en;
         let visible = cs.session.is_composing();
         let items = if visible {
+            let mem = self.engine.memory();
             cs.session
                 .current_page_candidates()
                 .iter()
-                .map(|c| c.text.clone())
+                .map(|c| {
+                    let can_forget = c.segments.len() == 1;
+                    let from_user = if can_forget {
+                        let seg = &c.segments[0];
+                        match seg.lang {
+                            Lang::Zh => {
+                                !seg.syllables.is_empty()
+                                    && mem.zh_unigram_count(&seg.syllables, &seg.word) > 0.0
+                            }
+                            Lang::En => mem.en_unigram_count(&seg.word) > 0.0,
+                        }
+                    } else {
+                        false
+                    };
+                    CandidateItem {
+                        text: c.text.clone(),
+                        can_forget,
+                        from_user,
+                    }
+                })
                 .collect()
         } else {
             Vec::new()
@@ -1129,5 +1239,111 @@ mod tests {
             deleted_utf16: 1,
         });
         assert_eq!(d.engine().memory().zh_unigram_count(&syls, "你好"), 0.0);
+    }
+
+    #[test]
+    fn comma_period_and_minus_equal_paging_respects_config() {
+        use crate::config::PageKeys;
+
+        let mut entries = Vec::new();
+        for (i, w) in ["施", "时", "事", "是", "市", "使", "师", "十", "实"]
+            .iter()
+            .enumerate()
+        {
+            entries.push(ZhEntry {
+                word: (*w).into(),
+                syllables: parse_pinyin_sequence("shi").unwrap(),
+                weight: 50000.0 - (i as f64) * 1000.0,
+            });
+        }
+        let (bytes, _) = build_zh_dict(entries, &ZhBuildOptions::default()).unwrap();
+        let zh = ZhDict::from_bytes(&bytes).unwrap();
+        let engine = Engine::new(
+            zh,
+            None,
+            None,
+            UserMemory::in_memory(MemoryConfig::default()),
+            DecoderConfig::default(),
+        );
+        let cfg = ServerConfig {
+            page_keys: PageKeys::CommaPeriod,
+            page_size: 5,
+            ..ServerConfig::default()
+        };
+        let mut d = ServerDispatcher::with_config(engine, cfg);
+        let (Response::SessionCreated { session_id: sid, .. }, _) =
+            d.handle(Request::CreateSession { client_pid: 1 })
+        else {
+            panic!();
+        };
+
+        for c in "shi".chars() {
+            send_key(&mut d, sid, c.to_ascii_uppercase() as u16, Some(c), KeyModifiers::default());
+        }
+
+        // Default CommaPeriod: `.` goes to page 1, `,` returns to page 0.
+        let (kr_next, ui_next) =
+            send_key(&mut d, sid, VK_OEM_PERIOD, Some('.'), KeyModifiers::default());
+        assert!(kr_next.eaten);
+        assert!(kr_next.commit_text.is_none());
+        assert_eq!(ui_next.unwrap().page, 1);
+
+        let (kr_prev, ui_prev) =
+            send_key(&mut d, sid, VK_OEM_COMMA, Some(','), KeyModifiers::default());
+        assert!(kr_prev.eaten);
+        assert_eq!(ui_prev.unwrap().page, 0);
+
+        // Live-switch to MinusEqual: `=` pages forward, `.` commits + `。`.
+        d.apply_config(ServerConfig {
+            page_keys: PageKeys::MinusEqual,
+            page_size: 5,
+            ..ServerConfig::default()
+        });
+        let (_, ui_eq) = send_key(&mut d, sid, VK_OEM_PLUS, Some('='), KeyModifiers::default());
+        assert_eq!(ui_eq.unwrap().page, 1);
+        let (_, ui_min) = send_key(&mut d, sid, VK_OEM_MINUS, Some('-'), KeyModifiers::default());
+        assert_eq!(ui_min.unwrap().page, 0);
+
+        let (kr_dot, _) = send_key(&mut d, sid, VK_OEM_PERIOD, Some('.'), KeyModifiers::default());
+        assert_eq!(kr_dot.commit_text.as_deref(), Some("施。"));
+    }
+
+    #[test]
+    fn forget_candidate_removes_user_word_and_marks_from_user() {
+        let mut d = make_dispatcher();
+        let (Response::SessionCreated { session_id: sid, .. }, _) =
+            d.handle(Request::CreateSession { client_pid: 42 })
+        else {
+            panic!();
+        };
+
+        // Learn a custom English word via Enter.
+        for c in "tokio".chars() {
+            send_key(&mut d, sid, c.to_ascii_uppercase() as u16, Some(c), KeyModifiers::default());
+        }
+        let (kr, _) = send_key(&mut d, sid, VK_RETURN, Some('\r'), KeyModifiers::default());
+        assert_eq!(kr.commit_text.as_deref(), Some("tokio"));
+
+        // Re-type `tokio`: candidate 0 must be marked `can_forget && from_user`.
+        let mut last_ui = None;
+        for c in "tokio".chars() {
+            let (_, ui) =
+                send_key(&mut d, sid, c.to_ascii_uppercase() as u16, Some(c), KeyModifiers::default());
+            last_ui = ui;
+        }
+        let ui = last_ui.unwrap();
+        let idx = ui
+            .items
+            .iter()
+            .position(|it| it.text == "tokio")
+            .expect("tokio should be in candidates");
+        assert!(ui.items[idx].can_forget);
+        assert!(ui.items[idx].from_user);
+
+        // Right-click forget deletes it from UserMemory and refreshes UI snapshot.
+        let refreshed = d.forget_active_candidate(idx).expect("forget refreshes UI");
+        assert!(refreshed.visible);
+        assert_eq!(d.engine().memory().en_unigram_count("tokio"), 0.0);
+        assert!(d.engine().memory().is_tombstoned("tokio"));
     }
 }

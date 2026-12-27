@@ -1870,3 +1870,66 @@ fn wal_out_of_order_replay_and_snapshot_reload_compaction_budget() {
 
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn half_typed_pinyin_enter_does_not_pollute_en_memory_and_shurf_matches_shurufa() {
+    let zh = build_test_zh_dict(&[
+        ("输入法", "shu ru fa", -8.0),
+        ("输入", "shu ru", -7.5),
+        ("书", "shu", -6.0),
+        ("乳房", "ru fang", -10.5),
+        ("中国", "zhong guo", -6.5),
+    ]);
+    let mut engine = Engine::new(
+        zh,
+        None,
+        None,
+        UserMemory::in_memory(MemoryConfig::default()),
+        DecoderConfig::default(),
+    );
+
+    // 1. Mid-word jianpin `shurf` (`shu + r + f`) and trailing prefix `shuruf`
+    //    must both rank `输入法` #1 instead of splitting into `书` + `乳房`.
+    assert_eq!(engine.decode_raw("shuruf", None).candidates[0].text, "输入法");
+    assert_eq!(engine.decode_raw("shurf", None).candidates[0].text, "输入法");
+
+    // 2. Pressing Enter on half-typed pinyin (`shuruf`, `shurf`, `ruf`, `shad`, `zhongg`)
+    //    commits raw text verbatim without polluting English UserMemory.
+    let mut session = Session::new(7);
+    for raw in ["shuruf", "shurf", "ruf", "shad", "zhongg"] {
+        for c in raw.chars() {
+            session.push_char(c, &engine);
+        }
+        assert_eq!(session.commit_raw(&mut engine).as_deref(), Some(raw));
+        assert_eq!(
+            engine.memory().en_unigram_count(raw),
+            0.0,
+            "half-typed pinyin `{raw}` must not be learned into English UserMemory"
+        );
+    }
+
+    // 3. Genuine English OOVs (non-pinyin tokens) are still learned on Enter and can be forgotten.
+    for raw in ["daachorse", "tokio", "don't", "Rust"] {
+        for c in raw.chars() {
+            session.push_char(c, &engine);
+        }
+        assert_eq!(session.commit_raw(&mut engine).as_deref(), Some(raw));
+        assert!(
+            engine.memory().en_unigram_count(raw) > 0.0,
+            "English OOV `{raw}` should be learned on Enter"
+        );
+    }
+
+    // 4. `forget_in_page` forgets a specific candidate by page index.
+    for c in "tokio".chars() {
+        session.push_char(c, &engine);
+    }
+    let idx = session
+        .current_page_candidates()
+        .iter()
+        .position(|c| c.text == "tokio")
+        .expect("learned tokio should appear");
+    assert_eq!(session.forget_in_page(idx, &mut engine).as_deref(), Some("tokio"));
+    assert_eq!(engine.memory().en_unigram_count("tokio"), 0.0);
+    assert!(engine.memory().is_tombstoned("tokio"));
+}

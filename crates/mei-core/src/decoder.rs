@@ -664,7 +664,10 @@ fn collect_en_edges(
                 let explicit_en_case = has_upper || has_non_alpha;
                 let whole_input = start == 0 && end == len;
                 let lower = std::str::from_utf8(&lower_buf[..span]).expect("ascii");
-                let base_ln = -9.5 - 0.15 * span.saturating_sub(4) as f32;
+                // Same OOV prior floor (-14.5) as UserMemory Chinese entries so a single
+                // learned OOV English token never overrides frequent Chinese words unless
+                // strongly supported by context or repeated usage.
+                let base_ln = -14.5 - 0.15 * span.saturating_sub(4) as f32;
 
                 for (uword, ucount) in memory.lookup_en_exact(lower) {
                     let short_pen =
@@ -688,7 +691,7 @@ fn collect_en_edges(
                 if end == len && (span >= 3 || (span >= 2 && has_upper)) {
                     for (uword, ucount) in memory.lookup_en_prefix(lower, 4) {
                         let extra_len = uword.len().saturating_sub(span);
-                        let comp_base = -9.5
+                        let comp_base = -14.5
                             - 0.15 * uword.len().saturating_sub(4) as f32
                             - 0.15 * extra_len as f32;
                         lattice.insert(
@@ -1064,6 +1067,54 @@ fn walk_zh_dict<F>(
                         4,
                         emit,
                     );
+                } else if !is_tail_prefix && depth == 1 && next_pos < dag.len {
+                    // Allow one mid-word consonant jianpin at depth 1 to reach an exact
+                    // syllable or trailing prefix (e.g. `shurf` = `shu` + `r` + `f` -> `输入法`).
+                    for next_edge in &dag.edges_from[next_pos] {
+                        let next_pen2 = next_pen + next_edge.penalty;
+                        if next_pen2 < -6.0 {
+                            continue;
+                        }
+                        if next_edge.range.is_single() {
+                            if let Some(c2) = dict.find_child(child, next_edge.range.lo) {
+                                syl_stack.push(next_edge.range.lo);
+                                for (word, ln_p) in dict.node_postings(c2, 3) {
+                                    emit(
+                                        word_start,
+                                        next_edge.end as usize,
+                                        word,
+                                        syl_stack,
+                                        ln_p + layer_bias,
+                                        next_pen2,
+                                        None,
+                                        false,
+                                        calibrated,
+                                    );
+                                }
+                                syl_stack.pop();
+                            }
+                        } else if next_edge.kind == EdgeKind::Prefix {
+                            let (b2, cnt2) = dict.find_children_range(child, next_edge.range);
+                            for r2 in 0..cnt2 {
+                                let c2 = b2 + r2;
+                                syl_stack.push(dict.node_syllable(c2));
+                                for (word, ln_p) in dict.node_postings(c2, 3) {
+                                    emit(
+                                        word_start,
+                                        next_edge.end as usize,
+                                        word,
+                                        syl_stack,
+                                        ln_p + layer_bias,
+                                        next_pen2,
+                                        None,
+                                        false,
+                                        calibrated,
+                                    );
+                                }
+                                syl_stack.pop();
+                            }
+                        }
+                    }
                 }
                 syl_stack.pop();
             }

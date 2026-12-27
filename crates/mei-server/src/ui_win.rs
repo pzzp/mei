@@ -1,75 +1,107 @@
-//! Minimalist Win11-style Direct2D + DirectWrite floating candidate window.
+//! Minimalist Win11-style Direct2D + DirectWrite floating candidate bar
+//! and system tray configuration menu for `mei-server`.
 //!
 //! Runs strictly on the main UI thread; pipe worker threads push snapshots via `UiHandle`.
+//! Inline preedit text and underlines are rendered directly inside the host application
+//! via TSF `ITfComposition`, so the floating popup shows only a clean single-row candidate list.
 
+use crate::config::{PageKeys, ServerConfig};
 use crate::dispatcher::ServerDispatcher;
-use mei_ipc::{CandidateWindowState, InputModeWire, MAX_CANDIDATES_PER_PAGE};
-use std::cell::RefCell;
+use mei_core::syllable::FuzzyFlags;
+use mei_ipc::{CandidateItem, CandidateWindowState, MAX_CANDIDATES_PER_PAGE};
+use std::cell::{Cell, RefCell};
 use std::ffi::c_void;
 use std::io;
+use std::path::PathBuf;
+use std::ptr;
 use std::sync::atomic::{AtomicBool, AtomicIsize, Ordering};
 use std::sync::{Arc, Mutex};
 use windows::Win32::Foundation::{
-    GetLastError, D2DERR_RECREATE_TARGET, ERROR_CLASS_ALREADY_EXISTS, HINSTANCE, HWND, LPARAM,
-    LRESULT, POINT, RECT, S_FALSE, S_OK, WPARAM,
+    COLORREF, D2DERR_RECREATE_TARGET, ERROR_CLASS_ALREADY_EXISTS, GetLastError, HINSTANCE, HWND,
+    LPARAM, LRESULT, POINT, RECT, S_FALSE, S_OK, TRUE, WPARAM,
 };
 use windows::Win32::Graphics::Direct2D::Common::{
     D2D1_ALPHA_MODE_IGNORE, D2D1_COLOR_F, D2D1_PIXEL_FORMAT, D2D_RECT_F, D2D_SIZE_U,
 };
 use windows::Win32::Graphics::Direct2D::{
-    D2D1CreateFactory, ID2D1Factory, ID2D1HwndRenderTarget, ID2D1SolidColorBrush,
     D2D1_DRAW_TEXT_OPTIONS_ENABLE_COLOR_FONT, D2D1_DRAW_TEXT_OPTIONS_NONE,
     D2D1_FACTORY_TYPE_SINGLE_THREADED, D2D1_FEATURE_LEVEL_DEFAULT,
     D2D1_HWND_RENDER_TARGET_PROPERTIES, D2D1_PRESENT_OPTIONS_NONE, D2D1_RENDER_TARGET_PROPERTIES,
     D2D1_RENDER_TARGET_TYPE_DEFAULT, D2D1_RENDER_TARGET_USAGE_NONE, D2D1_ROUNDED_RECT,
+    D2D1CreateFactory, ID2D1Factory, ID2D1HwndRenderTarget, ID2D1SolidColorBrush,
 };
 use windows::Win32::Graphics::DirectWrite::{
-    DWriteCreateFactory, IDWriteFactory, IDWriteFontCollection, IDWriteTextFormat,
     DWRITE_FACTORY_TYPE_SHARED, DWRITE_FONT_STRETCH_NORMAL, DWRITE_FONT_STYLE_NORMAL,
     DWRITE_FONT_WEIGHT_NORMAL, DWRITE_FONT_WEIGHT_SEMI_BOLD, DWRITE_MEASURING_MODE_NATURAL,
     DWRITE_PARAGRAPH_ALIGNMENT_CENTER, DWRITE_TEXT_ALIGNMENT_CENTER, DWRITE_TEXT_METRICS,
-    DWRITE_WORD_WRAPPING_NO_WRAP,
+    DWRITE_WORD_WRAPPING_NO_WRAP, DWriteCreateFactory, IDWriteFactory, IDWriteFontCollection,
+    IDWriteTextFormat,
 };
 use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_B8G8R8A8_UNORM;
 use windows::Win32::Graphics::Gdi::{
-    BeginPaint, EndPaint, GetMonitorInfoW, InvalidateRect, MonitorFromRect, HMONITOR, MONITORINFO,
-    MONITOR_DEFAULTTONEAREST, PAINTSTRUCT,
+    ANTIALIASED_QUALITY, BI_RGB, BITMAPINFO, BITMAPINFOHEADER, BeginPaint, CLIP_DEFAULT_PRECIS,
+    CreateBitmap, CreateCompatibleDC, CreateDIBSection, CreateFontW, DEFAULT_CHARSET,
+    DEFAULT_PITCH, DIB_RGB_COLORS, DT_CENTER, DT_SINGLELINE, DT_VCENTER, DeleteDC, DeleteObject,
+    DrawTextW, EndPaint, FF_SWISS, FW_BOLD, GetMonitorInfoW, HGDIOBJ, HMONITOR, InvalidateRect,
+    MONITOR_DEFAULTTONEAREST, MONITORINFO, MonitorFromRect, OUT_DEFAULT_PRECIS, PAINTSTRUCT,
+    SelectObject, SetBkMode, SetTextColor, TRANSPARENT,
 };
-use windows::Win32::System::Com::{CoInitializeEx, CoUninitialize, COINIT_APARTMENTTHREADED};
+use windows::Win32::System::Com::{COINIT_APARTMENTTHREADED, CoInitializeEx, CoUninitialize};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::HiDpi::{
-    GetDpiForMonitor, GetDpiForWindow, SetProcessDpiAwarenessContext,
-    DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2, MDT_EFFECTIVE_DPI,
+    DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2, GetDpiForMonitor, GetDpiForWindow,
+    MDT_EFFECTIVE_DPI, SetProcessDpiAwarenessContext,
 };
 use windows::Win32::UI::Input::KeyboardAndMouse::{
-    SendInput, INPUT, INPUT_0, INPUT_KEYBOARD, KEYBDINPUT, KEYBD_EVENT_FLAGS, KEYEVENTF_KEYUP,
+    INPUT, INPUT_0, INPUT_KEYBOARD, KEYBD_EVENT_FLAGS, KEYBDINPUT, KEYEVENTF_KEYUP, SendInput,
     VIRTUAL_KEY,
 };
+use windows::Win32::UI::Shell::{
+    NIF_ICON, NIF_MESSAGE, NIF_TIP, NIM_ADD, NIM_DELETE, NOTIFYICONDATAW, Shell_NotifyIconW,
+    ShellExecuteW,
+};
 use windows::Win32::UI::WindowsAndMessaging::{
-    CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GetCursorPos, GetMessageW,
-    GetWindowLongPtrW, LoadCursorW, PostMessageW, PostQuitMessage, RegisterClassExW,
-    SetWindowLongPtrW, SetWindowPos, ShowWindow, TranslateMessage, CS_DROPSHADOW, GWLP_USERDATA,
-    HWND_TOPMOST, IDC_ARROW, MA_NOACTIVATE, MSG, SWP_NOACTIVATE, SWP_SHOWWINDOW, SW_HIDE, WM_APP,
-    WM_CLOSE, WM_DESTROY, WM_DPICHANGED, WM_ENDSESSION, WM_ERASEBKGND, WM_LBUTTONDOWN,
-    WM_MOUSEACTIVATE, WM_NCDESTROY, WM_PAINT, WM_QUERYENDSESSION, WNDCLASSEXW, WS_EX_NOACTIVATE,
-    WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
+    AppendMenuW, CS_DROPSHADOW, CreateIconIndirect, CreatePopupMenu, CreateWindowExW,
+    DefWindowProcW, DestroyIcon, DestroyMenu, DestroyWindow, DispatchMessageW, EndMenu,
+    GWLP_USERDATA, GetCursorPos, GetMessageW, GetWindowLongPtrW, HICON, HMENU, HWND_TOPMOST,
+    ICONINFO, IDC_ARROW, IDI_APPLICATION, LoadCursorW, LoadIconW, MA_NOACTIVATE, MF_CHECKED,
+    MF_GRAYED, MF_POPUP, MF_SEPARATOR, MF_STRING, MF_UNCHECKED, MSG, PostMessageW, PostQuitMessage,
+    RegisterClassExW, RegisterWindowMessageW, SW_HIDE, SW_SHOWNORMAL, SWP_NOACTIVATE,
+    SWP_SHOWWINDOW, SetForegroundWindow, SetWindowLongPtrW, SetWindowPos, ShowWindow, TPM_NONOTIFY,
+    TPM_RETURNCMD, TPM_RIGHTBUTTON, TrackPopupMenuEx, TranslateMessage, WM_APP, WM_CLOSE,
+    WM_CONTEXTMENU, WM_DESTROY, WM_DPICHANGED, WM_ENDSESSION, WM_ERASEBKGND, WM_LBUTTONDOWN,
+    WM_LBUTTONUP, WM_MOUSEACTIVATE, WM_NCDESTROY, WM_NULL, WM_PAINT, WM_QUERYENDSESSION,
+    WM_RBUTTONUP, WNDCLASSEXW, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
 };
 use windows_core::{BOOL, PCWSTR};
 
 const WM_MEI_UPDATE_UI: u32 = WM_APP + 1;
+const WM_MEI_TRAY: u32 = WM_APP + 2;
+const TRAY_ICON_ID: u32 = 1;
 
-const PAD_X: f32 = 10.0;
-const PAD_Y: f32 = 7.0;
-const ROW_GAP: f32 = 5.0;
-const HEADER_GAP: f32 = 12.0;
-const META_GAP: f32 = 6.0;
-const BADGE_PAD_X: f32 = 5.0;
-const BADGE_PAD_Y: f32 = 1.5;
+// Context menu command IDs.
+const IDM_FORGET_CAND: usize = 1001;
+const IDM_PAGE_COMMA_PERIOD: usize = 2001;
+const IDM_PAGE_MINUS_EQUAL: usize = 2002;
+const IDM_PAGE_BOTH: usize = 2003;
+const IDM_SIZE_5: usize = 2011;
+const IDM_SIZE_7: usize = 2012;
+const IDM_SIZE_9: usize = 2013;
+const IDM_FUZZY_NONE: usize = 2021;
+const IDM_FUZZY_COMMON: usize = 2022;
+const IDM_FUZZY_ALL: usize = 2023;
+const IDM_AUTO_SPACE: usize = 2031;
+const IDM_FULL_PUNCT: usize = 2032;
+const IDM_OPEN_CONFIG_DIR: usize = 2041;
+const IDM_EXIT: usize = 2099;
+
+const PAD_X: f32 = 8.0;
+const PAD_Y: f32 = 5.0;
 const ITEM_PAD_X: f32 = 7.0;
 const ITEM_PAD_Y: f32 = 3.5;
 const ITEM_GAP: f32 = 4.0;
 const NUM_TEXT_GAP: f32 = 4.0;
-const MIN_WIDTH_DIP: f32 = 120.0;
+const PAGER_GAP: f32 = 8.0;
 const CARET_GAP_PX: i32 = 6;
 
 const fn rgb(hex: u32) -> D2D1_COLOR_F {
@@ -83,14 +115,11 @@ const fn rgb(hex: u32) -> D2D1_COLOR_F {
 
 const COLOR_BG: D2D1_COLOR_F = rgb(0xFCFCFC);
 const COLOR_BORDER: D2D1_COLOR_F = rgb(0xD6DCE5);
-const COLOR_SEP: D2D1_COLOR_F = rgb(0xEBEFF4);
 const COLOR_TEXT: D2D1_COLOR_F = rgb(0x1B1F23);
 const COLOR_MUTED: D2D1_COLOR_F = rgb(0x6E7781);
 const COLOR_ACCENT: D2D1_COLOR_F = rgb(0x005FB8);
 const COLOR_HIGHLIGHT_BG: D2D1_COLOR_F = rgb(0xE3F0FC);
 const COLOR_HIGHLIGHT_BORDER: D2D1_COLOR_F = rgb(0xA6CCF0);
-const COLOR_BADGE_ZH_BG: D2D1_COLOR_F = rgb(0xEBF3FC);
-const COLOR_BADGE_EN_BG: D2D1_COLOR_F = rgb(0xF0F2F5);
 
 fn to_wide(s: &str) -> Vec<u16> {
     s.encode_utf16().chain(std::iter::once(0)).collect()
@@ -120,7 +149,7 @@ impl UiHandle {
     }
 }
 
-/// Owns the Win32 popup window and COM lifetime on the main UI thread.
+/// Owns the Win32 popup window, tray icon, and COM lifetime on the main UI thread.
 pub struct CandidateWindow {
     hwnd: HWND,
     handle: UiHandle,
@@ -128,10 +157,12 @@ pub struct CandidateWindow {
 }
 
 impl CandidateWindow {
-    /// Initializes Per-Monitor DPI v2, Direct2D/DirectWrite factories, and creates the hidden popup.
+    /// Initializes Per-Monitor DPI v2, Direct2D/DirectWrite factories, the hidden popup,
+    /// and the system tray configuration icon.
     pub fn create(
         dispatcher: Arc<Mutex<ServerDispatcher>>,
         shutdown: Arc<AtomicBool>,
+        config_path: PathBuf,
     ) -> io::Result<Self> {
         unsafe {
             let _ = SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
@@ -147,8 +178,8 @@ impl CandidateWindow {
                 .map_err(io::Error::other)?;
 
             let font_family = select_font_family(&dwrite);
-            let preedit_fmt = create_text_format(&dwrite, font_family, 14.0, DWRITE_FONT_WEIGHT_NORMAL)?;
-            let cand_fmt = create_text_format(&dwrite, font_family, 15.0, DWRITE_FONT_WEIGHT_NORMAL)?;
+            let cand_fmt =
+                create_text_format(&dwrite, font_family, 15.0, DWRITE_FONT_WEIGHT_NORMAL)?;
             let meta_fmt =
                 create_text_format(&dwrite, font_family, 11.5, DWRITE_FONT_WEIGHT_SEMI_BOLD)?;
             unsafe {
@@ -205,15 +236,27 @@ impl CandidateWindow {
                 if d >= 96 { d } else { 96 }
             };
 
+            let tray_icon = create_tray_icon()
+                .or_else(|| unsafe { LoadIconW(None, IDI_APPLICATION) }.ok());
+            if let Some(icon) = tray_icon {
+                add_tray_icon(hwnd, icon);
+            }
+            let taskbar_msg_w = to_wide("TaskbarCreated");
+            let taskbar_created_msg =
+                unsafe { RegisterWindowMessageW(PCWSTR(taskbar_msg_w.as_ptr())) };
+
             let state = Box::new(WindowState {
                 hwnd_atomic,
                 shared_state,
                 dispatcher,
                 shutdown,
+                config_path,
+                tray_icon,
+                taskbar_created_msg,
+                menu_open: Cell::new(false),
                 inner: RefCell::new(RenderState {
                     d2d,
                     dwrite,
-                    preedit_fmt,
                     cand_fmt,
                     meta_fmt,
                     render: None,
@@ -279,14 +322,11 @@ struct RenderResources {
     target: ID2D1HwndRenderTarget,
     size: (u32, u32),
     border: ID2D1SolidColorBrush,
-    sep: ID2D1SolidColorBrush,
     text: ID2D1SolidColorBrush,
     muted: ID2D1SolidColorBrush,
     accent: ID2D1SolidColorBrush,
     highlight_bg: ID2D1SolidColorBrush,
     highlight_border: ID2D1SolidColorBrush,
-    badge_zh_bg: ID2D1SolidColorBrush,
-    badge_en_bg: ID2D1SolidColorBrush,
 }
 
 struct CandidateLayoutItem {
@@ -301,21 +341,14 @@ struct CandidateLayoutItem {
 struct PopupLayout {
     width_dip: f32,
     height_dip: f32,
-    preedit_u16: Vec<u16>,
-    preedit_rect: D2D_RECT_F,
-    badge_u16: Vec<u16>,
-    badge_rect: D2D_RECT_F,
-    badge_is_zh: bool,
     page_u16: Vec<u16>,
     page_rect: D2D_RECT_F,
-    sep_y: f32,
     items: Vec<CandidateLayoutItem>,
 }
 
 struct RenderState {
     d2d: ID2D1Factory,
     dwrite: IDWriteFactory,
-    preedit_fmt: IDWriteTextFormat,
     cand_fmt: IDWriteTextFormat,
     meta_fmt: IDWriteTextFormat,
     render: Option<RenderResources>,
@@ -331,6 +364,10 @@ struct WindowState {
     shared_state: Arc<Mutex<CandidateWindowState>>,
     dispatcher: Arc<Mutex<ServerDispatcher>>,
     shutdown: Arc<AtomicBool>,
+    config_path: PathBuf,
+    tray_icon: Option<HICON>,
+    taskbar_created_msg: u32,
+    menu_open: Cell<bool>,
     inner: RefCell<RenderState>,
 }
 
@@ -408,37 +445,13 @@ fn measure_text(dwrite: &IDWriteFactory, fmt: &IDWriteTextFormat, utf16: &[u16])
 
 impl RenderState {
     fn compute_layout(&self, state: &CandidateWindowState) -> PopupLayout {
-        let preedit_u16: Vec<u16> = state.preedit_text.encode_utf16().collect();
-        let (preedit_w, preedit_h) = measure_text(&self.dwrite, &self.preedit_fmt, &preedit_u16);
-
-        let badge_is_zh = state.input_mode == InputModeWire::Zh;
-        let badge_u16: Vec<u16> = (if badge_is_zh { "中" } else { "En" })
-            .encode_utf16()
-            .collect();
-        let (badge_tw, badge_th) = measure_text(&self.dwrite, &self.meta_fmt, &badge_u16);
-        let badge_w = (badge_tw + BADGE_PAD_X * 2.0).max(22.0);
-        let badge_h = (badge_th + BADGE_PAD_Y * 2.0).max(17.0);
-
-        let page_u16: Vec<u16> = if state.page_count > 0 {
-            format!("{}/{}", state.page + 1, state.page_count)
-                .encode_utf16()
-                .collect()
-        } else {
-            Vec::new()
-        };
-        let (page_w, page_h) = measure_text(&self.dwrite, &self.meta_fmt, &page_u16);
-
-        let top_row_h = preedit_h.max(badge_h).max(page_h).max(18.0);
-        let meta_w = badge_w + if page_w > 0.0 { META_GAP + page_w } else { 0.0 };
-        let top_row_w = preedit_w + HEADER_GAP + meta_w;
-
         let mut measured_items = Vec::with_capacity(state.items.len().min(MAX_CANDIDATES_PER_PAGE));
         let mut cand_row_w = 0.0f32;
         let mut cand_row_h = 0.0f32;
-        for (i, text) in state.items.iter().take(MAX_CANDIDATES_PER_PAGE).enumerate() {
+        for (i, item) in state.items.iter().take(MAX_CANDIDATES_PER_PAGE).enumerate() {
             let num_u16 = [u16::from(b'1') + i as u16];
             let (num_w, num_h) = measure_text(&self.dwrite, &self.cand_fmt, &num_u16);
-            let text_u16: Vec<u16> = text.encode_utf16().collect();
+            let text_u16: Vec<u16> = item.text.encode_utf16().collect();
             let (text_w, text_h) = measure_text(&self.dwrite, &self.cand_fmt, &text_u16);
             let item_w = ITEM_PAD_X + num_w + NUM_TEXT_GAP + text_w + ITEM_PAD_X;
             let item_h = num_h.max(text_h) + ITEM_PAD_Y * 2.0;
@@ -457,68 +470,46 @@ impl RenderState {
             ));
         }
 
-        let width_dip = (top_row_w.max(cand_row_w) + PAD_X * 2.0).max(MIN_WIDTH_DIP);
-        let sep_y = PAD_Y + top_row_h + ROW_GAP;
-        let cand_top = sep_y + 1.0 + ROW_GAP;
-        let height_dip = if measured_items.is_empty() {
-            PAD_Y + top_row_h + PAD_Y
+        let page_u16: Vec<u16> = if state.page_count > 1 {
+            format!("{}/{}", state.page + 1, state.page_count)
+                .encode_utf16()
+                .collect()
         } else {
-            cand_top + cand_row_h + PAD_Y
+            Vec::new()
         };
+        let (page_w, page_h) = measure_text(&self.dwrite, &self.meta_fmt, &page_u16);
 
-        let right_edge = width_dip - PAD_X;
-        let page_left = if page_w > 0.0 {
-            right_edge - page_w
+        let row_h = cand_row_h.max(page_h).max(24.0);
+        let pager_extra = if page_w > 0.0 {
+            PAGER_GAP + page_w
         } else {
-            right_edge
+            0.0
         };
-        let page_rect = D2D_RECT_F {
-            left: page_left,
-            top: PAD_Y,
-            right: right_edge + 1.0,
-            bottom: PAD_Y + top_row_h,
-        };
-        let badge_right = if page_w > 0.0 {
-            page_left - META_GAP
-        } else {
-            right_edge
-        };
-        let badge_top = PAD_Y + (top_row_h - badge_h) * 0.5;
-        let badge_rect = D2D_RECT_F {
-            left: badge_right - badge_w,
-            top: badge_top,
-            right: badge_right,
-            bottom: badge_top + badge_h,
-        };
-        let preedit_rect = D2D_RECT_F {
-            left: PAD_X,
-            top: PAD_Y,
-            right: (PAD_X + preedit_w + 2.0).min(badge_rect.left - 4.0),
-            bottom: PAD_Y + top_row_h,
-        };
+        let width_dip = PAD_X + cand_row_w + pager_extra + PAD_X;
+        let height_dip = PAD_Y + row_h + PAD_Y;
 
         let mut items = Vec::with_capacity(measured_items.len());
         let mut x = PAD_X;
         for (num_u16, num_w, text_u16, text_w, item_w, highlighted) in measured_items {
             let rect = D2D_RECT_F {
                 left: x,
-                top: cand_top,
+                top: PAD_Y,
                 right: x + item_w,
-                bottom: cand_top + cand_row_h,
+                bottom: PAD_Y + row_h,
             };
             let num_left = x + ITEM_PAD_X;
             let num_rect = D2D_RECT_F {
                 left: num_left,
-                top: cand_top,
+                top: PAD_Y,
                 right: num_left + num_w + 1.0,
-                bottom: cand_top + cand_row_h,
+                bottom: PAD_Y + row_h,
             };
             let text_left = num_left + num_w + NUM_TEXT_GAP;
             let text_rect = D2D_RECT_F {
                 left: text_left,
-                top: cand_top,
+                top: PAD_Y,
                 right: text_left + text_w + 2.0,
-                bottom: cand_top + cand_row_h,
+                bottom: PAD_Y + row_h,
             };
             items.push(CandidateLayoutItem {
                 rect,
@@ -531,17 +522,18 @@ impl RenderState {
             x += item_w + ITEM_GAP;
         }
 
+        let page_rect = D2D_RECT_F {
+            left: width_dip - PAD_X - page_w,
+            top: PAD_Y,
+            right: width_dip - PAD_X + 1.0,
+            bottom: PAD_Y + row_h,
+        };
+
         PopupLayout {
             width_dip,
             height_dip,
-            preedit_u16,
-            preedit_rect,
-            badge_u16,
-            badge_rect,
-            badge_is_zh,
             page_u16,
             page_rect,
-            sep_y,
             items,
         }
     }
@@ -582,14 +574,11 @@ impl RenderState {
         let brush = |c: D2D1_COLOR_F| unsafe { target.CreateSolidColorBrush(&c, None) };
         self.render = Some(RenderResources {
             border: brush(COLOR_BORDER)?,
-            sep: brush(COLOR_SEP)?,
             text: brush(COLOR_TEXT)?,
             muted: brush(COLOR_MUTED)?,
             accent: brush(COLOR_ACCENT)?,
             highlight_bg: brush(COLOR_HIGHLIGHT_BG)?,
             highlight_border: brush(COLOR_HIGHLIGHT_BORDER)?,
-            badge_zh_bg: brush(COLOR_BADGE_ZH_BG)?,
-            badge_en_bg: brush(COLOR_BADGE_EN_BG)?,
             target,
             size: self.phys_size,
         });
@@ -624,36 +613,38 @@ impl RenderState {
             };
             target.DrawRectangle(&border_rect, &res.border, 1.0, None);
 
-            if !layout.preedit_u16.is_empty() {
+            for item in &layout.items {
+                if item.highlighted {
+                    let rr = D2D1_ROUNDED_RECT {
+                        rect: item.rect,
+                        radiusX: 5.0,
+                        radiusY: 5.0,
+                    };
+                    target.FillRoundedRectangle(&rr, &res.highlight_bg);
+                    target.DrawRoundedRectangle(&rr, &res.highlight_border, 1.0, None);
+                }
+                let num_brush = if item.highlighted {
+                    &res.accent
+                } else {
+                    &res.muted
+                };
                 target.DrawText(
-                    &layout.preedit_u16,
-                    &self.preedit_fmt,
-                    &layout.preedit_rect,
-                    &res.text,
+                    &item.num_u16,
+                    &self.cand_fmt,
+                    &item.num_rect,
+                    num_brush,
                     D2D1_DRAW_TEXT_OPTIONS_NONE,
                     DWRITE_MEASURING_MODE_NATURAL,
                 );
+                target.DrawText(
+                    &item.text_u16,
+                    &self.cand_fmt,
+                    &item.text_rect,
+                    &res.text,
+                    D2D1_DRAW_TEXT_OPTIONS_ENABLE_COLOR_FONT,
+                    DWRITE_MEASURING_MODE_NATURAL,
+                );
             }
-
-            let badge_rr = D2D1_ROUNDED_RECT {
-                rect: layout.badge_rect,
-                radiusX: 4.0,
-                radiusY: 4.0,
-            };
-            let (badge_bg, badge_fg) = if layout.badge_is_zh {
-                (&res.badge_zh_bg, &res.accent)
-            } else {
-                (&res.badge_en_bg, &res.muted)
-            };
-            target.FillRoundedRectangle(&badge_rr, badge_bg);
-            target.DrawText(
-                &layout.badge_u16,
-                &self.meta_fmt,
-                &layout.badge_rect,
-                badge_fg,
-                D2D1_DRAW_TEXT_OPTIONS_NONE,
-                DWRITE_MEASURING_MODE_NATURAL,
-            );
 
             if !layout.page_u16.is_empty() {
                 target.DrawText(
@@ -665,49 +656,6 @@ impl RenderState {
                     DWRITE_MEASURING_MODE_NATURAL,
                 );
             }
-
-            if !layout.items.is_empty() {
-                let sep_rect = D2D_RECT_F {
-                    left: PAD_X,
-                    top: layout.sep_y,
-                    right: layout.width_dip - PAD_X,
-                    bottom: layout.sep_y + 1.0,
-                };
-                target.FillRectangle(&sep_rect, &res.sep);
-
-                for item in &layout.items {
-                    if item.highlighted {
-                        let rr = D2D1_ROUNDED_RECT {
-                            rect: item.rect,
-                            radiusX: 5.0,
-                            radiusY: 5.0,
-                        };
-                        target.FillRoundedRectangle(&rr, &res.highlight_bg);
-                        target.DrawRoundedRectangle(&rr, &res.highlight_border, 1.0, None);
-                    }
-                    let num_brush = if item.highlighted {
-                        &res.accent
-                    } else {
-                        &res.muted
-                    };
-                    target.DrawText(
-                        &item.num_u16,
-                        &self.cand_fmt,
-                        &item.num_rect,
-                        num_brush,
-                        D2D1_DRAW_TEXT_OPTIONS_NONE,
-                        DWRITE_MEASURING_MODE_NATURAL,
-                    );
-                    target.DrawText(
-                        &item.text_u16,
-                        &self.cand_fmt,
-                        &item.text_rect,
-                        &res.text,
-                        D2D1_DRAW_TEXT_OPTIONS_ENABLE_COLOR_FONT,
-                        DWRITE_MEASURING_MODE_NATURAL,
-                    );
-                }
-            }
         }
 
         if let Err(e) = unsafe { target.EndDraw(None, None) }
@@ -717,6 +665,416 @@ impl RenderState {
             unsafe {
                 let _ = InvalidateRect(Some(hwnd), None, false);
             }
+        }
+    }
+}
+
+/// Renders a crisp 32x32 Win11-style blue rounded tile with white `"梅"` into a Win32 `HICON`.
+fn create_tray_icon() -> Option<HICON> {
+    const SIZE: i32 = 32;
+    const RADIUS: i32 = 6;
+    let bmi = BITMAPINFO {
+        bmiHeader: BITMAPINFOHEADER {
+            biSize: std::mem::size_of::<BITMAPINFOHEADER>() as u32,
+            biWidth: SIZE,
+            biHeight: -SIZE, // top-down DIB
+            biPlanes: 1,
+            biBitCount: 32,
+            biCompression: BI_RGB.0,
+            ..Default::default()
+        },
+        ..Default::default()
+    };
+
+    unsafe {
+        let mut bits_ptr: *mut c_void = ptr::null_mut();
+        let hbm_color = CreateDIBSection(None, &bmi, DIB_RGB_COLORS, &mut bits_ptr, None, 0).ok()?;
+        if bits_ptr.is_null() {
+            let _ = DeleteObject(HGDIOBJ(hbm_color.0));
+            return None;
+        }
+        let pixels = std::slice::from_raw_parts_mut(bits_ptr.cast::<u8>(), (SIZE * SIZE * 4) as usize);
+
+        let inside_rounded = |x: i32, y: i32| -> bool {
+            let dx = if x < RADIUS {
+                RADIUS - x
+            } else if x >= SIZE - RADIUS {
+                x - (SIZE - RADIUS - 1)
+            } else {
+                0
+            };
+            let dy = if y < RADIUS {
+                RADIUS - y
+            } else if y >= SIZE - RADIUS {
+                y - (SIZE - RADIUS - 1)
+            } else {
+                0
+            };
+            dx * dx + dy * dy <= RADIUS * RADIUS
+        };
+
+        // Pre-fill background `#005FB8` inside the rounded square, transparent outside.
+        for y in 0..SIZE {
+            for x in 0..SIZE {
+                let off = ((y * SIZE + x) * 4) as usize;
+                if inside_rounded(x, y) {
+                    pixels[off] = 0xB8; // B
+                    pixels[off + 1] = 0x5F; // G
+                    pixels[off + 2] = 0x00; // R
+                    pixels[off + 3] = 0xFF; // A
+                } else {
+                    pixels[off..off + 4].fill(0);
+                }
+            }
+        }
+
+        let hdc = CreateCompatibleDC(None);
+        if !hdc.is_invalid() {
+            let old_bmp = SelectObject(hdc, HGDIOBJ(hbm_color.0));
+            let font_name = to_wide("Microsoft YaHei UI");
+            let hfont = CreateFontW(
+                -22,
+                0,
+                0,
+                0,
+                FW_BOLD.0 as i32,
+                0,
+                0,
+                0,
+                DEFAULT_CHARSET,
+                OUT_DEFAULT_PRECIS,
+                CLIP_DEFAULT_PRECIS,
+                ANTIALIASED_QUALITY,
+                DEFAULT_PITCH.0 as u32 | FF_SWISS.0 as u32,
+                PCWSTR(font_name.as_ptr()),
+            );
+            let old_font = if !hfont.is_invalid() {
+                Some(SelectObject(hdc, HGDIOBJ(hfont.0)))
+            } else {
+                None
+            };
+            let _ = SetBkMode(hdc, TRANSPARENT);
+            let _ = SetTextColor(hdc, COLORREF(0x00FFFFFF));
+            let mut label: Vec<u16> = "梅".encode_utf16().collect();
+            let mut rc = RECT {
+                left: 0,
+                top: 0,
+                right: SIZE,
+                bottom: SIZE,
+            };
+            let _ = DrawTextW(
+                hdc,
+                &mut label,
+                &mut rc,
+                DT_CENTER | DT_VCENTER | DT_SINGLELINE,
+            );
+            if let Some(of) = old_font {
+                SelectObject(hdc, of);
+            }
+            if !hfont.is_invalid() {
+                let _ = DeleteObject(HGDIOBJ(hfont.0));
+            }
+            SelectObject(hdc, old_bmp);
+            let _ = DeleteDC(hdc);
+        }
+
+        // GDI DrawTextW zeroes alpha on touched pixels in 32bpp DIBs; restore alpha cleanly.
+        for y in 0..SIZE {
+            for x in 0..SIZE {
+                let off = ((y * SIZE + x) * 4) as usize;
+                pixels[off + 3] = if inside_rounded(x, y) { 0xFF } else { 0x00 };
+            }
+        }
+
+        let hbm_mask = CreateBitmap(SIZE, SIZE, 1, 1, None);
+        let icon = if !hbm_mask.is_invalid() {
+            let ii = ICONINFO {
+                fIcon: TRUE,
+                xHotspot: 0,
+                yHotspot: 0,
+                hbmMask: hbm_mask,
+                hbmColor: hbm_color,
+            };
+            let created = CreateIconIndirect(&ii).ok();
+            let _ = DeleteObject(HGDIOBJ(hbm_mask.0));
+            created
+        } else {
+            None
+        };
+        let _ = DeleteObject(HGDIOBJ(hbm_color.0));
+        icon
+    }
+}
+
+fn add_tray_icon(hwnd: HWND, icon: HICON) {
+    let mut nid = NOTIFYICONDATAW {
+        cbSize: std::mem::size_of::<NOTIFYICONDATAW>() as u32,
+        hWnd: hwnd,
+        uID: TRAY_ICON_ID,
+        uFlags: NIF_MESSAGE | NIF_ICON | NIF_TIP,
+        uCallbackMessage: WM_MEI_TRAY,
+        hIcon: icon,
+        ..Default::default()
+    };
+    let tip = "Mei 输入法（右键配置）";
+    for (dst, src) in nid.szTip.iter_mut().zip(tip.encode_utf16()) {
+        *dst = src;
+    }
+    unsafe {
+        let _ = Shell_NotifyIconW(NIM_ADD, &nid);
+    }
+}
+
+fn remove_tray_icon(hwnd: HWND) {
+    let nid = NOTIFYICONDATAW {
+        cbSize: std::mem::size_of::<NOTIFYICONDATAW>() as u32,
+        hWnd: hwnd,
+        uID: TRAY_ICON_ID,
+        ..Default::default()
+    };
+    unsafe {
+        let _ = Shell_NotifyIconW(NIM_DELETE, &nid);
+    }
+}
+
+fn append_menu_item(hmenu: HMENU, id: usize, label: &str, checked: bool, enabled: bool) {
+    let w = to_wide(label);
+    let mut flags = MF_STRING | if checked { MF_CHECKED } else { MF_UNCHECKED };
+    if !enabled {
+        flags |= MF_GRAYED;
+    }
+    unsafe {
+        let _ = AppendMenuW(hmenu, flags, id, PCWSTR(w.as_ptr()));
+    }
+}
+
+fn append_submenu(parent: HMENU, child: HMENU, label: &str) {
+    let w = to_wide(label);
+    unsafe {
+        let _ = AppendMenuW(parent, MF_POPUP, child.0 as usize, PCWSTR(w.as_ptr()));
+    }
+}
+
+fn append_separator(hmenu: HMENU) {
+    unsafe {
+        let _ = AppendMenuW(hmenu, MF_SEPARATOR, 0, PCWSTR::null());
+    }
+}
+
+/// Shows a right-click context menu on a candidate item without stealing foreground focus
+/// from the host application (so the active inline TSF composition stays intact).
+fn show_candidate_menu(state: &WindowState, hwnd: HWND, idx: usize, item: &CandidateItem) {
+    if state.menu_open.get() {
+        return;
+    }
+    let Ok(hmenu) = (unsafe { CreatePopupMenu() }) else {
+        return;
+    };
+    if item.can_forget {
+        let label = if item.from_user {
+            format!("删除用户词「{}」", item.text)
+        } else {
+            format!("隐藏词条「{}」", item.text)
+        };
+        append_menu_item(hmenu, IDM_FORGET_CAND, &label, false, true);
+    } else {
+        append_menu_item(hmenu, 0, "多词整句暂不支持单独删除", false, false);
+    }
+
+    let mut pt = POINT::default();
+    unsafe {
+        let _ = GetCursorPos(&mut pt);
+    }
+    state.menu_open.set(true);
+    let cmd = unsafe {
+        TrackPopupMenuEx(
+            hmenu,
+            (TPM_RETURNCMD | TPM_RIGHTBUTTON | TPM_NONOTIFY).0,
+            pt.x,
+            pt.y,
+            hwnd,
+            None,
+        )
+    }
+    .0 as usize;
+    state.menu_open.set(false);
+    unsafe {
+        let _ = DestroyMenu(hmenu);
+    }
+
+    if cmd == IDM_FORGET_CAND {
+        let next_ui = state
+            .dispatcher
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .forget_active_candidate(idx);
+        if let Some(ui) = next_ui {
+            apply_ui_state(state, hwnd, ui);
+        }
+    }
+}
+
+/// Shows the minimalist configuration menu when clicking the system tray `"梅"` icon.
+fn show_tray_menu(state: &WindowState, hwnd: HWND) {
+    if state.menu_open.get() {
+        return;
+    }
+    let mut cfg: ServerConfig = state
+        .dispatcher
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .config()
+        .clone();
+
+    let Ok(root) = (unsafe { CreatePopupMenu() }) else {
+        return;
+    };
+    if let Ok(sub_page) = unsafe { CreatePopupMenu() } {
+        append_menu_item(
+            sub_page,
+            IDM_PAGE_COMMA_PERIOD,
+            "逗号 / 句号  (, / .)",
+            cfg.page_keys == PageKeys::CommaPeriod,
+            true,
+        );
+        append_menu_item(
+            sub_page,
+            IDM_PAGE_MINUS_EQUAL,
+            "减号 / 等号  (- / =)",
+            cfg.page_keys == PageKeys::MinusEqual,
+            true,
+        );
+        append_menu_item(
+            sub_page,
+            IDM_PAGE_BOTH,
+            "两者同时启用  (,/. 与 -/=)",
+            cfg.page_keys == PageKeys::Both,
+            true,
+        );
+        append_submenu(root, sub_page, "翻页快捷键");
+    }
+
+    if let Ok(sub_size) = unsafe { CreatePopupMenu() } {
+        append_menu_item(sub_size, IDM_SIZE_5, "5 个", cfg.page_size == 5, true);
+        append_menu_item(sub_size, IDM_SIZE_7, "7 个", cfg.page_size == 7, true);
+        append_menu_item(sub_size, IDM_SIZE_9, "9 个", cfg.page_size == 9, true);
+        append_submenu(root, sub_size, "每页候选数");
+    }
+
+    if let Ok(sub_fuzzy) = unsafe { CreatePopupMenu() } {
+        append_menu_item(
+            sub_fuzzy,
+            IDM_FUZZY_NONE,
+            "关闭",
+            cfg.fuzzy == FuzzyFlags::NONE,
+            true,
+        );
+        append_menu_item(
+            sub_fuzzy,
+            IDM_FUZZY_COMMON,
+            "常用 (zh/z, ch/c, sh/s, in/ing...)",
+            cfg.fuzzy == FuzzyFlags::COMMON,
+            true,
+        );
+        append_menu_item(
+            sub_fuzzy,
+            IDM_FUZZY_ALL,
+            "全部",
+            cfg.fuzzy == FuzzyFlags::ALL,
+            true,
+        );
+        append_submenu(root, sub_fuzzy, "模糊音");
+    }
+
+    append_separator(root);
+    append_menu_item(root, IDM_AUTO_SPACE, "中英自动空格", cfg.auto_space, true);
+    append_menu_item(
+        root,
+        IDM_FULL_PUNCT,
+        "中文全角标点",
+        cfg.full_width_punct,
+        true,
+    );
+    append_separator(root);
+    append_menu_item(root, IDM_OPEN_CONFIG_DIR, "打开配置与词库目录...", false, true);
+    append_separator(root);
+    append_menu_item(root, IDM_EXIT, "退出 Mei 输入法", false, true);
+
+    let mut pt = POINT::default();
+    unsafe {
+        let _ = GetCursorPos(&mut pt);
+        let _ = SetForegroundWindow(hwnd);
+    }
+    state.menu_open.set(true);
+    let cmd = unsafe {
+        TrackPopupMenuEx(
+            root,
+            (TPM_RETURNCMD | TPM_RIGHTBUTTON | TPM_NONOTIFY).0,
+            pt.x,
+            pt.y,
+            hwnd,
+            None,
+        )
+    }
+    .0 as usize;
+    state.menu_open.set(false);
+    unsafe {
+        let _ = PostMessageW(Some(hwnd), WM_NULL, WPARAM(0), LPARAM(0));
+        let _ = DestroyMenu(root);
+    }
+
+    let mut changed = true;
+    match cmd {
+        IDM_PAGE_COMMA_PERIOD => cfg.page_keys = PageKeys::CommaPeriod,
+        IDM_PAGE_MINUS_EQUAL => cfg.page_keys = PageKeys::MinusEqual,
+        IDM_PAGE_BOTH => cfg.page_keys = PageKeys::Both,
+        IDM_SIZE_5 => cfg.page_size = 5,
+        IDM_SIZE_7 => cfg.page_size = 7,
+        IDM_SIZE_9 => cfg.page_size = 9,
+        IDM_FUZZY_NONE => cfg.fuzzy = FuzzyFlags::NONE,
+        IDM_FUZZY_COMMON => cfg.fuzzy = FuzzyFlags::COMMON,
+        IDM_FUZZY_ALL => cfg.fuzzy = FuzzyFlags::ALL,
+        IDM_AUTO_SPACE => cfg.auto_space = !cfg.auto_space,
+        IDM_FULL_PUNCT => cfg.full_width_punct = !cfg.full_width_punct,
+        IDM_OPEN_CONFIG_DIR => {
+            changed = false;
+            if let Some(dir) = state.config_path.parent() {
+                let _ = std::fs::create_dir_all(dir.join("dicts"));
+                if !state.config_path.exists() {
+                    let _ = cfg.save(&state.config_path);
+                }
+                let open_w = to_wide("open");
+                let dir_w = to_wide(&dir.to_string_lossy());
+                unsafe {
+                    let _ = ShellExecuteW(
+                        None,
+                        PCWSTR(open_w.as_ptr()),
+                        PCWSTR(dir_w.as_ptr()),
+                        PCWSTR::null(),
+                        PCWSTR::null(),
+                        SW_SHOWNORMAL,
+                    );
+                }
+            }
+        }
+        IDM_EXIT => {
+            changed = false;
+            unsafe {
+                let _ = PostMessageW(Some(hwnd), WM_CLOSE, WPARAM(0), LPARAM(0));
+            }
+        }
+        _ => changed = false,
+    }
+
+    if changed {
+        let _ = cfg.save(&state.config_path);
+        let next_ui = state
+            .dispatcher
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .apply_config(cfg);
+        if let Some(ui) = next_ui {
+            apply_ui_state(state, hwnd, ui);
         }
     }
 }
@@ -744,7 +1102,7 @@ fn apply_ui_state(state: &WindowState, hwnd: HWND, next: CandidateWindowState) {
             return;
         };
         inner.current = next;
-        if !inner.current.visible {
+        if !inner.current.visible || inner.current.items.is_empty() {
             inner.layout = None;
             inner.hit_rects.clear();
             None
@@ -829,6 +1187,22 @@ fn apply_ui_state(state: &WindowState, hwnd: HWND, next: CandidateWindowState) {
     }
 }
 
+fn hit_test_candidate(state: &WindowState, lparam: LPARAM) -> Option<(usize, CandidateItem)> {
+    state.inner.try_borrow().ok().and_then(|inner| {
+        let px = (lparam.0 & 0xFFFF) as i16 as f32;
+        let py = ((lparam.0 >> 16) & 0xFFFF) as i16 as f32;
+        let scale = inner.dpi as f32 / 96.0;
+        let x = px / scale;
+        let y = py / scale;
+        let idx = inner
+            .hit_rects
+            .iter()
+            .position(|r| x >= r.left && x <= r.right && y >= r.top && y <= r.bottom)?;
+        let item = inner.current.items.get(idx)?.clone();
+        Some((idx, item))
+    })
+}
+
 fn send_synthetic_digit(idx: usize) {
     if idx >= MAX_CANDIDATES_PER_PAGE {
         return;
@@ -866,15 +1240,37 @@ unsafe extern "system" fn wnd_proc(
         return unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) };
     }
 
+    let taskbar_msg = unsafe { (*ptr).taskbar_created_msg };
+    if taskbar_msg != 0 && msg == taskbar_msg {
+        let state = unsafe { &*ptr };
+        if let Some(icon) = state.tray_icon {
+            add_tray_icon(hwnd, icon);
+        }
+        return LRESULT(0);
+    }
+
     match msg {
         WM_MEI_UPDATE_UI => {
             let state = unsafe { &*ptr };
+            if state.menu_open.get() {
+                unsafe {
+                    let _ = EndMenu();
+                }
+            }
             let next = state
                 .shared_state
                 .lock()
                 .unwrap_or_else(|e| e.into_inner())
                 .clone();
             apply_ui_state(state, hwnd, next);
+            LRESULT(0)
+        }
+        WM_MEI_TRAY => {
+            let event = (lparam.0 & 0xFFFF) as u32;
+            if matches!(event, WM_RBUTTONUP | WM_LBUTTONUP | WM_CONTEXTMENU) {
+                let state = unsafe { &*ptr };
+                show_tray_menu(state, hwnd);
+            }
             LRESULT(0)
         }
         WM_PAINT => {
@@ -895,19 +1291,15 @@ unsafe extern "system" fn wnd_proc(
         WM_MOUSEACTIVATE => LRESULT(MA_NOACTIVATE as isize),
         WM_LBUTTONDOWN => {
             let state = unsafe { &*ptr };
-            let hit = state.inner.try_borrow().ok().and_then(|inner| {
-                let px = (lparam.0 & 0xFFFF) as i16 as f32;
-                let py = ((lparam.0 >> 16) & 0xFFFF) as i16 as f32;
-                let scale = inner.dpi as f32 / 96.0;
-                let x = px / scale;
-                let y = py / scale;
-                inner
-                    .hit_rects
-                    .iter()
-                    .position(|r| x >= r.left && x <= r.right && y >= r.top && y <= r.bottom)
-            });
-            if let Some(idx) = hit {
+            if let Some((idx, _)) = hit_test_candidate(state, lparam) {
                 send_synthetic_digit(idx);
+            }
+            LRESULT(0)
+        }
+        WM_RBUTTONUP => {
+            let state = unsafe { &*ptr };
+            if let Some((idx, item)) = hit_test_candidate(state, lparam) {
+                show_candidate_menu(state, hwnd, idx, &item);
             }
             LRESULT(0)
         }
@@ -946,19 +1338,21 @@ unsafe extern "system" fn wnd_proc(
             LRESULT(0)
         }
         WM_DESTROY => {
+            remove_tray_icon(hwnd);
             unsafe { &*ptr }.hwnd_atomic.store(0, Ordering::Release);
             unsafe { PostQuitMessage(0) };
             LRESULT(0)
         }
-        WM_NCDESTROY => {
-            unsafe {
-                SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0);
-                let boxed = Box::from_raw(ptr);
-                boxed.hwnd_atomic.store(0, Ordering::Release);
-                drop(boxed);
-                DefWindowProcW(hwnd, msg, wparam, lparam)
+        WM_NCDESTROY => unsafe {
+            SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0);
+            let boxed = Box::from_raw(ptr);
+            boxed.hwnd_atomic.store(0, Ordering::Release);
+            if let Some(icon) = boxed.tray_icon {
+                let _ = DestroyIcon(icon);
             }
-        }
+            drop(boxed);
+            DefWindowProcW(hwnd, msg, wparam, lparam)
+        },
         _ => unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) },
     }
 }
