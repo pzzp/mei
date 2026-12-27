@@ -1,0 +1,1133 @@
+//! Cross-platform multi-session IME dispatcher for `mei-server`.
+//!
+//! Owns the single shared `Engine` (read-only mmap dicts/LM + single-writer `UserMemory`)
+//! and a map of per-client/per-window `Session`s. Runs and tests natively on both Linux
+//! and Windows.
+
+use mei_core::session::{Engine, InputMode, Session};
+use mei_ipc::{
+    CandidateWindowState, CaretRect, InputModeWire, KeyModifiers, KeyResponse, PreeditPayload,
+    Request, Response,
+};
+use std::collections::HashMap;
+
+// Standard Windows Virtual-Key codes (winuser.h), kept as plain constants so
+// `dispatcher.rs` compiles and tests identically on Linux and Windows.
+pub const VK_BACK: u16 = 0x08;
+pub const VK_TAB: u16 = 0x09;
+pub const VK_RETURN: u16 = 0x0D;
+pub const VK_SHIFT: u16 = 0x10;
+pub const VK_CONTROL: u16 = 0x11;
+pub const VK_MENU: u16 = 0x12;
+pub const VK_ESCAPE: u16 = 0x1B;
+pub const VK_SPACE: u16 = 0x20;
+pub const VK_PRIOR: u16 = 0x21; // PageUp
+pub const VK_NEXT: u16 = 0x22; // PageDown
+pub const VK_END: u16 = 0x23;
+pub const VK_HOME: u16 = 0x24;
+pub const VK_LEFT: u16 = 0x25;
+pub const VK_UP: u16 = 0x26;
+pub const VK_RIGHT: u16 = 0x27;
+pub const VK_DOWN: u16 = 0x28;
+pub const VK_DELETE: u16 = 0x2E;
+pub const VK_LSHIFT: u16 = 0xA0;
+pub const VK_RSHIFT: u16 = 0xA1;
+pub const VK_OEM_PLUS: u16 = 0xBB; // '=' / '+'
+pub const VK_OEM_MINUS: u16 = 0xBD; // '-' / '_'
+pub const VK_OEM_PERIOD: u16 = 0xBE; // '.' / '>'
+
+#[inline]
+fn is_shift_vk(vk: u16) -> bool {
+    matches!(vk, VK_SHIFT | VK_LSHIFT | VK_RSHIFT)
+}
+
+#[inline]
+fn is_context_breaking_nav_vk(vk: u16) -> bool {
+    matches!(
+        vk,
+        VK_RETURN | VK_TAB | VK_LEFT | VK_RIGHT | VK_UP | VK_DOWN | VK_HOME | VK_END | VK_PRIOR | VK_NEXT
+    )
+}
+
+#[inline]
+fn mode_to_wire(mode: InputMode) -> InputModeWire {
+    match mode {
+        InputMode::Zh => InputModeWire::Zh,
+        InputMode::En => InputModeWire::En,
+    }
+}
+
+#[inline]
+fn wire_to_mode(mode: InputModeWire) -> InputMode {
+    match mode {
+        InputModeWire::Zh => InputMode::Zh,
+        InputModeWire::En => InputMode::En,
+    }
+}
+
+struct ClientSession {
+    session: Session,
+    caret: CaretRect,
+    /// Set on bare `Shift` down; cleared on any non-Shift key down or focus loss.
+    bare_shift_pending: bool,
+}
+
+impl ClientSession {
+    fn new(page_size: usize) -> Self {
+        Self {
+            session: Session::new(page_size),
+            caret: CaretRect::default(),
+            bare_shift_pending: false,
+        }
+    }
+}
+
+/// Authoritative single-writer dispatcher for all connected TSF clients.
+pub struct ServerDispatcher {
+    engine: Engine,
+    sessions: HashMap<u64, ClientSession>,
+    active_session: Option<u64>,
+    next_session_id: u64,
+    page_size: usize,
+}
+
+impl ServerDispatcher {
+    pub fn new(engine: Engine, page_size: usize) -> Self {
+        Self {
+            engine,
+            sessions: HashMap::new(),
+            active_session: None,
+            next_session_id: 1,
+            page_size: page_size.clamp(1, mei_ipc::MAX_CANDIDATES_PER_PAGE),
+        }
+    }
+
+    pub fn engine(&self) -> &Engine {
+        &self.engine
+    }
+
+    pub fn engine_mut(&mut self) -> &mut Engine {
+        &mut self.engine
+    }
+
+    pub fn active_session_id(&self) -> Option<u64> {
+        self.active_session
+    }
+
+    pub fn session_count(&self) -> usize {
+        self.sessions.len()
+    }
+
+    /// Flushes all active sessions and WAL cleanly (call on daemon shutdown).
+    pub fn shutdown(&mut self) -> std::io::Result<()> {
+        for cs in self.sessions.values_mut() {
+            cs.session.on_focus_lost(&mut self.engine);
+        }
+        self.engine.flush_memory()
+    }
+
+    /// Destroys all sessions belonging to a disconnected client pipe / PID.
+    pub fn cleanup_session(&mut self, session_id: u64) -> Option<CandidateWindowState> {
+        if let Some(mut cs) = self.sessions.remove(&session_id) {
+            cs.session.on_focus_lost(&mut self.engine);
+            if self.active_session == Some(session_id) {
+                self.active_session = None;
+                return Some(CandidateWindowState::default());
+            }
+        }
+        None
+    }
+
+    /// Handles one IPC request and optionally returns an updated candidate popup snapshot.
+    pub fn handle(&mut self, req: Request) -> (Response, Option<CandidateWindowState>) {
+        match req {
+            Request::CreateSession { client_pid: _ } => {
+                let id = self.next_session_id;
+                self.next_session_id += 1;
+                let cs = ClientSession::new(self.page_size);
+                let mode = mode_to_wire(cs.session.input_mode());
+                self.sessions.insert(id, cs);
+                (
+                    Response::SessionCreated {
+                        session_id: id,
+                        input_mode: mode,
+                    },
+                    None,
+                )
+            }
+            Request::DestroySession { session_id } => {
+                let ui = self.cleanup_session(session_id);
+                (Response::Ack, ui)
+            }
+            Request::UpdateCaretRect { session_id, rect } => {
+                let Some(cs) = self.sessions.get_mut(&session_id) else {
+                    return (Response::Error("unknown session".into()), None);
+                };
+                cs.caret = rect;
+                let ui = if self.active_session == Some(session_id) && cs.session.is_composing() {
+                    Some(self.build_ui_state(session_id))
+                } else {
+                    None
+                };
+                (Response::Ack, ui)
+            }
+            Request::FocusChanged {
+                session_id,
+                focused,
+            } => {
+                let Some(cs) = self.sessions.get_mut(&session_id) else {
+                    return (Response::Error("unknown session".into()), None);
+                };
+                cs.bare_shift_pending = false;
+                if focused {
+                    self.active_session = Some(session_id);
+                    let ui = Some(self.build_ui_state(session_id));
+                    (Response::Ack, ui)
+                } else {
+                    cs.session.on_focus_lost(&mut self.engine);
+                    let ui = if self.active_session == Some(session_id) {
+                        self.active_session = None;
+                        Some(CandidateWindowState::default())
+                    } else {
+                        None
+                    };
+                    (Response::Ack, ui)
+                }
+            }
+            Request::CommittedBackspace {
+                session_id,
+                deleted_utf16,
+            } => {
+                let Some(cs) = self.sessions.get_mut(&session_id) else {
+                    return (Response::Error("unknown session".into()), None);
+                };
+                if !cs.session.is_composing() {
+                    cs.session
+                        .on_committed_backspace_utf16(deleted_utf16 as usize, &mut self.engine);
+                }
+                (Response::Ack, None)
+            }
+            Request::ContextReset { session_id } => {
+                let Some(cs) = self.sessions.get_mut(&session_id) else {
+                    return (Response::Error("unknown session".into()), None);
+                };
+                cs.bare_shift_pending = false;
+                cs.session.clear();
+                cs.session.reset_context(&mut self.engine);
+                let ui = if self.active_session == Some(session_id) {
+                    Some(CandidateWindowState::default())
+                } else {
+                    None
+                };
+                (Response::Ack, ui)
+            }
+            Request::SetInputMode { session_id, mode } => {
+                let Some(cs) = self.sessions.get_mut(&session_id) else {
+                    return (Response::Error("unknown session".into()), None);
+                };
+                cs.bare_shift_pending = false;
+                cs.session
+                    .set_input_mode(wire_to_mode(mode), &mut self.engine);
+                let ui = if self.active_session == Some(session_id) {
+                    Some(self.build_ui_state(session_id))
+                } else {
+                    None
+                };
+                (Response::Ack, ui)
+            }
+            Request::KeyEvent {
+                session_id,
+                vk,
+                ch,
+                modifiers,
+                is_key_up,
+                test_only,
+            } => self.handle_key_event(session_id, vk, ch, modifiers, is_key_up, test_only),
+        }
+    }
+
+    fn handle_key_event(
+        &mut self,
+        session_id: u64,
+        vk: u16,
+        ch: Option<char>,
+        modifiers: KeyModifiers,
+        is_key_up: bool,
+        test_only: bool,
+    ) -> (Response, Option<CandidateWindowState>) {
+        if !self.sessions.contains_key(&session_id) {
+            return (Response::Error("unknown session".into()), None);
+        }
+        self.active_session = Some(session_id);
+
+        // 1. Bare Shift tap detection (Shift down -> Shift up with no intervening key).
+        if is_shift_vk(vk) {
+            let cs = self.sessions.get_mut(&session_id).unwrap();
+            let mode = mode_to_wire(cs.session.input_mode());
+            if !is_key_up {
+                // Never eat Shift down so apps keep Shift+Click / Shift+Key semantics.
+                if test_only {
+                    cs.bare_shift_pending = !modifiers.has_shortcut_mod();
+                }
+                return (
+                    Response::Key(KeyResponse {
+                        eaten: false,
+                        commit_text: None,
+                        preedit: None,
+                        input_mode: mode,
+                    }),
+                    None,
+                );
+            }
+            // Shift key up: eat only when this completes a clean bare Shift tap.
+            if !cs.bare_shift_pending {
+                return (
+                    Response::Key(KeyResponse {
+                        eaten: false,
+                        commit_text: None,
+                        preedit: None,
+                        input_mode: mode,
+                    }),
+                    None,
+                );
+            }
+            if test_only {
+                return (
+                    Response::Key(KeyResponse {
+                        eaten: true,
+                        commit_text: None,
+                        preedit: None,
+                        input_mode: mode,
+                    }),
+                    None,
+                );
+            }
+            cs.bare_shift_pending = false;
+            let commit_text = cs.session.commit_raw_without_learning(&mut self.engine);
+            let new_mode = cs.session.toggle_input_mode(&mut self.engine);
+            let ui = Some(self.build_ui_state(session_id));
+            return (
+                Response::Key(KeyResponse {
+                    eaten: true,
+                    commit_text,
+                    preedit: None,
+                    input_mode: mode_to_wire(new_mode),
+                }),
+                ui,
+            );
+        }
+
+        // Any non-Shift keydown cancels pending bare-Shift tap.
+        if !is_key_up {
+            self.sessions
+                .get_mut(&session_id)
+                .unwrap()
+                .bare_shift_pending = false;
+        } else {
+            // Non-Shift key-up events are never consumed.
+            let mode = mode_to_wire(self.sessions[&session_id].session.input_mode());
+            return (
+                Response::Key(KeyResponse {
+                    eaten: false,
+                    commit_text: None,
+                    preedit: None,
+                    input_mode: mode,
+                }),
+                None,
+            );
+        }
+
+        // 2. Ctrl+. toggles full/half-width Chinese punctuation.
+        if vk == VK_OEM_PERIOD && modifiers.ctrl() && !modifiers.alt() && !modifiers.win() {
+            let cs = self.sessions.get_mut(&session_id).unwrap();
+            let mode = mode_to_wire(cs.session.input_mode());
+            if !test_only {
+                let next = !cs.session.full_width_punct();
+                cs.session.set_full_width_punct(next);
+            }
+            return (
+                Response::Key(KeyResponse {
+                    eaten: true,
+                    commit_text: None,
+                    preedit: self.build_preedit(session_id),
+                    input_mode: mode,
+                }),
+                None,
+            );
+        }
+
+        let composing = self.sessions[&session_id].session.is_composing();
+        if composing {
+            self.handle_composing_key(session_id, vk, ch, modifiers, test_only)
+        } else {
+            self.handle_idle_key(session_id, vk, ch, modifiers, test_only)
+        }
+    }
+
+    fn handle_idle_key(
+        &mut self,
+        session_id: u64,
+        vk: u16,
+        ch: Option<char>,
+        modifiers: KeyModifiers,
+        test_only: bool,
+    ) -> (Response, Option<CandidateWindowState>) {
+        let mode = self.sessions[&session_id].session.input_mode();
+        let mode_w = mode_to_wire(mode);
+
+        // Pass through shortcut combos, CapsLock, or En direct mode.
+        if modifiers.has_shortcut_mod() || modifiers.caps_lock() || mode == InputMode::En {
+            if test_only && is_context_breaking_nav_vk(vk) {
+                let cs = self.sessions.get_mut(&session_id).unwrap();
+                cs.session.reset_context(&mut self.engine);
+            }
+            return (
+                Response::Key(KeyResponse {
+                    eaten: false,
+                    commit_text: None,
+                    preedit: None,
+                    input_mode: mode_w,
+                }),
+                None,
+            );
+        }
+
+        // Start Chinese composition on lowercase ASCII letters (no Shift held).
+        if let Some(c) = ch {
+            if c.is_ascii_lowercase() && !modifiers.shift() {
+                if test_only {
+                    return (
+                        Response::Key(KeyResponse {
+                            eaten: true,
+                            commit_text: None,
+                            preedit: None,
+                            input_mode: mode_w,
+                        }),
+                        None,
+                    );
+                }
+                let cs = self.sessions.get_mut(&session_id).unwrap();
+                cs.session.push_char(c, &self.engine);
+                let preedit = self.build_preedit(session_id);
+                let ui = Some(self.build_ui_state(session_id));
+                return (
+                    Response::Key(KeyResponse {
+                        eaten: true,
+                        commit_text: None,
+                        preedit,
+                        input_mode: mode_w,
+                    }),
+                    ui,
+                );
+            }
+
+            // Chinese punctuation mapping when idle in Zh mode.
+            let would_map = self.sessions[&session_id].session.would_map_punctuation(c);
+            if would_map {
+                if test_only {
+                    return (
+                        Response::Key(KeyResponse {
+                            eaten: true,
+                            commit_text: None,
+                            preedit: None,
+                            input_mode: mode_w,
+                        }),
+                        None,
+                    );
+                }
+                let cs = self.sessions.get_mut(&session_id).unwrap();
+                let mapped = cs
+                    .session
+                    .map_punctuation(c)
+                    .map(str::to_owned)
+                    .unwrap_or_else(|| c.to_string());
+                cs.session.reset_context(&mut self.engine);
+                return (
+                    Response::Key(KeyResponse {
+                        eaten: true,
+                        commit_text: Some(mapped),
+                        preedit: None,
+                        input_mode: mode_w,
+                    }),
+                    None,
+                );
+            }
+
+            // Direct pass-through char (digits, uppercase via Shift, spaces, half-width symbols):
+            // note direct char on `test_only` because `eaten == false` means TSF won't call OnKeyDown.
+            if test_only {
+                let cs = self.sessions.get_mut(&session_id).unwrap();
+                cs.session.reset_context(&mut self.engine);
+                cs.session.note_direct_char(c);
+            }
+        } else if test_only && is_context_breaking_nav_vk(vk) {
+            let cs = self.sessions.get_mut(&session_id).unwrap();
+            cs.session.reset_context(&mut self.engine);
+        }
+
+        (
+            Response::Key(KeyResponse {
+                eaten: false,
+                commit_text: None,
+                preedit: None,
+                input_mode: mode_w,
+            }),
+            None,
+        )
+    }
+
+    fn handle_composing_key(
+        &mut self,
+        session_id: u64,
+        vk: u16,
+        ch: Option<char>,
+        modifiers: KeyModifiers,
+        test_only: bool,
+    ) -> (Response, Option<CandidateWindowState>) {
+        let mode_w = mode_to_wire(self.sessions[&session_id].session.input_mode());
+
+        // Ctrl+Delete forgets highlighted single-word user memory entry.
+        if vk == VK_DELETE && modifiers.ctrl() && !modifiers.alt() && !modifiers.win() {
+            if !test_only {
+                let cs = self.sessions.get_mut(&session_id).unwrap();
+                let _ = cs.session.forget_highlighted(&mut self.engine);
+                let preedit = self.build_preedit(session_id);
+                let ui = Some(self.build_ui_state(session_id));
+                return (
+                    Response::Key(KeyResponse {
+                        eaten: true,
+                        commit_text: None,
+                        preedit,
+                        input_mode: mode_w,
+                    }),
+                    ui,
+                );
+            }
+            return (
+                Response::Key(KeyResponse {
+                    eaten: true,
+                    commit_text: None,
+                    preedit: None,
+                    input_mode: mode_w,
+                }),
+                None,
+            );
+        }
+
+        // Ctrl+Left / Ctrl+Right moves preedit cursor (and Left/Right also moves preedit cursor).
+        if modifiers.has_shortcut_mod() {
+            if modifiers.ctrl()
+                && !modifiers.alt()
+                && !modifiers.win()
+                && matches!(vk, VK_LEFT | VK_RIGHT)
+            {
+                if !test_only {
+                    let cs = self.sessions.get_mut(&session_id).unwrap();
+                    cs.session
+                        .move_cursor(if vk == VK_LEFT { -1 } else { 1 });
+                    let preedit = self.build_preedit(session_id);
+                    let ui = Some(self.build_ui_state(session_id));
+                    return (
+                        Response::Key(KeyResponse {
+                            eaten: true,
+                            commit_text: None,
+                            preedit,
+                            input_mode: mode_w,
+                        }),
+                        ui,
+                    );
+                }
+                return (
+                    Response::Key(KeyResponse {
+                        eaten: true,
+                        commit_text: None,
+                        preedit: None,
+                        input_mode: mode_w,
+                    }),
+                    None,
+                );
+            }
+            return (
+                Response::Key(KeyResponse {
+                    eaten: false,
+                    commit_text: None,
+                    preedit: None,
+                    input_mode: mode_w,
+                }),
+                None,
+            );
+        }
+
+        // Special editing & candidate navigation keys while composing.
+        match vk {
+            VK_SPACE => {
+                if test_only {
+                    return Self::eaten_test(mode_w);
+                }
+                let commit_text = self
+                    .sessions
+                    .get_mut(&session_id)
+                    .unwrap()
+                    .session
+                    .select_highlighted(&mut self.engine);
+                return self.finish_composing_response(session_id, commit_text);
+            }
+            VK_RETURN => {
+                if test_only {
+                    return Self::eaten_test(mode_w);
+                }
+                let commit_text = self
+                    .sessions
+                    .get_mut(&session_id)
+                    .unwrap()
+                    .session
+                    .commit_raw(&mut self.engine);
+                return self.finish_composing_response(session_id, commit_text);
+            }
+            VK_ESCAPE => {
+                if test_only {
+                    return Self::eaten_test(mode_w);
+                }
+                self.sessions.get_mut(&session_id).unwrap().session.clear();
+                return self.finish_composing_response(session_id, None);
+            }
+            VK_BACK => {
+                if test_only {
+                    return Self::eaten_test(mode_w);
+                }
+                self.sessions
+                    .get_mut(&session_id)
+                    .unwrap()
+                    .session
+                    .backspace(&self.engine);
+                return self.finish_composing_response(session_id, None);
+            }
+            VK_DELETE => {
+                if test_only {
+                    return Self::eaten_test(mode_w);
+                }
+                self.sessions
+                    .get_mut(&session_id)
+                    .unwrap()
+                    .session
+                    .delete_forward(&self.engine);
+                return self.finish_composing_response(session_id, None);
+            }
+            VK_LEFT | VK_RIGHT => {
+                if test_only {
+                    return Self::eaten_test(mode_w);
+                }
+                self.sessions
+                    .get_mut(&session_id)
+                    .unwrap()
+                    .session
+                    .move_cursor(if vk == VK_LEFT { -1 } else { 1 });
+                return self.finish_composing_response(session_id, None);
+            }
+            VK_HOME | VK_END => {
+                if test_only {
+                    return Self::eaten_test(mode_w);
+                }
+                let cs = self.sessions.get_mut(&session_id).unwrap();
+                if vk == VK_HOME {
+                    cs.session.move_cursor_home();
+                } else {
+                    cs.session.move_cursor_end();
+                }
+                return self.finish_composing_response(session_id, None);
+            }
+            VK_UP | VK_DOWN => {
+                if test_only {
+                    return Self::eaten_test(mode_w);
+                }
+                self.sessions
+                    .get_mut(&session_id)
+                    .unwrap()
+                    .session
+                    .move_highlight(if vk == VK_UP { -1 } else { 1 });
+                return self.finish_composing_response(session_id, None);
+            }
+            VK_PRIOR => {
+                if test_only {
+                    return Self::eaten_test(mode_w);
+                }
+                self.sessions
+                    .get_mut(&session_id)
+                    .unwrap()
+                    .session
+                    .prev_page();
+                return self.finish_composing_response(session_id, None);
+            }
+            VK_NEXT => {
+                if test_only {
+                    return Self::eaten_test(mode_w);
+                }
+                self.sessions
+                    .get_mut(&session_id)
+                    .unwrap()
+                    .session
+                    .next_page();
+                return self.finish_composing_response(session_id, None);
+            }
+            VK_TAB => {
+                if test_only {
+                    return Self::eaten_test(mode_w);
+                }
+                self.sessions
+                    .get_mut(&session_id)
+                    .unwrap()
+                    .session
+                    .move_highlight(if modifiers.shift() { -1 } else { 1 });
+                return self.finish_composing_response(session_id, None);
+            }
+            _ => {}
+        }
+
+        // Character-based composing actions.
+        let Some(c) = ch else {
+            return (
+                Response::Key(KeyResponse {
+                    eaten: false,
+                    commit_text: None,
+                    preedit: None,
+                    input_mode: mode_w,
+                }),
+                None,
+            );
+        };
+
+        // Page navigation with `-` / `=` (when NOT continuing a tech token like `utf-8` / `c++`).
+        if (vk == VK_OEM_MINUS && c == '-') || (vk == VK_OEM_PLUS && c == '=') {
+            let cs = &self.sessions[&session_id];
+            let tech_hyphen = c == '-' && is_tech_token_continuation(cs.session.raw_input());
+            if !tech_hyphen {
+                if test_only {
+                    return Self::eaten_test(mode_w);
+                }
+                let cs = self.sessions.get_mut(&session_id).unwrap();
+                if c == '-' {
+                    cs.session.prev_page();
+                } else {
+                    cs.session.next_page();
+                }
+                return self.finish_composing_response(session_id, None);
+            }
+        }
+
+        // Digit keys `1..=9` / `0`: continue tech tokens (e.g. `utf-16`, `x86_64`), otherwise
+        // select candidate `1..=page_size` (ignoring out-of-range digits cleanly).
+        if c.is_ascii_digit() {
+            if test_only {
+                return Self::eaten_test(mode_w);
+            }
+            let cs = self.sessions.get_mut(&session_id).unwrap();
+            let continue_digit = cs
+                .session
+                .raw_input()
+                .as_bytes()
+                .last()
+                .is_some_and(|b| b.is_ascii_digit() || matches!(b, b'-' | b'+' | b'_' | b'#'));
+            if continue_digit {
+                cs.session.push_char(c, &self.engine);
+                return self.finish_composing_response(session_id, None);
+            }
+            if c != '0' {
+                let idx = (c as u8 - b'1') as usize;
+                if idx < cs.session.current_page_candidates().len() {
+                    let commit_text = cs.session.select_in_page(idx, &mut self.engine);
+                    return self.finish_composing_response(session_id, commit_text);
+                }
+            }
+            return self.finish_composing_response(session_id, None);
+        }
+
+        // Standard composing characters (ASCII letters, apostrophe separator, tech symbols).
+        if c.is_ascii_alphabetic() || matches!(c, '\'' | '+' | '#' | '_' | '-') {
+            if test_only {
+                return Self::eaten_test(mode_w);
+            }
+            self.sessions
+                .get_mut(&session_id)
+                .unwrap()
+                .session
+                .push_char(c, &self.engine);
+            return self.finish_composing_response(session_id, None);
+        }
+
+        // Punctuation while composing commits the complete phrase + mapped punctuation.
+        if c.is_ascii_punctuation() {
+            if test_only {
+                return Self::eaten_test(mode_w);
+            }
+            let cs = self.sessions.get_mut(&session_id).unwrap();
+            let mut committed = cs
+                .session
+                .commit_complete(&mut self.engine)
+                .unwrap_or_default();
+            cs.session.reset_context(&mut self.engine);
+            if let Some(mapped) = cs.session.map_punctuation(c) {
+                committed.push_str(mapped);
+            } else {
+                committed.push(c);
+            }
+            return self.finish_composing_response(session_id, Some(committed));
+        }
+
+        (
+            Response::Key(KeyResponse {
+                eaten: false,
+                commit_text: None,
+                preedit: None,
+                input_mode: mode_w,
+            }),
+            None,
+        )
+    }
+
+    fn eaten_test(mode: InputModeWire) -> (Response, Option<CandidateWindowState>) {
+        (
+            Response::Key(KeyResponse {
+                eaten: true,
+                commit_text: None,
+                preedit: None,
+                input_mode: mode,
+            }),
+            None,
+        )
+    }
+
+    fn finish_composing_response(
+        &self,
+        session_id: u64,
+        commit_text: Option<String>,
+    ) -> (Response, Option<CandidateWindowState>) {
+        let mode_w = mode_to_wire(self.sessions[&session_id].session.input_mode());
+        let preedit = self.build_preedit(session_id);
+        let ui = Some(self.build_ui_state(session_id));
+        (
+            Response::Key(KeyResponse {
+                eaten: true,
+                commit_text,
+                preedit,
+                input_mode: mode_w,
+            }),
+            ui,
+        )
+    }
+
+    fn build_preedit(&self, session_id: u64) -> Option<PreeditPayload> {
+        let cs = self.sessions.get(&session_id)?;
+        if !cs.session.is_composing() {
+            return None;
+        }
+        let view = cs
+            .session
+            .preedit_view(self.engine.config.auto_space_zh_en);
+        Some(PreeditPayload {
+            text: view.text,
+            cursor_utf16: view.cursor_utf16 as u32,
+            locked_utf16: view.locked_utf16 as u32,
+            segment_spans_utf16: view
+                .remaining_segment_spans_utf16
+                .into_iter()
+                .map(|(s, e)| (s as u32, e as u32))
+                .collect(),
+        })
+    }
+
+    fn build_ui_state(&self, session_id: u64) -> CandidateWindowState {
+        let Some(cs) = self.sessions.get(&session_id) else {
+            return CandidateWindowState::default();
+        };
+        let auto_space = self.engine.config.auto_space_zh_en;
+        let visible = cs.session.is_composing();
+        let items = if visible {
+            cs.session
+                .current_page_candidates()
+                .iter()
+                .map(|c| c.text.clone())
+                .collect()
+        } else {
+            Vec::new()
+        };
+        CandidateWindowState {
+            visible,
+            page: cs.session.page() as u16,
+            page_count: cs.session.page_count() as u16,
+            highlighted: cs.session.highlighted_in_page() as u8,
+            input_mode: mode_to_wire(cs.session.input_mode()),
+            preedit_text: if visible {
+                cs.session.preedit_display(auto_space)
+            } else {
+                String::new()
+            },
+            items,
+            caret: cs.caret,
+        }
+    }
+}
+
+/// Returns `true` when `-` should join an English/code token (e.g. `utf-8`, `x86-64`)
+/// rather than paging candidates backward.
+fn is_tech_token_continuation(raw: &str) -> bool {
+    raw.bytes().any(|b| b.is_ascii_uppercase() || b.is_ascii_digit())
+        || matches!(raw.to_ascii_lowercase().as_str(), "utf" | "x86" | "arm" | "win")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use mei_core::decoder::DecoderConfig;
+    use mei_core::dict::ZhDict;
+    use mei_core::memory::{MemoryConfig, UserMemory};
+    use mei_core::syllable::parse_pinyin_sequence;
+    use mei_dictc::{build_zh_dict, ZhBuildOptions, ZhEntry};
+
+    fn make_dispatcher() -> ServerDispatcher {
+        let entries = vec![
+            ZhEntry {
+                word: "你好".into(),
+                syllables: parse_pinyin_sequence("ni hao").unwrap(),
+                weight: 50000.0,
+            },
+            ZhEntry {
+                word: "世界".into(),
+                syllables: parse_pinyin_sequence("shi jie").unwrap(),
+                weight: 40000.0,
+            },
+            ZhEntry {
+                word: "你".into(),
+                syllables: parse_pinyin_sequence("ni").unwrap(),
+                weight: 10000.0,
+            },
+            ZhEntry {
+                word: "好".into(),
+                syllables: parse_pinyin_sequence("hao").unwrap(),
+                weight: 10000.0,
+            },
+        ];
+        let (bytes, _) = build_zh_dict(entries, &ZhBuildOptions::default()).unwrap();
+        let zh = ZhDict::from_bytes(&bytes).unwrap();
+        let engine = Engine::new(
+            zh,
+            None,
+            None,
+            UserMemory::in_memory(MemoryConfig::default()),
+            DecoderConfig::default(),
+        );
+        ServerDispatcher::new(engine, 7)
+    }
+
+    fn send_key(
+        d: &mut ServerDispatcher,
+        sid: u64,
+        vk: u16,
+        ch: Option<char>,
+        mods: KeyModifiers,
+    ) -> (KeyResponse, Option<CandidateWindowState>) {
+        // Mirror real Windows TSF flow: OnTestKeyDown -> if eaten, OnKeyDown.
+        let (test_resp, _) = d.handle(Request::KeyEvent {
+            session_id: sid,
+            vk,
+            ch,
+            modifiers: mods,
+            is_key_up: false,
+            test_only: true,
+        });
+        let Response::Key(tk) = test_resp else {
+            panic!("expected KeyResponse");
+        };
+        if !tk.eaten {
+            return (tk, None);
+        }
+        let (resp, ui) = d.handle(Request::KeyEvent {
+            session_id: sid,
+            vk,
+            ch,
+            modifiers: mods,
+            is_key_up: false,
+            test_only: false,
+        });
+        let Response::Key(kr) = resp else {
+            panic!("expected KeyResponse");
+        };
+        (kr, ui)
+    }
+
+    #[test]
+    fn full_tsf_composing_commit_and_ui_visibility() {
+        let mut d = make_dispatcher();
+        let (Response::SessionCreated { session_id: sid, .. }, _) =
+            d.handle(Request::CreateSession { client_pid: 100 })
+        else {
+            panic!();
+        };
+
+        for c in "nihao".chars() {
+            let vk = c.to_ascii_uppercase() as u16;
+            let (kr, ui) = send_key(&mut d, sid, vk, Some(c), KeyModifiers::default());
+            assert!(kr.eaten);
+            assert!(kr.preedit.is_some());
+            assert!(ui.unwrap().visible);
+        }
+
+        let (kr, ui) = send_key(&mut d, sid, VK_SPACE, Some(' '), KeyModifiers::default());
+        assert!(kr.eaten);
+        assert_eq!(kr.commit_text.as_deref(), Some("你好"));
+        assert!(kr.preedit.is_none());
+        assert!(!ui.unwrap().visible);
+    }
+
+    #[test]
+    fn bare_shift_toggles_mode_but_shift_plus_key_does_not() {
+        let mut d = make_dispatcher();
+        let (Response::SessionCreated { session_id: sid, .. }, _) =
+            d.handle(Request::CreateSession { client_pid: 200 })
+        else {
+            panic!();
+        };
+
+        // 1. Shift down + 'A' + Shift up -> must NOT toggle mode.
+        let (Response::Key(sd), _) = d.handle(Request::KeyEvent {
+            session_id: sid,
+            vk: VK_SHIFT,
+            ch: None,
+            modifiers: KeyModifiers(KeyModifiers::SHIFT),
+            is_key_up: false,
+            test_only: true,
+        }) else {
+            panic!();
+        };
+        assert!(!sd.eaten);
+        let (ka, _) = send_key(
+            &mut d,
+            sid,
+            b'A' as u16,
+            Some('A'),
+            KeyModifiers(KeyModifiers::SHIFT),
+        );
+        assert!(!ka.eaten);
+        let (Response::Key(su), _) = d.handle(Request::KeyEvent {
+            session_id: sid,
+            vk: VK_SHIFT,
+            ch: None,
+            modifiers: KeyModifiers::default(),
+            is_key_up: true,
+            test_only: true,
+        }) else {
+            panic!();
+        };
+        assert!(!su.eaten);
+        assert_eq!(su.input_mode, InputModeWire::Zh);
+
+        // 2. Bare Shift down -> Shift up -> toggles Zh -> En.
+        let _ = d.handle(Request::KeyEvent {
+            session_id: sid,
+            vk: VK_SHIFT,
+            ch: None,
+            modifiers: KeyModifiers(KeyModifiers::SHIFT),
+            is_key_up: false,
+            test_only: true,
+        });
+        let (Response::Key(su_test), _) = d.handle(Request::KeyEvent {
+            session_id: sid,
+            vk: VK_SHIFT,
+            ch: None,
+            modifiers: KeyModifiers::default(),
+            is_key_up: true,
+            test_only: true,
+        }) else {
+            panic!();
+        };
+        assert!(su_test.eaten);
+        let (Response::Key(su_exec), _) = d.handle(Request::KeyEvent {
+            session_id: sid,
+            vk: VK_SHIFT,
+            ch: None,
+            modifiers: KeyModifiers::default(),
+            is_key_up: true,
+            test_only: false,
+        }) else {
+            panic!();
+        };
+        assert_eq!(su_exec.input_mode, InputModeWire::En);
+
+        // In En mode, lowercase 'a' passes straight through.
+        let (ka_en, _) = send_key(&mut d, sid, b'A' as u16, Some('a'), KeyModifiers::default());
+        assert!(!ka_en.eaten);
+    }
+
+    #[test]
+    fn capslock_passes_through_and_punctuation_pairs_with_decimal_guard() {
+        let mut d = make_dispatcher();
+        let (Response::SessionCreated { session_id: sid, .. }, _) =
+            d.handle(Request::CreateSession { client_pid: 300 })
+        else {
+            panic!();
+        };
+
+        let (k_caps, _) = send_key(
+            &mut d,
+            sid,
+            b'A' as u16,
+            Some('A'),
+            KeyModifiers(KeyModifiers::CAPS_LOCK),
+        );
+        assert!(!k_caps.eaten);
+
+        // Paired quotes: `"` alternates `“` / `”`.
+        let (q1, _) = send_key(&mut d, sid, 0xDE, Some('"'), KeyModifiers(KeyModifiers::SHIFT));
+        assert_eq!(q1.commit_text.as_deref(), Some("“"));
+        let (q2, _) = send_key(&mut d, sid, 0xDE, Some('"'), KeyModifiers(KeyModifiers::SHIFT));
+        assert_eq!(q2.commit_text.as_deref(), Some("”"));
+
+        // Digit followed by `.` stays ASCII (not `。`).
+        let (d3, _) = send_key(&mut d, sid, b'3' as u16, Some('3'), KeyModifiers::default());
+        assert!(!d3.eaten);
+        let (dot, _) = send_key(
+            &mut d,
+            sid,
+            VK_OEM_PERIOD,
+            Some('.'),
+            KeyModifiers::default(),
+        );
+        assert!(!dot.eaten);
+    }
+
+    #[test]
+    fn multi_session_isolation_and_backspace_undo() {
+        let mut d = make_dispatcher();
+        let (Response::SessionCreated { session_id: s1, .. }, _) =
+            d.handle(Request::CreateSession { client_pid: 1 })
+        else {
+            panic!();
+        };
+        let (Response::SessionCreated { session_id: s2, .. }, _) =
+            d.handle(Request::CreateSession { client_pid: 2 })
+        else {
+            panic!();
+        };
+
+        for c in "nihao".chars() {
+            send_key(&mut d, s1, c.to_ascii_uppercase() as u16, Some(c), KeyModifiers::default());
+        }
+        let (kr, _) = send_key(&mut d, s1, VK_SPACE, Some(' '), KeyModifiers::default());
+        assert_eq!(kr.commit_text.as_deref(), Some("你好"));
+        let syls = parse_pinyin_sequence("ni hao").unwrap();
+        assert!(d.engine().memory().zh_unigram_count(&syls, "你好") > 0.5);
+
+        // Session 2 backspacing must NOT undo session 1's commit!
+        d.handle(Request::CommittedBackspace {
+            session_id: s2,
+            deleted_utf16: 1,
+        });
+        assert!(d.engine().memory().zh_unigram_count(&syls, "你好") > 0.5);
+
+        // Session 1 backspacing DOES undo its own commit.
+        d.handle(Request::CommittedBackspace {
+            session_id: s1,
+            deleted_utf16: 1,
+        });
+        assert_eq!(d.engine().memory().zh_unigram_count(&syls, "你好"), 0.0);
+    }
+}

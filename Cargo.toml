@@ -3,6 +3,9 @@ members = [
     "crates/mei-core",
     "crates/mei-dictc",
     "crates/mei-cli",
+    "crates/mei-ipc",
+    "crates/mei-server",
+    "crates/mei-tsf",
 ]
 resolver = "3"
 
@@ -21,6 +24,8 @@ crossterm = "0.28"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 unicode-width = "0.2"
+windows = "0.62"
+windows-core = "0.62"
 
 [profile.release]
 lto = "thin"

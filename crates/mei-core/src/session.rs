@@ -294,16 +294,43 @@ impl Session {
         self.last_was_digit = ch.is_ascii_digit();
     }
 
+    /// Pure side-effect-free predicate matching `map_punctuation` (used by TSF `OnTestKeyDown`).
+    pub fn would_map_punctuation(&self, ch: char) -> bool {
+        if self.input_mode == InputMode::En || !self.full_width_punct {
+            return false;
+        }
+        if self.last_was_digit && matches!(ch, '.' | ':') {
+            return false;
+        }
+        matches!(
+            ch,
+            ',' | '.'
+                | '?'
+                | '!'
+                | ';'
+                | ':'
+                | '('
+                | ')'
+                | '['
+                | ']'
+                | '<'
+                | '>'
+                | '\\'
+                | '^'
+                | '_'
+                | '~'
+                | '$'
+                | '"'
+                | '\''
+        )
+    }
+
     /// Maps an ASCII punctuation key according to this session's input mode, full-width
     /// setting, digit guard (`3.14` / `12:30`), and paired quote state (`“”` / `‘’`).
     /// Returns `None` when the key should pass through verbatim.
     pub fn map_punctuation(&mut self, ch: char) -> Option<&'static str> {
-        if self.input_mode == InputMode::En || !self.full_width_punct {
+        if !self.would_map_punctuation(ch) {
             self.last_was_digit = ch.is_ascii_digit();
-            return None;
-        }
-        if self.last_was_digit && matches!(ch, '.' | ':') {
-            self.last_was_digit = false;
             return None;
         }
         let mapped = match ch {
@@ -334,10 +361,7 @@ impl Session {
                 self.single_quote_open = !self.single_quote_open;
                 s
             }
-            _ => {
-                self.last_was_digit = ch.is_ascii_digit();
-                return None;
-            }
+            _ => unreachable!("guarded by would_map_punctuation"),
         };
         self.last_was_digit = false;
         Some(mapped)

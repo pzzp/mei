@@ -1,0 +1,243 @@
+//! Windows Named Pipe IPC server with AppContainer/LPAC DACL and single-instance guard.
+
+use crate::dispatcher::ServerDispatcher;
+use crate::ui_win::UiHandle;
+use mei_ipc::{Request, Response};
+use std::fs::File;
+use std::io;
+use std::os::windows::io::FromRawHandle;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+use windows::Win32::Foundation::{
+    CloseHandle, GetLastError, LocalFree, ERROR_ALREADY_EXISTS, ERROR_INSUFFICIENT_BUFFER,
+    ERROR_PIPE_CONNECTED, FALSE, HANDLE, HLOCAL, INVALID_HANDLE_VALUE,
+};
+use windows::Win32::Security::Authorization::{
+    ConvertSidToStringSidW, ConvertStringSecurityDescriptorToSecurityDescriptorW, SDDL_REVISION_1,
+};
+use windows::Win32::Security::{
+    GetTokenInformation, TokenUser, PSECURITY_DESCRIPTOR, SECURITY_ATTRIBUTES, TOKEN_QUERY,
+    TOKEN_USER,
+};
+use windows::Win32::Storage::FileSystem::PIPE_ACCESS_DUPLEX;
+use windows::Win32::System::Pipes::{
+    ConnectNamedPipe, CreateNamedPipeW, PIPE_READMODE_BYTE, PIPE_TYPE_BYTE,
+    PIPE_UNLIMITED_INSTANCES, PIPE_WAIT,
+};
+use windows::Win32::System::Threading::{CreateMutexW, GetCurrentProcess, OpenProcessToken};
+use windows_core::{PCWSTR, PWSTR};
+
+/// Owner gets full access; AppContainer (`AC`) and LPAC (`S-1-15-2-2`) get read/write.
+const APPCONTAINER_PIPE_SDDL: &str = "D:(A;;GA;;;OW)(A;;GRGW;;;AC)(A;;GRGW;;;S-1-15-2-2)";
+
+fn to_wide(s: &str) -> Vec<u16> {
+    s.encode_utf16().chain(std::iter::once(0)).collect()
+}
+
+/// Returns the string SID (e.g. `S-1-5-21-...`) of the current process user token.
+pub fn current_user_sid() -> io::Result<String> {
+    let mut token = HANDLE::default();
+    unsafe { OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut token) }
+        .map_err(io::Error::other)?;
+
+    let res = (|| -> io::Result<String> {
+        let mut needed = 0u32;
+        match unsafe { GetTokenInformation(token, TokenUser, None, 0, &mut needed) } {
+            Err(e) if e.code() == ERROR_INSUFFICIENT_BUFFER.to_hresult() && needed > 0 => {}
+            Err(e) => return Err(io::Error::other(e)),
+            Ok(()) => return Err(io::Error::other("unexpected empty TokenUser")),
+        }
+
+        // Allocate usize-aligned storage for `TOKEN_USER`.
+        let word_count = (needed as usize).div_ceil(std::mem::size_of::<usize>());
+        let mut buf = vec![0usize; word_count];
+        let byte_len = (word_count * std::mem::size_of::<usize>()) as u32;
+        unsafe {
+            GetTokenInformation(
+                token,
+                TokenUser,
+                Some(buf.as_mut_ptr().cast()),
+                byte_len,
+                &mut needed,
+            )
+        }
+        .map_err(io::Error::other)?;
+
+        let sid = unsafe { (*buf.as_ptr().cast::<TOKEN_USER>()).User.Sid };
+        let mut sid_ptr = PWSTR::null();
+        unsafe { ConvertSidToStringSidW(sid, &mut sid_ptr) }.map_err(io::Error::other)?;
+        let sid_str = unsafe { sid_ptr.to_string() }.map_err(io::Error::other);
+        unsafe {
+            let _ = LocalFree(Some(HLOCAL(sid_ptr.0.cast())));
+        }
+        sid_str
+    })();
+
+    unsafe {
+        let _ = CloseHandle(token);
+    }
+    res
+}
+
+/// Keeps the per-user named mutex alive for the lifetime of `mei-server.exe`.
+pub struct SingleInstanceGuard(HANDLE);
+
+impl Drop for SingleInstanceGuard {
+    fn drop(&mut self) {
+        unsafe {
+            let _ = CloseHandle(self.0);
+        }
+    }
+}
+
+/// Acquires the per-user single-instance mutex so two daemons never contend on `user.wal`.
+/// Returns `Ok(None)` if another instance is already running for this user.
+pub fn acquire_single_instance(sid: &str) -> io::Result<Option<SingleInstanceGuard>> {
+    let name = to_wide(&mei_ipc::mutex_name_for_sid(sid));
+    let handle = unsafe { CreateMutexW(None, false, PCWSTR(name.as_ptr())) }
+        .map_err(io::Error::other)?;
+    if unsafe { GetLastError() } == ERROR_ALREADY_EXISTS {
+        unsafe {
+            let _ = CloseHandle(handle);
+        }
+        return Ok(None);
+    }
+    Ok(Some(SingleInstanceGuard(handle)))
+}
+
+fn create_appcontainer_pipe(pipe_name: &str) -> io::Result<HANDLE> {
+    let sddl_w = to_wide(APPCONTAINER_PIPE_SDDL);
+    let mut sd = PSECURITY_DESCRIPTOR::default();
+    unsafe {
+        ConvertStringSecurityDescriptorToSecurityDescriptorW(
+            PCWSTR(sddl_w.as_ptr()),
+            SDDL_REVISION_1,
+            &mut sd,
+            None,
+        )
+    }
+    .map_err(io::Error::other)?;
+
+    let sa = SECURITY_ATTRIBUTES {
+        nLength: std::mem::size_of::<SECURITY_ATTRIBUTES>() as u32,
+        lpSecurityDescriptor: sd.0,
+        bInheritHandle: FALSE,
+    };
+    let pipe_w = to_wide(pipe_name);
+    let handle = unsafe {
+        CreateNamedPipeW(
+            PCWSTR(pipe_w.as_ptr()),
+            PIPE_ACCESS_DUPLEX,
+            PIPE_TYPE_BYTE | PIPE_READMODE_BYTE | PIPE_WAIT,
+            PIPE_UNLIMITED_INSTANCES,
+            mei_ipc::MAX_FRAME_LEN as u32,
+            mei_ipc::MAX_FRAME_LEN as u32,
+            0,
+            Some(&sa),
+        )
+    };
+    let create_err = io::Error::last_os_error();
+    unsafe {
+        let _ = LocalFree(Some(HLOCAL(sd.0)));
+    }
+    if handle == INVALID_HANDLE_VALUE {
+        return Err(create_err);
+    }
+    Ok(handle)
+}
+
+/// Accepts TSF client connections on the per-user Named Pipe until `shutdown` is signaled.
+pub fn serve_forever(
+    sid: String,
+    dispatcher: Arc<Mutex<ServerDispatcher>>,
+    ui: UiHandle,
+    shutdown: Arc<AtomicBool>,
+) {
+    let pipe_name = mei_ipc::pipe_name_for_sid(&sid);
+    while !shutdown.load(Ordering::Acquire) {
+        let handle = match create_appcontainer_pipe(&pipe_name) {
+            Ok(h) => h,
+            Err(_) => {
+                if shutdown.load(Ordering::Acquire) {
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(50));
+                continue;
+            }
+        };
+
+        let connected = match unsafe { ConnectNamedPipe(handle, None) } {
+            Ok(()) => true,
+            Err(e) => e.code() == ERROR_PIPE_CONNECTED.to_hresult(),
+        };
+        if !connected || shutdown.load(Ordering::Acquire) {
+            unsafe {
+                let _ = CloseHandle(handle);
+            }
+            if shutdown.load(Ordering::Acquire) {
+                break;
+            }
+            continue;
+        }
+
+        // Wrap into `File` before spawning so ownership always closes the handle on exit.
+        let pipe = unsafe { File::from_raw_handle(handle.0) };
+        let disp = Arc::clone(&dispatcher);
+        let ui_clone = ui.clone();
+        let stop = Arc::clone(&shutdown);
+        let _ = std::thread::Builder::new()
+            .name("mei-pipe-client".into())
+            .spawn(move || handle_client(pipe, disp, ui_clone, stop));
+    }
+}
+
+fn handle_client(
+    mut pipe: File,
+    dispatcher: Arc<Mutex<ServerDispatcher>>,
+    ui: UiHandle,
+    shutdown: Arc<AtomicBool>,
+) {
+    let mut owned_sessions: Vec<u64> = Vec::new();
+    while !shutdown.load(Ordering::Acquire) {
+        let req = match mei_ipc::read_request(&mut pipe) {
+            Ok(r) => r,
+            Err(_) => break,
+        };
+        let destroyed_id = match req {
+            Request::DestroySession { session_id } => Some(session_id),
+            _ => None,
+        };
+        let (resp, ui_state) = {
+            let mut d = dispatcher.lock().unwrap_or_else(|e| e.into_inner());
+            d.handle(req)
+        };
+        if let Some(id) = destroyed_id {
+            owned_sessions.retain(|&s| s != id);
+        }
+        if let Response::SessionCreated { session_id, .. } = resp {
+            owned_sessions.push(session_id);
+        }
+        if let Some(state) = ui_state {
+            ui.post_state(state);
+        }
+        if mei_ipc::write_response(&mut pipe, &resp).is_err() {
+            break;
+        }
+    }
+
+    if !owned_sessions.is_empty() {
+        let mut hide_state = None;
+        {
+            let mut d = dispatcher.lock().unwrap_or_else(|e| e.into_inner());
+            for id in owned_sessions {
+                if let Some(state) = d.cleanup_session(id) {
+                    hide_state = Some(state);
+                }
+            }
+        }
+        if let Some(state) = hide_state {
+            ui.post_state(state);
+        }
+    }
+}

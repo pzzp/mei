@@ -1,6 +1,6 @@
-# Mei (`mei`) — 高性能纯全拼与中英混输输入法核心引擎
+# Mei (`mei`) — 高性能纯全拼与中英混输输入法
 
-极简、高性能、纯 Rust 实现的全拼输入法核心引擎（Windows TSF 接入前已完成核心引擎、词库编译器、离线评测集与终端 TUI 模拟器）。
+极简、高性能、纯 Rust 实现的中文全拼与中英混输输入法（核心引擎 + 词库编译器 + 离线评测/TUI + Windows TSF 客户端/本地守护进程）。
 
 ## 核心特性
 
@@ -11,13 +11,17 @@
   - **前向 Beam Viterbi + 后向 A\*** 结合 **4.79M 2-gram + 2.19M 3-gram Backoff 语言模型**（每状态预切片 L1 缓存查询），实现亚毫秒级单次按键解码延迟。
 - **原生中英混输**：英文词（含 `C++`、`UTF-8`、`win11`、`don't` 等）与中文词在同一词图里平权竞争，配合对称语种切换代价、大写字母意图触发与可选中英自动空格。
 - **第三方词库热导入**：支持 Rime `.dict.yaml`（含无注音词库按字表自动注音）、搜狗细胞词库 `.scel`、通用 `.tsv`/`.txt`（兼容深蓝词库转换），自动做对数分位数归一化并作为独立只读层挂载，不污染主词库。
-- **人性化动态记忆**：基于逻辑时钟（累计上屏次数）的指数半衰期衰减，同时记录 `UserUnigram` + `UserBigram`、支持分段选词自动造词、一键忘词/降权（墓碑机制），通过人类可读的 UTF-8 TSV WAL 增量持久化与自动压缩。
+- **人性化动态记忆**：基于两级层级 Dirichlet Cache LM（严格概率归一化）与逻辑时钟半衰期衰减，同时记录 `UserUnigram` + `UserBigram`、支持 1 轮退格精确撤销防误学、分段选词自动造词、一键忘词/降权（墓碑机制），通过人类可读的 UTF-8 TSV WAL 增量持久化与自动压缩。
 
 ## Workspace 结构
 
-- `crates/mei-core/` — 纯 Rust 核心引擎（零平台/UI 依赖）：音节表、二进制镜像格式、词典与 2-gram LM、DAG、词图解码器、动态用户记忆、会话状态机。
-- `crates/mei-dictc/` — 词库与语言模型编译器：Fcitx5 `libime` / `.dict.yaml` / `.scel` / `.tsv` / ARPA 解析与二进制构建。
+- `crates/mei-core/` — 纯 Rust 核心引擎（零平台/UI 依赖）：音节表、二进制镜像格式、词典与 3-gram LM、DAG、词图解码器、归一化动态用户记忆、按窗口隔离的会话状态机。
+- `crates/mei-dictc/` — 词库与语言模型编译器：Fcitx5 `libime` / `.dict.yaml` / `.scel` / `.tsv` / ARPA 解析与原子二进制构建。
 - `crates/mei-cli/` — 命令行工具：`build`（编译主库与 LM，支持 `--source libime|rime-ice`）、`import`（导入第三方词库）、`tui`（交互式终端输入法模拟器）、`eval`（离线评测与延迟基准）、`trace`（单句因果打分诊断）。
+- `crates/mei-ipc/` — 零依赖跨平台长度前缀二进制协议（用于 `mei-tsf.dll ↔ mei-server.exe` Named Pipe 通信）。
+- `crates/mei-server/` — Windows 单用户本地守护进程（单实例独占 `UserMemory`、AppContainer 兼容 Named Pipe、Direct2D/DirectWrite 浮动候选栏 UI）。
+- `crates/mei-tsf/` — 薄 Windows TSF COM DLL（`ITfTextInputProcessorEx`、`ITfKeyEventSink`、`ITfCompositionSink`、`ITfThreadMgrEventSink`、`ITfDisplayAttributeProvider`、`DllRegisterServer`）。
+- `scripts/windows/` — Windows 管理员安装/注册脚本（`install.ps1` / `uninstall.ps1`）。
 - `eval/cases.json` — 覆盖日常整句、多音字、简拼、模糊音、手误纠错、中英混输与纯中文防误切的 122 条离线评测用例。
 
 ## 快速上手
@@ -67,3 +71,24 @@ cargo build --release --bin mei-cli
 ./target/release/mei-cli eval --verbose
 ./target/release/mei-cli trace yongrustxieyigeshurufa
 ```
+
+### 5. 编译与安装 Windows TSF 输入法（Windows 10/11 x64）
+
+采用 **薄 COM DLL（`mei_tsf.dll`）+ 单用户本地服务（`mei-server.exe`，Named Pipe IPC + Direct2D 候选栏）** 架构，原生兼容 Win11 记事本、Edge、Windows Terminal 等 AppContainer 沙盒应用。
+
+在 Windows PowerShell（MSVC 工具链）下编译并注册：
+
+```powershell
+# 1. 编译发布版 TSF DLL 与本地服务（需已准备好 data\compiled\*.mei*）
+cargo build --release -p mei-tsf -p mei-server
+
+# 2. 以管理员身份安装到 C:\Program Files\Mei 并通过 regsvr32 注册输入法
+powershell -ExecutionPolicy Bypass -File .\scripts\windows\install.ps1
+```
+
+- 切换中英：单击 `Shift`；切换全半角标点：`Ctrl+.`；忘词：`Ctrl+Delete`；翻页：`-`/`=` 或 `PgUp`/`PgDn`；退出组合：`Esc`；原样上屏：`Enter`。
+- 扩展第三方词库：将 `mei-cli import` 生成的 `.meidict` 放入 `%APPDATA%\Mei\dicts\` 后重启 `mei-server.exe` 即可自动挂载。
+- 卸载（保留 `%APPDATA%\Mei\user.wal` 用户记忆）：
+  ```powershell
+  powershell -ExecutionPolicy Bypass -File .\scripts\windows\uninstall.ps1
+  ```

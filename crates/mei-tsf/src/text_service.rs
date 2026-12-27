@@ -1,0 +1,529 @@
+//! Core Windows TSF Text Input Processor (`MeiTextService`).
+//!
+//! Never holds internal mutexes across TSF COM callbacks (`RequestEditSession`,
+//! `Advise*`, `Unadvise*`, etc.) to stay strictly deadlock-free under STA re-entrancy.
+
+use std::rc::Rc;
+use std::sync::{Arc, Mutex};
+
+use mei_ipc::{KeyModifiers, KeyResponse};
+use windows::Win32::Foundation::{E_INVALIDARG, FALSE, LPARAM, WPARAM};
+use windows::Win32::System::Com::{CLSCTX_INPROC_SERVER, CoCreateInstance};
+use windows::Win32::System::Variant::VT_I4;
+use windows::Win32::UI::Input::KeyboardAndMouse::{
+    GetKeyState, GetKeyboardState, ToUnicode, VK_BACK, VK_CAPITAL, VK_CONTROL, VK_LCONTROL,
+    VK_LMENU, VK_LWIN, VK_MENU, VK_RCONTROL, VK_RMENU, VK_RWIN, VK_SHIFT,
+};
+use windows::Win32::UI::TextServices::{
+    CLSID_TF_CategoryMgr, GUID_COMPARTMENT_EMPTYCONTEXT, GUID_COMPARTMENT_KEYBOARD_DISABLED,
+    IEnumTfDisplayAttributeInfo, ITfCategoryMgr, ITfCompartmentMgr, ITfComposition,
+    ITfCompositionSink, ITfCompositionSink_Impl, ITfContext, ITfDisplayAttributeInfo,
+    ITfDisplayAttributeProvider, ITfDisplayAttributeProvider_Impl, ITfDocumentMgr, ITfEditSession,
+    ITfKeyEventSink, ITfKeyEventSink_Impl, ITfKeystrokeMgr, ITfSource, ITfTextInputProcessor_Impl,
+    ITfTextInputProcessorEx, ITfTextInputProcessorEx_Impl, ITfThreadMgr, ITfThreadMgrEventSink,
+    ITfThreadMgrEventSink_Impl, TF_ES_READWRITE, TF_ES_SYNC, TF_INVALID_COOKIE,
+};
+use windows_core::{BOOL, Error, GUID, IUnknown, IUnknownImpl, Interface, Ref, Result, implement};
+
+use crate::display_attr::{MeiDisplayAttributeInfo, MeiEnumDisplayAttributeInfo};
+use crate::edit_session::{ApplyKeyEditSession, TF_INVALID_GUIDATOM};
+use crate::guids::{GUID_MEI_DISPLAY_ATTR_INPUT, GUID_MEI_DISPLAY_ATTR_LOCKED};
+use crate::ipc_client::IpcClient;
+use crate::{catch_unwind_bool, catch_unwind_res, dll_add_ref, dll_release, lock_or_recover};
+
+struct ServiceState {
+    thread_mgr: Option<ITfThreadMgr>,
+    client_id: u32,
+    thread_mgr_sink_cookie: u32,
+    input_atom: u32,
+    locked_atom: u32,
+    ipc: IpcClient,
+}
+
+impl Default for ServiceState {
+    fn default() -> Self {
+        Self {
+            thread_mgr: None,
+            client_id: 0,
+            thread_mgr_sink_cookie: TF_INVALID_COOKIE,
+            input_atom: TF_INVALID_GUIDATOM,
+            locked_atom: TF_INVALID_GUIDATOM,
+            ipc: IpcClient::new(),
+        }
+    }
+}
+
+#[implement(
+    ITfTextInputProcessorEx,
+    ITfKeyEventSink,
+    ITfCompositionSink,
+    ITfThreadMgrEventSink,
+    ITfDisplayAttributeProvider
+)]
+pub struct MeiTextService {
+    state: Mutex<ServiceState>,
+    composition: Rc<Mutex<Option<ITfComposition>>>,
+}
+
+impl MeiTextService {
+    pub fn new() -> Self {
+        dll_add_ref();
+        Self {
+            state: Mutex::new(ServiceState::default()),
+            composition: Rc::new(Mutex::new(None)),
+        }
+    }
+}
+
+impl Drop for MeiTextService {
+    fn drop(&mut self) {
+        dll_release();
+    }
+}
+
+impl MeiTextService_Impl {
+    fn apply_key_response(&self, context: &ITfContext, kr: KeyResponse) {
+        let has_composition = lock_or_recover(&self.composition).is_some();
+        let needs_edit =
+            kr.commit_text.is_some() || kr.preedit.is_some() || (kr.eaten && has_composition);
+        if !needs_edit {
+            return;
+        }
+
+        let (client_id, input_atom, locked_atom) = {
+            let st = lock_or_recover(&self.state);
+            (st.client_id, st.input_atom, st.locked_atom)
+        };
+
+        let caret_out = Arc::new(Mutex::new(None));
+        let edit_session: ITfEditSession = ApplyKeyEditSession::new(
+            context.clone(),
+            Rc::clone(&self.composition),
+            self.to_interface::<ITfCompositionSink>(),
+            kr.commit_text,
+            kr.preedit,
+            (input_atom, locked_atom),
+            Arc::clone(&caret_out),
+        )
+        .into();
+
+        let _ = unsafe {
+            context.RequestEditSession(client_id, &edit_session, TF_ES_SYNC | TF_ES_READWRITE)
+        };
+
+        if let Some(caret) = *lock_or_recover(&caret_out) {
+            lock_or_recover(&self.state).ipc.update_caret_rect(caret);
+        }
+    }
+
+    fn deactivate_inner(&self) {
+        let (thread_mgr, client_id, cookie) = {
+            let mut st = lock_or_recover(&self.state);
+            let tm = st.thread_mgr.take();
+            let tid = std::mem::take(&mut st.client_id);
+            let ck = std::mem::replace(&mut st.thread_mgr_sink_cookie, TF_INVALID_COOKIE);
+            st.input_atom = TF_INVALID_GUIDATOM;
+            st.locked_atom = TF_INVALID_GUIDATOM;
+            (tm, tid, ck)
+        };
+
+        let _ = lock_or_recover(&self.composition).take();
+
+        if let Some(tm) = thread_mgr {
+            if let Ok(keystroke_mgr) = tm.cast::<ITfKeystrokeMgr>() {
+                let _ = unsafe { keystroke_mgr.UnadviseKeyEventSink(client_id) };
+            }
+            if cookie != TF_INVALID_COOKIE
+                && let Ok(source) = tm.cast::<ITfSource>()
+            {
+                let _ = unsafe { source.UnadviseSink(cookie) };
+            }
+        }
+
+        lock_or_recover(&self.state).ipc.destroy_session();
+    }
+}
+
+impl ITfTextInputProcessor_Impl for MeiTextService_Impl {
+    fn Activate(&self, ptim: Ref<ITfThreadMgr>, tid: u32) -> Result<()> {
+        ITfTextInputProcessorEx_Impl::ActivateEx(self, ptim, tid, 0)
+    }
+
+    fn Deactivate(&self) -> Result<()> {
+        catch_unwind_res(|| {
+            self.deactivate_inner();
+            Ok(())
+        })
+    }
+}
+
+impl ITfTextInputProcessorEx_Impl for MeiTextService_Impl {
+    fn ActivateEx(&self, ptim: Ref<ITfThreadMgr>, tid: u32, _dwflags: u32) -> Result<()> {
+        catch_unwind_res(|| {
+            let thread_mgr = ptim.ok()?.clone();
+
+            // Clean any prior activation before re-advising sinks.
+            if lock_or_recover(&self.state).thread_mgr.is_some() {
+                self.deactivate_inner();
+            }
+
+            let source: ITfSource = thread_mgr.cast()?;
+            let cookie = unsafe {
+                source.AdviseSink(&ITfThreadMgrEventSink::IID, self.as_interface::<IUnknown>())
+            }?;
+
+            let keystroke_mgr: ITfKeystrokeMgr = match thread_mgr.cast() {
+                Ok(km) => km,
+                Err(err) => {
+                    let _ = unsafe { source.UnadviseSink(cookie) };
+                    return Err(err);
+                }
+            };
+            if let Err(err) = unsafe {
+                keystroke_mgr.AdviseKeyEventSink(tid, self.as_interface::<ITfKeyEventSink>(), true)
+            } {
+                let _ = unsafe { source.UnadviseSink(cookie) };
+                return Err(err);
+            }
+
+            let (input_atom, locked_atom) =
+                match unsafe { CoCreateInstance::<_, ITfCategoryMgr>(&CLSID_TF_CategoryMgr, None, CLSCTX_INPROC_SERVER) } {
+                    Ok(cat_mgr) => (
+                        unsafe { cat_mgr.RegisterGUID(&GUID_MEI_DISPLAY_ATTR_INPUT) }
+                            .unwrap_or(TF_INVALID_GUIDATOM),
+                        unsafe { cat_mgr.RegisterGUID(&GUID_MEI_DISPLAY_ATTR_LOCKED) }
+                            .unwrap_or(TF_INVALID_GUIDATOM),
+                    ),
+                    Err(_) => (TF_INVALID_GUIDATOM, TF_INVALID_GUIDATOM),
+                };
+
+            let mut st = lock_or_recover(&self.state);
+            st.thread_mgr = Some(thread_mgr);
+            st.client_id = tid;
+            st.thread_mgr_sink_cookie = cookie;
+            st.input_atom = input_atom;
+            st.locked_atom = locked_atom;
+            Ok(())
+        })
+    }
+}
+
+impl ITfKeyEventSink_Impl for MeiTextService_Impl {
+    fn OnSetFocus(&self, fforeground: BOOL) -> Result<()> {
+        catch_unwind_res(|| {
+            lock_or_recover(&self.state)
+                .ipc
+                .focus_changed(fforeground.as_bool());
+            Ok(())
+        })
+    }
+
+    fn OnTestKeyDown(
+        &self,
+        pic: Ref<ITfContext>,
+        wparam: WPARAM,
+        lparam: LPARAM,
+    ) -> Result<BOOL> {
+        catch_unwind_bool(|| {
+            let Ok(context) = pic.ok() else {
+                return Ok(FALSE);
+            };
+            if is_context_disabled(context) {
+                return Ok(FALSE);
+            }
+
+            let vk = (wparam.0 & 0xFFFF) as u16;
+            let modifiers = extract_modifiers();
+            let ch = translate_key_char(vk, lparam, modifiers);
+
+            let Some(kr) = lock_or_recover(&self.state)
+                .ipc
+                .send_key_event(vk, ch, modifiers, false, true)
+            else {
+                return Ok(FALSE);
+            };
+
+            if !kr.eaten
+                && vk == VK_BACK.0
+                && !modifiers.shift()
+                && !modifiers.has_shortcut_mod()
+                && lock_or_recover(&self.composition).is_none()
+            {
+                lock_or_recover(&self.state).ipc.committed_backspace(1);
+            }
+
+            Ok(BOOL::from(kr.eaten))
+        })
+    }
+
+    fn OnKeyDown(&self, pic: Ref<ITfContext>, wparam: WPARAM, lparam: LPARAM) -> Result<BOOL> {
+        catch_unwind_bool(|| {
+            let Ok(context) = pic.ok() else {
+                return Ok(FALSE);
+            };
+            if is_context_disabled(context) {
+                return Ok(FALSE);
+            }
+
+            let vk = (wparam.0 & 0xFFFF) as u16;
+            let modifiers = extract_modifiers();
+            let ch = translate_key_char(vk, lparam, modifiers);
+
+            let Some(kr) = lock_or_recover(&self.state)
+                .ipc
+                .send_key_event(vk, ch, modifiers, false, false)
+            else {
+                return Ok(FALSE);
+            };
+
+            let eaten = kr.eaten;
+            self.apply_key_response(context, kr);
+            Ok(BOOL::from(eaten))
+        })
+    }
+
+    fn OnTestKeyUp(
+        &self,
+        pic: Ref<ITfContext>,
+        wparam: WPARAM,
+        _lparam: LPARAM,
+    ) -> Result<BOOL> {
+        catch_unwind_bool(|| {
+            let Ok(context) = pic.ok() else {
+                return Ok(FALSE);
+            };
+            if is_context_disabled(context) {
+                return Ok(FALSE);
+            }
+
+            let vk = (wparam.0 & 0xFFFF) as u16;
+            let modifiers = extract_modifiers();
+
+            let Some(kr) = lock_or_recover(&self.state)
+                .ipc
+                .send_key_event(vk, None, modifiers, true, true)
+            else {
+                return Ok(FALSE);
+            };
+
+            Ok(BOOL::from(kr.eaten))
+        })
+    }
+
+    fn OnKeyUp(&self, pic: Ref<ITfContext>, wparam: WPARAM, _lparam: LPARAM) -> Result<BOOL> {
+        catch_unwind_bool(|| {
+            let Ok(context) = pic.ok() else {
+                return Ok(FALSE);
+            };
+            if is_context_disabled(context) {
+                return Ok(FALSE);
+            }
+
+            let vk = (wparam.0 & 0xFFFF) as u16;
+            let modifiers = extract_modifiers();
+
+            let Some(kr) = lock_or_recover(&self.state)
+                .ipc
+                .send_key_event(vk, None, modifiers, true, false)
+            else {
+                return Ok(FALSE);
+            };
+
+            let eaten = kr.eaten;
+            self.apply_key_response(context, kr);
+            Ok(BOOL::from(eaten))
+        })
+    }
+
+    fn OnPreservedKey(&self, _pic: Ref<ITfContext>, _rguid: *const GUID) -> Result<BOOL> {
+        Ok(FALSE)
+    }
+}
+
+impl ITfCompositionSink_Impl for MeiTextService_Impl {
+    fn OnCompositionTerminated(
+        &self,
+        _ecwrite: u32,
+        pcomposition: Ref<ITfComposition>,
+    ) -> Result<()> {
+        catch_unwind_res(|| {
+            let should_reset = {
+                let mut guard = lock_or_recover(&self.composition);
+                match (guard.as_ref(), pcomposition.as_ref()) {
+                    (Some(active), Some(terminated)) if active == terminated => {
+                        *guard = None;
+                        true
+                    }
+                    (Some(_), None) => {
+                        *guard = None;
+                        true
+                    }
+                    _ => false,
+                }
+            };
+            if should_reset {
+                lock_or_recover(&self.state).ipc.context_reset();
+            }
+            Ok(())
+        })
+    }
+}
+
+impl ITfThreadMgrEventSink_Impl for MeiTextService_Impl {
+    fn OnInitDocumentMgr(&self, _pdim: Ref<ITfDocumentMgr>) -> Result<()> {
+        Ok(())
+    }
+
+    fn OnUninitDocumentMgr(&self, _pdim: Ref<ITfDocumentMgr>) -> Result<()> {
+        Ok(())
+    }
+
+    fn OnSetFocus(
+        &self,
+        pdimfocus: Ref<ITfDocumentMgr>,
+        pdimprevfocus: Ref<ITfDocumentMgr>,
+    ) -> Result<()> {
+        catch_unwind_res(|| {
+            if lock_or_recover(&self.composition).is_some() {
+                let client_id = lock_or_recover(&self.state).client_id;
+                if let Some(prev_dim) = pdimprevfocus.as_ref()
+                    && let Ok(prev_ctx) = unsafe { prev_dim.GetTop() }
+                {
+                    let cancel_session: ITfEditSession = ApplyKeyEditSession::new(
+                        prev_ctx.clone(),
+                        Rc::clone(&self.composition),
+                        self.to_interface::<ITfCompositionSink>(),
+                        None,
+                        None,
+                        (TF_INVALID_GUIDATOM, TF_INVALID_GUIDATOM),
+                        Arc::new(Mutex::new(None)),
+                    )
+                    .into();
+                    let _ = unsafe {
+                        prev_ctx.RequestEditSession(
+                            client_id,
+                            &cancel_session,
+                            TF_ES_SYNC | TF_ES_READWRITE,
+                        )
+                    };
+                }
+                let _ = lock_or_recover(&self.composition).take();
+            }
+
+            let switched_away = pdimprevfocus.is_some() && pdimfocus.as_ref() != pdimprevfocus.as_ref();
+            if pdimfocus.is_none() || switched_away {
+                lock_or_recover(&self.state).ipc.focus_changed(false);
+            }
+            if pdimfocus.is_some() {
+                lock_or_recover(&self.state).ipc.focus_changed(true);
+            }
+            Ok(())
+        })
+    }
+
+    fn OnPushContext(&self, _pic: Ref<ITfContext>) -> Result<()> {
+        Ok(())
+    }
+
+    fn OnPopContext(&self, _pic: Ref<ITfContext>) -> Result<()> {
+        Ok(())
+    }
+}
+
+impl ITfDisplayAttributeProvider_Impl for MeiTextService_Impl {
+    fn EnumDisplayAttributeInfo(&self) -> Result<IEnumTfDisplayAttributeInfo> {
+        catch_unwind_res(|| Ok(MeiEnumDisplayAttributeInfo::new().into()))
+    }
+
+    fn GetDisplayAttributeInfo(&self, guid: *const GUID) -> Result<ITfDisplayAttributeInfo> {
+        catch_unwind_res(|| {
+            if guid.is_null() {
+                return Err(Error::from_hresult(E_INVALIDARG));
+            }
+            match unsafe { *guid } {
+                GUID_MEI_DISPLAY_ATTR_INPUT => Ok(MeiDisplayAttributeInfo::new_input()),
+                GUID_MEI_DISPLAY_ATTR_LOCKED => Ok(MeiDisplayAttributeInfo::new_locked()),
+                _ => Err(Error::from_hresult(E_INVALIDARG)),
+            }
+        })
+    }
+}
+
+fn is_context_disabled(context: &ITfContext) -> bool {
+    is_compartment_nonzero(context, &GUID_COMPARTMENT_KEYBOARD_DISABLED)
+        || is_compartment_nonzero(context, &GUID_COMPARTMENT_EMPTYCONTEXT)
+}
+
+fn is_compartment_nonzero(context: &ITfContext, guid: &GUID) -> bool {
+    let Ok(mgr) = context.cast::<ITfCompartmentMgr>() else {
+        return false;
+    };
+    let Ok(comp) = (unsafe { mgr.GetCompartment(guid) }) else {
+        return false;
+    };
+    let Ok(val) = (unsafe { comp.GetValue() }) else {
+        return false;
+    };
+    val.vt() == VT_I4 && unsafe { val.Anonymous.Anonymous.Anonymous.lVal != 0 }
+}
+
+fn extract_modifiers() -> KeyModifiers {
+    let mut bits = 0u8;
+    if unsafe { GetKeyState(VK_SHIFT.0 as i32) } < 0 {
+        bits |= KeyModifiers::SHIFT;
+    }
+    if unsafe { GetKeyState(VK_CONTROL.0 as i32) } < 0 {
+        bits |= KeyModifiers::CTRL;
+    }
+    if unsafe { GetKeyState(VK_MENU.0 as i32) } < 0 {
+        bits |= KeyModifiers::ALT;
+    }
+    if unsafe { GetKeyState(VK_LWIN.0 as i32) } < 0 || unsafe { GetKeyState(VK_RWIN.0 as i32) } < 0
+    {
+        bits |= KeyModifiers::WIN;
+    }
+    if (unsafe { GetKeyState(VK_CAPITAL.0 as i32) } & 1) != 0 {
+        bits |= KeyModifiers::CAPS_LOCK;
+    }
+    KeyModifiers(bits)
+}
+
+fn translate_key_char(vk: u16, lparam: LPARAM, modifiers: KeyModifiers) -> Option<char> {
+    if modifiers.has_shortcut_mod() {
+        return None;
+    }
+
+    let mut key_state = [0u8; 256];
+    if unsafe { GetKeyboardState(&mut key_state) }.is_err() {
+        return None;
+    }
+
+    // Clear shortcut modifiers in our local copy so `ToUnicode` never synthesizes control chars.
+    for clear_vk in [
+        VK_CONTROL,
+        VK_LCONTROL,
+        VK_RCONTROL,
+        VK_MENU,
+        VK_LMENU,
+        VK_RMENU,
+        VK_LWIN,
+        VK_RWIN,
+    ] {
+        key_state[clear_vk.0 as usize] = 0;
+    }
+
+    let scan_code = ((lparam.0 as u32) >> 16) & 0xFF;
+    let mut buf = [0u16; 8];
+    // Flag `0x4` (Windows 10 1607+): do not alter keyboard dead-key state during translation.
+    let written = unsafe { ToUnicode(vk as u32, scan_code, Some(&key_state), &mut buf, 0x4) };
+    if written <= 0 {
+        return None;
+    }
+
+    let mut chars = char::decode_utf16(buf[..written as usize].iter().copied());
+    let c = chars.next()?.ok()?;
+    if chars.next().is_some() || c.is_control() {
+        return None;
+    }
+    Some(c)
+}
