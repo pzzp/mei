@@ -8,18 +8,19 @@ use mei_core::lm::StaticLm;
 use mei_core::memory::{MemoryConfig, UserMemory};
 use mei_core::session::Engine;
 use mei_core::syllable::FuzzyFlags;
+use mei_core::symbols::SymbolTable;
 use mei_dictc::{
     load_cn_en_txt, load_en_yaml, load_libime_en, load_libime_zh, load_scel, load_tsv,
     load_zh_yaml, load_zh_yaml_with_chars, score_libime_zh_entries, write_en_dict,
-    write_lm_from_arpa, write_zh_dict, write_zh_dict_scored, CharPinyinTable, EnBuildOptions,
-    EnEntry, LmBuildOptions, ZhBuildOptions,
+    write_lm_from_arpa, write_symbols_image, write_zh_dict, write_zh_dict_scored, CharPinyinTable,
+    EnBuildOptions, EnEntry, LmBuildOptions, ZhBuildOptions,
 };
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 use std::time::Instant;
 
 #[derive(Parser)]
-#[command(name = "mei", about = "Mei high-performance full-pinyin & ZH/EN mixed IME")]
+#[command(name = "mei", about = "mei high-performance full-pinyin & ZH/EN mixed IME")]
 struct Cli {
     #[command(subcommand)]
     command: Commands,
@@ -70,6 +71,14 @@ enum Commands {
         /// Optional min ln-prob pruning for 2-gram entries in the 3-gram LM (e.g. -14.0).
         #[arg(long)]
         min_bigram_ln: Option<f32>,
+    },
+
+    /// Compile symbol & emoji attachment table (`symbols.meisym`) without rebuilding dictionaries/LM.
+    BuildSymbols {
+        #[arg(long, default_value = "data/raw/rime-ice/opencc/emoji.txt")]
+        emoji: PathBuf,
+        #[arg(long, default_value = "data/compiled/symbols.meisym")]
+        output: PathBuf,
     },
 
     /// Import a third-party dictionary (.scel, .dict.yaml, or .tsv/.txt) as an extension .meidict.
@@ -136,6 +145,19 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             out_dir,
             min_bigram_ln,
         } => cmd_build(source, &fcitx, &rime_ice, &arpa, &out_dir, min_bigram_ln),
+        Commands::BuildSymbols { emoji, output } => {
+            let t0 = Instant::now();
+            let stats = write_symbols_image(&output, emoji.is_file().then_some(emoji.as_path()))?;
+            println!(
+                "[symbols] {} keys, {} values, {:.1} KB -> {} in {:.3}s",
+                stats.entry_count,
+                stats.value_count,
+                stats.image_bytes as f64 / 1024.0,
+                output.display(),
+                t0.elapsed().as_secs_f64()
+            );
+            Ok(())
+        }
         Commands::Import {
             input,
             output,
@@ -425,6 +447,20 @@ fn cmd_build(
         t1.elapsed().as_secs_f64()
     );
 
+    // 4. Symbol & Emoji attachment table (`symbols.meisym`).
+    let t2 = Instant::now();
+    let emoji_path = rime_ice.join("opencc").join("emoji.txt");
+    let sym_out = out_dir.join("symbols.meisym");
+    let sym_stats =
+        write_symbols_image(&sym_out, emoji_path.is_file().then_some(emoji_path.as_path()))?;
+    println!(
+        "[symbols] {} keys, {} values, {:.1} KB in {:.3}s",
+        sym_stats.entry_count,
+        sym_stats.value_count,
+        sym_stats.image_bytes as f64 / 1024.0,
+        t2.elapsed().as_secs_f64()
+    );
+
     Ok(())
 }
 
@@ -515,6 +551,10 @@ fn load_engine(
     };
 
     let mut engine = Engine::new(sys_zh, en, lm, memory, DecoderConfig::default());
+    let sym_path = data_dir.join("symbols.meisym");
+    if sym_path.exists() {
+        engine.set_symbols(Some(SymbolTable::open(&sym_path)?));
+    }
     let mut seen_ext: HashSet<PathBuf> = HashSet::with_capacity(ext_paths.len());
     for p in ext_paths {
         let canonical = std::fs::canonicalize(p).unwrap_or_else(|_| p.clone());

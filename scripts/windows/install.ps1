@@ -117,8 +117,8 @@ if (-not $NoStart) {
 }
 
 Write-Host ""
-Write-Host "Mei IME installed successfully." -ForegroundColor Green
+Write-Host "mei installed successfully." -ForegroundColor Green
 Write-Host "  Binaries : $InstallDir"
 Write-Host "  Data     : $compiledDataDir"
 Write-Host "  User WAL : $env:APPDATA\Mei\user.wal (created on first use)"
-Write-Host "Switch to 'Mei 输入法' with Win+Space."
+Write-Host "Switch to 'mei 输入法' with Win+Space."

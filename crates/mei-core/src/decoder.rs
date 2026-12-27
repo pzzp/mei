@@ -7,6 +7,7 @@ use crate::format::{en_char_to_bit, hash_word, log_add_exp, LmBigram};
 use crate::lm::StaticLm;
 use crate::memory::{Lang, LearnedSegment, UserMemory};
 use crate::syllable::{pack_initial_bytes, SyllableId};
+use crate::symbols::SymbolTable;
 use std::cmp::Ordering;
 use std::collections::{BinaryHeap, HashMap, HashSet};
 use std::time::Instant;
@@ -102,6 +103,7 @@ pub enum CandidateKind {
     ExactWord,
     PrefixWord,
     SingleChar,
+    Symbol,
     RawAscii,
 }
 
@@ -136,6 +138,7 @@ pub struct Lexicon<'a> {
     pub ext_zhs: &'a [ZhDict],
     pub en: Option<&'a EnDict>,
     pub lm: Option<&'a StaticLm>,
+    pub symbols: Option<&'a SymbolTable>,
 }
 
 /// Decodes `input` given optional `prev_context` (from a prior partial commit or sentence)
@@ -2222,6 +2225,69 @@ fn mix_candidates(
         }
     }
 
+    // 5b. Post-decode symbol & emoji attachment (never enters Viterbi lattice or pollutes LM/memory).
+    if let Some(sym_table) = lex.symbols {
+        let mut insertions: Vec<(usize, Vec<Candidate>)> = Vec::new();
+        let make_sym = |text: &str, score: f32| Candidate {
+            text: text.to_string(),
+            consumed_bytes: eff_len,
+            segments: Vec::new(),
+            segment_spans: Vec::new(),
+            last_lang: Lang::En,
+            score,
+            kind: CandidateKind::Symbol,
+        };
+
+        // 1. Exact ASCII/code key lookup (e.g. `alpha -> α, Α`, `Alpha -> Α, α`, `sqrt -> √`).
+        //    Attaches right after `out[0]` so it never overrides the top-1 English/Chinese winner.
+        if !out.is_empty() {
+            let mut ascii_syms: Vec<Candidate> = Vec::new();
+            let mut push_from_key = |key: &str| {
+                for s in sym_table.lookup(key) {
+                    if ascii_syms.len() < 4 && seen.insert(s.to_string()) {
+                        ascii_syms.push(make_sym(s, out[0].score - 0.05));
+                    }
+                }
+            };
+            push_from_key(eff_input);
+            if eff_input.bytes().any(|b| b.is_ascii_uppercase()) {
+                let lower = eff_input.to_ascii_lowercase();
+                push_from_key(&lower);
+            }
+            if !ascii_syms.is_empty() {
+                insertions.push((0, ascii_syms));
+            }
+        }
+
+        // 2. Semantic word -> Emoji/symbol lookup on top full-span single-word candidates
+        //    (e.g. `kaixin` -> `1. 开心, 2. 😄`, `gou` -> `1. 狗, 2. 🐶`).
+        let mut word_hits = 0usize;
+        for (idx, cand) in out.iter().enumerate() {
+            if word_hits >= 2 {
+                break;
+            }
+            if cand.consumed_bytes != eff_len || cand.segments.len() != 1 {
+                continue;
+            }
+            let mut syms: Vec<Candidate> = Vec::new();
+            for s in sym_table.lookup(&cand.text) {
+                if syms.len() < 2 && seen.insert(s.to_string()) {
+                    syms.push(make_sym(s, cand.score - 0.05));
+                }
+            }
+            if !syms.is_empty() {
+                word_hits += 1;
+                insertions.push((idx, syms));
+            }
+        }
+
+        insertions.sort_by_key(|a| a.0);
+        for (idx, syms) in insertions.into_iter().rev() {
+            let insert_at = (idx + 1).min(out.len());
+            out.splice(insert_at..insert_at, syms);
+        }
+    }
+
     // 6. Raw ASCII fallback candidate.
     let raw_cand = Candidate {
         text: raw_input.to_string(),
@@ -2568,6 +2634,7 @@ mod tests {
             ext_zhs: &[],
             en: Some(&en),
             lm: Some(&lm),
+            symbols: None,
         };
         let mem = UserMemory::in_memory(MemoryConfig::default());
         let cfg = DecoderConfig::default();
@@ -2655,6 +2722,7 @@ mod tests {
             ext_zhs: &[],
             en: None,
             lm: Some(&lm_boost),
+            symbols: None,
         };
         let cfg = DecoderConfig {
             node_posting_limit: 25,
@@ -2690,6 +2758,7 @@ mod tests {
             ext_zhs: &[],
             en: None,
             lm: Some(&lm),
+            symbols: None,
         };
         let mut mem = UserMemory::in_memory(MemoryConfig::default());
         let cfg = DecoderConfig {
@@ -2749,6 +2818,7 @@ mod tests {
             ext_zhs: &[],
             en: None,
             lm: Some(&lm),
+            symbols: None,
         };
         let mem = UserMemory::in_memory(MemoryConfig::default());
         let cfg = DecoderConfig {
@@ -2824,6 +2894,7 @@ mod tests {
             ext_zhs: &[],
             en: Some(&en),
             lm: Some(&lm),
+            symbols: None,
         };
         let mem = UserMemory::in_memory(MemoryConfig::default());
         let cfg = DecoderConfig::default();
@@ -2886,6 +2957,7 @@ mod tests {
             ext_zhs: &[],
             en: Some(&en),
             lm: None,
+            symbols: None,
         };
         let mem = UserMemory::in_memory(MemoryConfig::default());
         let cfg = DecoderConfig::default();

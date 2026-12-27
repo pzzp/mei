@@ -6,6 +6,7 @@ pub mod lm;
 pub mod memory;
 pub mod session;
 pub mod syllable;
+pub mod symbols;
 
 // Compile-time thread-safety contract for multi-client TSF server hosting.
 const _: fn() = || {
@@ -13,6 +14,7 @@ const _: fn() = || {
     assert_send_sync::<dict::ZhDict>();
     assert_send_sync::<dict::EnDict>();
     assert_send_sync::<lm::StaticLm>();
+    assert_send_sync::<symbols::SymbolTable>();
     assert_send_sync::<memory::UserMemory>();
     assert_send_sync::<session::Engine>();
     assert_send_sync::<session::Session>();

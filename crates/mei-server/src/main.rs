@@ -11,6 +11,8 @@ use mei_core::memory::{MemoryConfig, UserMemory};
 #[cfg(any(windows, test))]
 use mei_core::session::Engine;
 #[cfg(any(windows, test))]
+use mei_core::symbols::SymbolTable;
+#[cfg(any(windows, test))]
 use std::collections::HashSet;
 #[cfg(any(windows, test))]
 use std::path::{Path, PathBuf};
@@ -164,6 +166,13 @@ fn load_engine(
     };
     let memory = UserMemory::open(wal_path, MemoryConfig::default())?;
     let mut engine = Engine::new(sys_zh, en, lm, memory, DecoderConfig::default());
+    let sym_path = data_dir.join("symbols.meisym");
+    if sym_path.exists() {
+        match SymbolTable::open(&sym_path) {
+            Ok(sym) => engine.set_symbols(Some(sym)),
+            Err(err) => eprintln!("mei-server: skipping symbols {}: {err}", sym_path.display()),
+        }
+    }
 
     let mut seen = HashSet::new();
     for path in auto_exts {

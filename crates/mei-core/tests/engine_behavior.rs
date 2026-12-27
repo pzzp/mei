@@ -1975,3 +1975,105 @@ fn user_memory_boost_on_top1_never_evicts_close_short_secondary_sentence() {
         "expected 可以的 near top of kyd candidates after 可以对 boost, got {texts:?}"
     );
 }
+
+#[test]
+fn symbols_attach_greek_and_emoji_without_polluting_viterbi_or_user_memory() {
+    use mei_core::format::{hash_word, serialize_image, SymEntry, SymVal, MAGIC_SYMBOLS};
+    use mei_core::symbols::SymbolTable;
+
+    fn build_test_symbols(pairs: &[(&str, &[&str])]) -> SymbolTable {
+        let mut hashed: Vec<(u64, &str, &[&str])> =
+            pairs.iter().map(|&(k, vs)| (hash_word(k), k, vs)).collect();
+        hashed.sort_by_key(|x| x.0);
+        let mut entries = Vec::new();
+        let mut vals = Vec::new();
+        let mut strings = Vec::new();
+        for (h, k, vs) in hashed {
+            let key_off = strings.len() as u32;
+            strings.extend_from_slice(k.as_bytes());
+            let val_off = vals.len() as u32;
+            for &v in vs {
+                let str_off = strings.len() as u32;
+                strings.extend_from_slice(v.as_bytes());
+                vals.push(SymVal {
+                    str_off,
+                    str_len: v.len() as u16,
+                    _pad: 0,
+                });
+            }
+            entries.push(SymEntry {
+                key_hash: h,
+                key_off,
+                val_off,
+                key_len: k.len() as u16,
+                val_count: vs.len() as u16,
+                _pad: 0,
+            });
+        }
+        let bytes = serialize_image(
+            MAGIC_SYMBOLS,
+            0,
+            &[
+                bytemuck::cast_slice(&entries),
+                bytemuck::cast_slice(&vals),
+                &strings,
+            ],
+        );
+        SymbolTable::from_bytes(&bytes).unwrap()
+    }
+
+    let zh = build_test_zh_dict(&[
+        ("开心", "kai xin", -6.5),
+        ("皮肤", "pi fu", -6.8),
+        ("批", "pi", -6.0),
+        ("这是", "zhe shi", -6.0),
+    ]);
+    let en = build_test_en_dict(&[("alpha", -7.0)]);
+    let mut engine = Engine::new(
+        zh,
+        Some(en),
+        None,
+        UserMemory::in_memory(MemoryConfig::default()),
+        DecoderConfig::default(),
+    );
+    engine.set_symbols(Some(build_test_symbols(&[
+        ("alpha", &["α", "Α"]),
+        ("Alpha", &["Α", "α"]),
+        ("pi", &["π", "Π"]),
+        ("开心", &["😄", "😃"]),
+    ])));
+
+    // 1. `alpha` surfaces `α` and `Α` right after `alpha` without displacing #1.
+    let alpha_res = engine.decode_raw("alpha", None);
+    let alpha_top: Vec<&str> = alpha_res.candidates.iter().take(3).map(|c| c.text.as_str()).collect();
+    assert_eq!(alpha_top, vec!["alpha", "α", "Α"]);
+
+    // 2. `Alpha` surfaces uppercase `Α` before lowercase `α`.
+    let cap_alpha = engine.decode_raw("Alpha", None);
+    let cap_top: Vec<&str> = cap_alpha.candidates.iter().take(3).map(|c| c.text.as_str()).collect();
+    assert_eq!(&cap_top[1..3], &["Α", "α"]);
+
+    // 3. `kaixin` attaches emoji right after `开心` without displacing `开心`.
+    let kx = engine.decode_raw("kaixin", None);
+    let kx_top: Vec<&str> = kx.candidates.iter().take(3).map(|c| c.text.as_str()).collect();
+    assert_eq!(kx_top, vec!["开心", "😄", "😃"]);
+
+    // 4. Multi-syllable Chinese `pifu` ("皮肤") is NOT polluted by `pi -> π`.
+    let pifu = engine.decode_raw("pifu", None);
+    assert_eq!(pifu.candidates[0].text, "皮肤");
+    assert!(!pifu.candidates.iter().any(|c| c.text == "π"));
+
+    // 5. Selecting a symbol or emoji commits verbatim without writing dirty UserMemory entries.
+    let mut session = Session::new(7);
+    for c in "alpha".chars() {
+        session.push_char(c, &engine);
+    }
+    let idx_sym = session
+        .candidates()
+        .iter()
+        .position(|c| c.text == "α")
+        .expect("α must be present");
+    assert_eq!(session.select_global(idx_sym, &mut engine).as_deref(), Some("α"));
+    assert_eq!(engine.memory().en_unigram_count("α"), 0.0);
+    assert_eq!(engine.memory().en_unigram_count("alpha"), 0.0);
+}

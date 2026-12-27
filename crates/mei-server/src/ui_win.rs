@@ -7,6 +7,7 @@
 
 use crate::config::{PageKeys, ServerConfig};
 use crate::dispatcher::ServerDispatcher;
+use crate::emoji_win::{EmojiPicker, record_target_foreground};
 use mei_core::syllable::FuzzyFlags;
 use mei_ipc::{CandidateItem, CandidateWindowState, MAX_CANDIDATES_PER_PAGE};
 use std::cell::{Cell, RefCell};
@@ -82,6 +83,7 @@ const WM_MOUSELEAVE: u32 = 0x02A3;
 const TRAY_ICON_ID: u32 = 1;
 
 // Tray menu command IDs.
+const IDM_OPEN_EMOJI: usize = 2000;
 const IDM_PAGE_COMMA_PERIOD: usize = 2001;
 const IDM_PAGE_MINUS_EQUAL: usize = 2002;
 const IDM_PAGE_BOTH: usize = 2003;
@@ -209,7 +211,7 @@ impl CandidateWindow {
                 return Err(io::Error::last_os_error());
             }
 
-            let title = to_wide("Mei");
+            let title = to_wide("mei");
             let hwnd = unsafe {
                 CreateWindowExW(
                     WS_EX_TOPMOST | WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW,
@@ -288,9 +290,22 @@ impl CandidateWindow {
             let taskbar_created_msg =
                 unsafe { RegisterWindowMessageW(PCWSTR(taskbar_msg_w.as_ptr())) };
 
+            let last_target_hwnd = Arc::new(AtomicIsize::new(0));
+            let emoji_picker = EmojiPicker::create(
+                hinstance,
+                d2d.clone(),
+                &dwrite,
+                hwnd,
+                menu_hwnd,
+                Arc::clone(&last_target_hwnd),
+            )
+            .ok();
+
             let state = Box::new(WindowState {
                 hwnd_atomic,
                 menu_hwnd,
+                emoji_picker,
+                last_target_hwnd,
                 shared_state,
                 dispatcher,
                 shutdown,
@@ -434,6 +449,8 @@ struct RenderState {
 struct WindowState {
     hwnd_atomic: Arc<AtomicIsize>,
     menu_hwnd: HWND,
+    emoji_picker: Option<EmojiPicker>,
+    last_target_hwnd: Arc<AtomicIsize>,
     shared_state: Arc<Mutex<CandidateWindowState>>,
     dispatcher: Arc<Mutex<ServerDispatcher>>,
     shutdown: Arc<AtomicBool>,
@@ -865,7 +882,7 @@ impl RenderState {
     }
 }
 
-/// Renders a crisp 32x32 Win11-style blue rounded tile with white `"梅"` into a Win32 `HICON`.
+/// Renders a crisp 32x32 Win11-style blue rounded tile with white `"mei"` into a Win32 `HICON`.
 fn create_tray_icon() -> Option<HICON> {
     const SIZE: i32 = 32;
     const RADIUS: i32 = 6;
@@ -927,9 +944,9 @@ fn create_tray_icon() -> Option<HICON> {
         let hdc = CreateCompatibleDC(None);
         if !hdc.is_invalid() {
             let old_bmp = SelectObject(hdc, HGDIOBJ(hbm_color.0));
-            let font_name = to_wide("Microsoft YaHei UI");
+            let font_name = to_wide("Segoe UI");
             let hfont = CreateFontW(
-                -22,
+                -15,
                 0,
                 0,
                 0,
@@ -951,7 +968,7 @@ fn create_tray_icon() -> Option<HICON> {
             };
             let _ = SetBkMode(hdc, TRANSPARENT);
             let _ = SetTextColor(hdc, COLORREF(0x00FFFFFF));
-            let mut label: Vec<u16> = "梅".encode_utf16().collect();
+            let mut label: Vec<u16> = "mei".encode_utf16().collect();
             let mut rc = RECT {
                 left: 0,
                 top: 0,
@@ -1012,7 +1029,7 @@ fn add_tray_icon(hwnd: HWND, icon: HICON) {
         hIcon: icon,
         ..Default::default()
     };
-    let tip = "Mei 输入法（右键配置）";
+    let tip = "mei 输入法（左键 Emoji / 右键配置）";
     for (dst, src) in nid.szTip.iter_mut().zip(tip.encode_utf16()) {
         *dst = src;
     }
@@ -1148,7 +1165,7 @@ fn show_candidate_menu(state: &WindowState, idx: usize, item: &CandidateItem) {
     }
 }
 
-/// Shows the minimalist configuration menu when clicking the system tray `"梅"` icon.
+/// Shows the minimalist configuration menu when right-clicking the system tray `mei` icon.
 fn show_tray_menu(state: &WindowState, hwnd: HWND) {
     if state.tray_menu_open.get() {
         return;
@@ -1163,6 +1180,8 @@ fn show_tray_menu(state: &WindowState, hwnd: HWND) {
     let Ok(root) = (unsafe { CreatePopupMenu() }) else {
         return;
     };
+    append_menu_item(root, IDM_OPEN_EMOJI, "😀 Emoji / 符号面板", false);
+    append_separator(root);
     if let Ok(sub_page) = unsafe { CreatePopupMenu() } {
         append_menu_item(
             sub_page,
@@ -1219,7 +1238,7 @@ fn show_tray_menu(state: &WindowState, hwnd: HWND) {
     append_separator(root);
     append_menu_item(root, IDM_OPEN_CONFIG_DIR, "打开配置与词库目录...", false);
     append_separator(root);
-    append_menu_item(root, IDM_EXIT, "退出 Mei 输入法", false);
+    append_menu_item(root, IDM_EXIT, "退出 mei 输入法", false);
 
     let mut pt = POINT::default();
     unsafe {
@@ -1246,6 +1265,12 @@ fn show_tray_menu(state: &WindowState, hwnd: HWND) {
 
     let mut changed = true;
     match cmd {
+        IDM_OPEN_EMOJI => {
+            changed = false;
+            if let Some(ref picker) = state.emoji_picker {
+                picker.show();
+            }
+        }
         IDM_PAGE_COMMA_PERIOD => cfg.page_keys = PageKeys::CommaPeriod,
         IDM_PAGE_MINUS_EQUAL => cfg.page_keys = PageKeys::MinusEqual,
         IDM_PAGE_BOTH => cfg.page_keys = PageKeys::Both,
@@ -1484,6 +1509,15 @@ unsafe extern "system" fn wnd_proc(
     match msg {
         WM_MEI_UPDATE_UI => {
             let state = unsafe { &*ptr };
+            let own = [
+                hwnd,
+                state.menu_hwnd,
+                state
+                    .emoji_picker
+                    .as_ref()
+                    .map_or(HWND::default(), EmojiPicker::hwnd),
+            ];
+            record_target_foreground(&state.last_target_hwnd, &own);
             hide_candidate_menu(state);
             let next = state
                 .shared_state
@@ -1494,11 +1528,32 @@ unsafe extern "system" fn wnd_proc(
             LRESULT(0)
         }
         WM_MEI_TRAY => {
+            let state = unsafe { &*ptr };
             let event = (lparam.0 & 0xFFFF) as u32;
-            if matches!(event, WM_RBUTTONUP | WM_LBUTTONUP | WM_CONTEXTMENU) {
-                let state = unsafe { &*ptr };
-                hide_candidate_menu(state);
-                show_tray_menu(state, hwnd);
+            let own = [
+                hwnd,
+                state.menu_hwnd,
+                state
+                    .emoji_picker
+                    .as_ref()
+                    .map_or(HWND::default(), EmojiPicker::hwnd),
+            ];
+            match event {
+                WM_MOUSEMOVE => {
+                    // Snapshot foreground editor before the user clicks the taskbar tray.
+                    record_target_foreground(&state.last_target_hwnd, &own);
+                }
+                WM_LBUTTONUP => {
+                    hide_candidate_menu(state);
+                    if let Some(ref picker) = state.emoji_picker {
+                        picker.toggle();
+                    }
+                }
+                WM_RBUTTONUP | WM_CONTEXTMENU => {
+                    hide_candidate_menu(state);
+                    show_tray_menu(state, hwnd);
+                }
+                _ => {}
             }
             LRESULT(0)
         }
@@ -1571,11 +1626,15 @@ unsafe extern "system" fn wnd_proc(
         }
         WM_DESTROY => {
             remove_tray_icon(hwnd);
-            let menu_hwnd = unsafe { (*ptr).menu_hwnd };
+            let state = unsafe { &*ptr };
+            let menu_hwnd = state.menu_hwnd;
+            if let Some(ref picker) = state.emoji_picker {
+                picker.destroy();
+            }
             unsafe {
                 SetWindowLongPtrW(menu_hwnd, GWLP_USERDATA, 0);
                 let _ = DestroyWindow(menu_hwnd);
-                (*ptr).hwnd_atomic.store(0, Ordering::Release);
+                state.hwnd_atomic.store(0, Ordering::Release);
                 PostQuitMessage(0);
             }
             LRESULT(0)

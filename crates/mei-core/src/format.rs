@@ -14,6 +14,7 @@ pub const FORMAT_VERSION: u32 = 1;
 pub const MAGIC_ZH_DICT: [u8; 8] = *b"MEIZHD01";
 pub const MAGIC_EN_DICT: [u8; 8] = *b"MEIEND01";
 pub const MAGIC_LM: [u8; 8] = *b"MEILM002";
+pub const MAGIC_SYMBOLS: [u8; 8] = *b"MEISYM01";
 
 /// Flag bit 0 in `ImageHeader.flags`: marks an extension/third-party dictionary.
 pub const FLAG_EXTENSION_DICT: u32 = 1 << 0;
@@ -155,6 +156,27 @@ pub struct LmUnigram {
 
 /// Quantized 2-gram probability and 3-gram backoff weight (`(prev, curr) -> prob, bo`).
 pub type LmBigram = LmUnigram;
+
+/// Sorted symbol/emoji mapping entry in `symbols.meisym` (24 bytes, 8-byte aligned).
+#[repr(C)]
+#[derive(Debug, Clone, Copy, Pod, Zeroable)]
+pub struct SymEntry {
+    pub key_hash: u64,
+    pub key_off: u32,
+    pub val_off: u32,
+    pub key_len: u16,
+    pub val_count: u16,
+    pub _pad: u32,
+}
+
+/// Single UTF-8 symbol/emoji payload slice in `symbols.meisym` (8 bytes, 4-byte aligned).
+#[repr(C)]
+#[derive(Debug, Clone, Copy, Pod, Zeroable)]
+pub struct SymVal {
+    pub str_off: u32,
+    pub str_len: u16,
+    pub _pad: u16,
+}
 
 #[derive(Debug)]
 pub enum FormatError {

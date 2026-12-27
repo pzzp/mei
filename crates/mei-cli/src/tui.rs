@@ -459,7 +459,7 @@ fn draw_ui(f: &mut ratatui::Frame<'_>, app: &TuiApp, engine: &Engine) {
         InputMode::Zh => "全拼 + 中英混输",
     };
     let title = format!(
-        " Mei 输入法模拟器 [{mode_tag}]  |  主库: {} 词  扩展库: {}  用户记忆: {} 词 ",
+        " mei 输入法模拟器 [{mode_tag}]  |  主库: {} 词  扩展库: {}  用户记忆: {} 词 ",
         engine.sys_zh.posting_count(),
         engine.ext_dict_names().len(),
         engine.memory().zh_word_count() + engine.memory().en_word_count(),

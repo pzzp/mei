@@ -3,12 +3,13 @@
 //! paired punctuation state machine, pagination, and commit-ID-bound rollback).
 
 use crate::decoder::{
-    decode, Candidate, DecodeResult, DecoderConfig, Lexicon, TraceStep,
+    decode, Candidate, CandidateKind, DecodeResult, DecoderConfig, Lexicon, TraceStep,
 };
 use crate::dict::{EnDict, ZhDict};
 use crate::lm::StaticLm;
 use crate::memory::{Lang, LearnedSegment, UserMemory};
 use crate::syllable::{lookup_exact, lookup_prefix_range, FuzzyFlags};
+use crate::symbols::SymbolTable;
 use std::io;
 
 /// Returns the number of UTF-16 code units required to encode `s` (for Windows TSF ACP offsets).
@@ -68,6 +69,7 @@ pub struct Engine {
     ext_zh_dicts: Vec<ZhDict>,
     pub en: Option<EnDict>,
     pub lm: Option<StaticLm>,
+    pub symbols: Option<SymbolTable>,
     memory: UserMemory,
     pub config: DecoderConfig,
 }
@@ -86,9 +88,14 @@ impl Engine {
             ext_zh_dicts: Vec::new(),
             en,
             lm,
+            symbols: None,
             memory,
             config,
         }
+    }
+
+    pub fn set_symbols(&mut self, symbols: Option<SymbolTable>) {
+        self.symbols = symbols;
     }
 
     /// Mounts a compiled third-party extension Chinese dictionary at runtime.
@@ -161,6 +168,7 @@ impl Engine {
             ext_zhs: &self.ext_zh_dicts,
             en: self.en.as_ref(),
             lm: self.lm.as_ref(),
+            symbols: self.symbols.as_ref(),
         };
         decode(input, prev_context, &lex, &self.memory, &self.config)
     }
@@ -742,6 +750,15 @@ impl Session {
 
     pub fn select_global(&mut self, global_idx: usize, engine: &mut Engine) -> Option<String> {
         let cand = self.candidates.get(global_idx)?.clone();
+        if cand.kind == CandidateKind::Symbol {
+            // Symbols & emojis commit verbatim without polluting `UserMemory` or 2-gram context.
+            let committed = self.format_with_locked(&cand.text);
+            self.reset_context(engine);
+            self.last_was_digit = false;
+            self.clear();
+            return Some(committed);
+        }
+
         let prev_offset = self.consumed_offset;
         let mut next_offset = prev_offset + cand.consumed_bytes;
         while next_offset < self.raw_input.len()

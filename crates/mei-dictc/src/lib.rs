@@ -7,6 +7,7 @@ pub mod en_builder;
 pub mod libime_parser;
 pub mod lm_builder;
 pub mod scel_parser;
+pub mod symbols_builder;
 pub mod tsv_parser;
 pub mod yaml_parser;
 pub mod zh_builder;
@@ -27,6 +28,10 @@ pub use lm_builder::{
     build_lm_from_file, build_lm_from_reader, write_lm_from_arpa, LmBuildOptions, LmBuildStats,
 };
 pub use scel_parser::{load_scel, parse_scel_bytes};
+pub use symbols_builder::{
+    build_symbols_image, load_opencc_emoji, parse_opencc_emoji_str, write_symbols_image,
+    SymbolBuildStats, BUILTIN_SYMBOLS,
+};
 pub use tsv_parser::{load_tsv, parse_tsv_str};
 pub use yaml_parser::{
     load_cn_en_txt, load_en_yaml, load_zh_yaml, load_zh_yaml_with_chars, parse_cn_en_txt_str,
