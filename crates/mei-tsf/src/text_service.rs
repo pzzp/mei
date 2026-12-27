@@ -7,7 +7,7 @@ use std::rc::Rc;
 use std::sync::{Arc, Mutex};
 
 use mei_ipc::{KeyModifiers, KeyResponse};
-use windows::Win32::Foundation::{E_INVALIDARG, FALSE, LPARAM, WPARAM};
+use windows::Win32::Foundation::{E_INVALIDARG, FALSE, LPARAM, TRUE, WPARAM};
 use windows::Win32::System::Com::{CLSCTX_INPROC_SERVER, CoCreateInstance};
 use windows::Win32::System::Variant::VT_I4;
 use windows::Win32::UI::Input::KeyboardAndMouse::{
@@ -21,7 +21,8 @@ use windows::Win32::UI::TextServices::{
     ITfDisplayAttributeProvider, ITfDisplayAttributeProvider_Impl, ITfDocumentMgr, ITfEditSession,
     ITfKeyEventSink, ITfKeyEventSink_Impl, ITfKeystrokeMgr, ITfSource, ITfTextInputProcessor_Impl,
     ITfTextInputProcessorEx, ITfTextInputProcessorEx_Impl, ITfThreadMgr, ITfThreadMgrEventSink,
-    ITfThreadMgrEventSink_Impl, TF_ES_READWRITE, TF_ES_SYNC, TF_INVALID_COOKIE,
+    ITfThreadMgrEventSink_Impl, ITfUIElement, ITfUIElementMgr, TF_ES_READWRITE, TF_ES_SYNC,
+    TF_INVALID_COOKIE, TF_TMAE_UIELEMENTENABLEDONLY,
 };
 use windows_core::{BOOL, Error, GUID, IUnknown, IUnknownImpl, Interface, Ref, Result, implement};
 
@@ -29,10 +30,15 @@ use crate::display_attr::{MeiDisplayAttributeInfo, MeiEnumDisplayAttributeInfo};
 use crate::edit_session::{ApplyKeyEditSession, TF_INVALID_GUIDATOM};
 use crate::guids::{GUID_MEI_DISPLAY_ATTR_INPUT, GUID_MEI_DISPLAY_ATTR_LOCKED};
 use crate::ipc_client::IpcClient;
+use crate::ui_element::{CandidateSnapshot, MeiCandidateListUIElement};
 use crate::{catch_unwind_bool, catch_unwind_res, dll_add_ref, dll_release, lock_or_recover};
 
 struct ServiceState {
     thread_mgr: Option<ITfThreadMgr>,
+    ui_element_mgr: Option<ITfUIElementMgr>,
+    ui_element: Option<ITfUIElement>,
+    ui_element_id: Option<u32>,
+    ui_less: bool,
     client_id: u32,
     thread_mgr_sink_cookie: u32,
     input_atom: u32,
@@ -44,6 +50,10 @@ impl Default for ServiceState {
     fn default() -> Self {
         Self {
             thread_mgr: None,
+            ui_element_mgr: None,
+            ui_element: None,
+            ui_element_id: None,
+            ui_less: false,
             client_id: 0,
             thread_mgr_sink_cookie: TF_INVALID_COOKIE,
             input_atom: TF_INVALID_GUIDATOM,
@@ -63,6 +73,7 @@ impl Default for ServiceState {
 pub struct MeiTextService {
     state: Mutex<ServiceState>,
     composition: Rc<Mutex<Option<ITfComposition>>>,
+    ui_snapshot: Rc<Mutex<CandidateSnapshot>>,
 }
 
 impl MeiTextService {
@@ -71,6 +82,7 @@ impl MeiTextService {
         Self {
             state: Mutex::new(ServiceState::default()),
             composition: Rc::new(Mutex::new(None)),
+            ui_snapshot: Rc::new(Mutex::new(CandidateSnapshot::default())),
         }
     }
 }
@@ -83,16 +95,17 @@ impl Drop for MeiTextService {
 
 impl MeiTextService_Impl {
     fn apply_key_response(&self, context: &ITfContext, kr: KeyResponse) {
+        let composing = kr.preedit.is_some();
         let has_composition = lock_or_recover(&self.composition).is_some();
         let needs_edit =
-            kr.commit_text.is_some() || kr.preedit.is_some() || (kr.eaten && has_composition);
+            kr.commit_text.is_some() || composing || (kr.eaten && has_composition);
         if !needs_edit {
             return;
         }
 
-        let (client_id, input_atom, locked_atom) = {
+        let (client_id, input_atom, locked_atom, ui_less) = {
             let st = lock_or_recover(&self.state);
-            (st.client_id, st.input_atom, st.locked_atom)
+            (st.client_id, st.input_atom, st.locked_atom, st.ui_less)
         };
 
         let caret_out = Arc::new(Mutex::new(None));
@@ -111,15 +124,111 @@ impl MeiTextService_Impl {
             context.RequestEditSession(client_id, &edit_session, TF_ES_SYNC | TF_ES_READWRITE)
         };
 
-        if let Some(caret) = *lock_or_recover(&caret_out) {
+        if !ui_less
+            && let Some(caret) = *lock_or_recover(&caret_out)
+        {
             lock_or_recover(&self.state).ipc.update_caret_rect(caret);
+        }
+
+        self.sync_ui_element(Some(context), composing);
+    }
+
+    /// Synchronizes TSF UI-less `ITfCandidateListUIElement` lifecycle without ever holding
+    /// `self.state` across COM callbacks (`BeginUIElement` / `UpdateUIElement` / `EndUIElement`).
+    fn sync_ui_element(&self, context: Option<&ITfContext>, composing: bool) {
+        if !composing {
+            let (mgr, elem_id) = {
+                let mut st = lock_or_recover(&self.state);
+                (st.ui_element_mgr.clone(), st.ui_element_id.take())
+            };
+            {
+                let mut snap = lock_or_recover(&self.ui_snapshot);
+                snap.items.clear();
+                snap.selection = 0;
+                snap.shown = false;
+                snap.doc_mgr = None;
+            }
+            if let (Some(mgr), Some(id)) = (mgr, elem_id) {
+                let _ = unsafe { mgr.EndUIElement(id) };
+            }
+            return;
+        }
+
+        let (mgr, elem, existing_id, was_ui_less) = {
+            let st = lock_or_recover(&self.state);
+            (
+                st.ui_element_mgr.clone(),
+                st.ui_element.clone(),
+                st.ui_element_id,
+                st.ui_less,
+            )
+        };
+        let (Some(mgr), Some(elem)) = (mgr, elem) else {
+            return;
+        };
+
+        let doc_mgr = context.and_then(|c| unsafe { c.GetDocumentMgr() }.ok());
+        let mut fetched_candidates = false;
+        if was_ui_less {
+            if let Some(page) = lock_or_recover(&self.state).ipc.get_candidates() {
+                let mut snap = lock_or_recover(&self.ui_snapshot);
+                snap.doc_mgr = doc_mgr.clone();
+                snap.items = page.items;
+                snap.selection = u32::from(page.highlighted);
+                snap.shown = page.visible;
+                fetched_candidates = true;
+            }
+        } else {
+            let mut snap = lock_or_recover(&self.ui_snapshot);
+            snap.doc_mgr = doc_mgr.clone();
+            snap.shown = true;
+        }
+
+        match existing_id {
+            None => {
+                let mut pb_show = TRUE;
+                let mut new_id = 0u32;
+                if unsafe { mgr.BeginUIElement(&elem, &mut pb_show, &mut new_id) }.is_ok() {
+                    let host_wants_ui_less = !pb_show.as_bool();
+                    {
+                        let mut st = lock_or_recover(&self.state);
+                        st.ui_element_id = Some(new_id);
+                        if host_wants_ui_less && !st.ui_less {
+                            st.ui_less = true;
+                            st.ipc.set_ui_less(true);
+                        }
+                    }
+                    if host_wants_ui_less && !fetched_candidates {
+                        if let Some(page) = lock_or_recover(&self.state).ipc.get_candidates() {
+                            let mut snap = lock_or_recover(&self.ui_snapshot);
+                            snap.doc_mgr = doc_mgr;
+                            snap.items = page.items;
+                            snap.selection = u32::from(page.highlighted);
+                            snap.shown = page.visible;
+                        }
+                        let _ = unsafe { mgr.UpdateUIElement(new_id) };
+                    }
+                }
+            }
+            Some(id) => {
+                if was_ui_less {
+                    let _ = unsafe { mgr.UpdateUIElement(id) };
+                }
+            }
         }
     }
 
     fn deactivate_inner(&self) {
+        self.sync_ui_element(None, false);
+
         let (thread_mgr, client_id, cookie) = {
             let mut st = lock_or_recover(&self.state);
             let tm = st.thread_mgr.take();
+            st.ui_element_mgr = None;
+            st.ui_element = None;
+            st.ui_element_id = None;
+            st.ui_less = false;
+            st.ipc.set_ui_less(false);
             let tid = std::mem::take(&mut st.client_id);
             let ck = std::mem::replace(&mut st.thread_mgr_sink_cookie, TF_INVALID_COOKIE);
             st.input_atom = TF_INVALID_GUIDATOM;
@@ -158,7 +267,7 @@ impl ITfTextInputProcessor_Impl for MeiTextService_Impl {
 }
 
 impl ITfTextInputProcessorEx_Impl for MeiTextService_Impl {
-    fn ActivateEx(&self, ptim: Ref<ITfThreadMgr>, tid: u32, _dwflags: u32) -> Result<()> {
+    fn ActivateEx(&self, ptim: Ref<ITfThreadMgr>, tid: u32, dwflags: u32) -> Result<()> {
         catch_unwind_res(|| {
             let thread_mgr = ptim.ok()?.clone();
 
@@ -197,8 +306,21 @@ impl ITfTextInputProcessorEx_Impl for MeiTextService_Impl {
                     Err(_) => (TF_INVALID_GUIDATOM, TF_INVALID_GUIDATOM),
                 };
 
+            let ui_element_mgr = thread_mgr.cast::<ITfUIElementMgr>().ok();
+            let ui_element: Option<ITfUIElement> = ui_element_mgr.as_ref().map(|_| {
+                let cand: windows::Win32::UI::TextServices::ITfCandidateListUIElement =
+                    MeiCandidateListUIElement::new(Rc::clone(&self.ui_snapshot)).into();
+                cand.into()
+            });
+            let ui_less = (dwflags & TF_TMAE_UIELEMENTENABLEDONLY) != 0;
+
             let mut st = lock_or_recover(&self.state);
             st.thread_mgr = Some(thread_mgr);
+            st.ui_element_mgr = ui_element_mgr;
+            st.ui_element = ui_element;
+            st.ui_element_id = None;
+            st.ui_less = ui_less;
+            st.ipc.set_ui_less(ui_less);
             st.client_id = tid;
             st.thread_mgr_sink_cookie = cookie;
             st.input_atom = input_atom;
@@ -362,6 +484,7 @@ impl ITfCompositionSink_Impl for MeiTextService_Impl {
                 }
             };
             if should_reset {
+                self.sync_ui_element(None, false);
                 lock_or_recover(&self.state).ipc.context_reset();
             }
             Ok(())
@@ -412,6 +535,7 @@ impl ITfThreadMgrEventSink_Impl for MeiTextService_Impl {
 
             let switched_away = pdimprevfocus.is_some() && pdimfocus.as_ref() != pdimprevfocus.as_ref();
             if pdimfocus.is_none() || switched_away {
+                self.sync_ui_element(None, false);
                 lock_or_recover(&self.state).ipc.focus_changed(false);
             }
             if pdimfocus.is_some() {

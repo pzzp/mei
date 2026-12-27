@@ -12,7 +12,7 @@ use std::path::PathBuf;
 use std::thread;
 use std::time::{Duration, Instant};
 
-use mei_ipc::{CaretRect, KeyModifiers, KeyResponse, Request, Response};
+use mei_ipc::{CandidatePageWire, CaretRect, KeyModifiers, KeyResponse, Request, Response};
 use windows::Win32::Foundation::{
     CloseHandle, GENERIC_READ, GENERIC_WRITE, HANDLE, HLOCAL, LocalFree,
 };
@@ -43,6 +43,7 @@ pub struct IpcClient {
     pipe: Option<File>,
     session_id: Option<u64>,
     last_spawn_attempt: Option<Instant>,
+    ui_less: bool,
 }
 
 impl IpcClient {
@@ -130,6 +131,27 @@ impl IpcClient {
         let _ = self.roundtrip(|session_id| Request::ContextReset { session_id });
     }
 
+    /// Records TSF UI-less mode and immediately notifies the server if a session is live.
+    pub fn set_ui_less(&mut self, ui_less: bool) {
+        let changed = self.ui_less != ui_less;
+        self.ui_less = ui_less;
+        if changed && self.session_id.is_some() {
+            let _ = self.roundtrip(|session_id| Request::SetUiLess {
+                session_id,
+                ui_less,
+            });
+        }
+    }
+
+    /// Fetches the active candidate page for TSF UI-less (`ITfCandidateListUIElement`) rendering.
+    pub fn get_candidates(&mut self) -> Option<CandidatePageWire> {
+        self.session_id?;
+        match self.roundtrip(|session_id| Request::GetCandidates { session_id }) {
+            Some(Response::Candidates(page)) => Some(page),
+            _ => None,
+        }
+    }
+
     /// Cleanly destroys the active server session (if any) and closes the pipe handle.
     pub fn destroy_session(&mut self) {
         if let (Some(mut pipe), Some(session_id)) = (self.pipe.take(), self.session_id.take()) {
@@ -169,6 +191,18 @@ impl IpcClient {
         match mei_ipc::read_response(pipe) {
             Ok(Response::SessionCreated { session_id, .. }) => {
                 self.session_id = Some(session_id);
+                if self.ui_less {
+                    let ui_req = Request::SetUiLess {
+                        session_id,
+                        ui_less: true,
+                    };
+                    if mei_ipc::write_request(pipe, &ui_req).is_err()
+                        || mei_ipc::read_response(pipe).is_err()
+                    {
+                        self.disconnect();
+                        return None;
+                    }
+                }
                 Some(session_id)
             }
             _ => {

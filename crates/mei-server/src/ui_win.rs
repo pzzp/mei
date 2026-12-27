@@ -57,8 +57,8 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
     TME_LEAVE, TRACKMOUSEEVENT, TrackMouseEvent, VIRTUAL_KEY,
 };
 use windows::Win32::UI::Shell::{
-    NIF_ICON, NIF_MESSAGE, NIF_TIP, NIM_ADD, NIM_DELETE, NOTIFYICONDATAW, Shell_NotifyIconW,
-    ShellExecuteW,
+    NIF_ICON, NIF_MESSAGE, NIF_TIP, NIM_ADD, NIM_DELETE, NOTIFYICONDATAW,
+    QUNS_RUNNING_D3D_FULL_SCREEN, SHQueryUserNotificationState, Shell_NotifyIconW, ShellExecuteW,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     AppendMenuW, CS_DROPSHADOW, CreateIconIndirect, CreatePopupMenu, CreateWindowExW,
@@ -66,11 +66,11 @@ use windows::Win32::UI::WindowsAndMessaging::{
     GetCursorPos, GetMessageW, GetWindowLongPtrW, HICON, HMENU, HWND_TOPMOST, ICONINFO, IDC_ARROW,
     IDI_APPLICATION, LoadCursorW, LoadIconW, MA_NOACTIVATE, MF_CHECKED, MF_POPUP, MF_SEPARATOR,
     MF_STRING, MF_UNCHECKED, MSG, PostMessageW, PostQuitMessage, RegisterClassExW,
-    RegisterWindowMessageW, SW_HIDE, SW_SHOWNORMAL, SWP_NOACTIVATE, SWP_SHOWWINDOW,
-    SetForegroundWindow, SetWindowLongPtrW, SetWindowPos, ShowWindow, TPM_NONOTIFY, TPM_RETURNCMD,
-    TPM_RIGHTBUTTON, TrackPopupMenuEx, TranslateMessage, WM_APP, WM_CLOSE, WM_CONTEXTMENU,
-    WM_DESTROY, WM_DPICHANGED, WM_ENDSESSION, WM_ERASEBKGND, WM_LBUTTONDOWN, WM_LBUTTONUP,
-    WM_MOUSEACTIVATE, WM_MOUSEMOVE, WM_NCDESTROY, WM_NULL, WM_PAINT,
+    RegisterWindowMessageW, SW_HIDE, SW_SHOWNORMAL, SWP_NOACTIVATE, SWP_NOOWNERZORDER,
+    SWP_SHOWWINDOW, SetForegroundWindow, SetWindowLongPtrW, SetWindowPos, ShowWindow, TPM_NONOTIFY,
+    TPM_RETURNCMD, TPM_RIGHTBUTTON, TrackPopupMenuEx, TranslateMessage, WM_APP, WM_CLOSE,
+    WM_CONTEXTMENU, WM_DESTROY, WM_DPICHANGED, WM_ENDSESSION, WM_ERASEBKGND, WM_LBUTTONDOWN,
+    WM_LBUTTONUP, WM_MOUSEACTIVATE, WM_MOUSEMOVE, WM_NCDESTROY, WM_NULL, WM_PAINT,
     WM_QUERYENDSESSION, WM_RBUTTONUP, WNDCLASSEXW, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW,
     WS_EX_TOPMOST, WS_POPUP,
 };
@@ -311,6 +311,7 @@ impl CandidateWindow {
                     layout: None,
                     hit_rects: Vec::new(),
                     cand_menu: None,
+                    popup_shown: false,
                 }),
             });
             let state_ptr = Box::into_raw(state) as isize;
@@ -427,6 +428,7 @@ struct RenderState {
     layout: Option<PopupLayout>,
     hit_rects: Vec<D2D_RECT_F>,
     cand_menu: Option<CandidateMenuAction>,
+    popup_shown: bool,
 }
 
 struct WindowState {
@@ -1314,16 +1316,23 @@ fn resolve_monitor_dpi(hmon: HMONITOR, hwnd: HWND, caret_dpi: u32) -> u32 {
 
 /// Computes popup screen rect, updates layout/hit rects, then moves or hides `hwnd`
 /// without holding a `RefCell` borrow across re-entrant Win32 calls.
+///
+/// Suppresses showing the Win32 popup whenever a Direct3D exclusive fullscreen app
+/// (`QUNS_RUNNING_D3D_FULL_SCREEN`) owns the display, preventing DXGI occlusion / game Alt-Tab.
 fn apply_ui_state(state: &WindowState, hwnd: HWND, next: CandidateWindowState) {
-    let placement = {
+    let d3d_exclusive_fullscreen = unsafe { SHQueryUserNotificationState() }
+        .is_ok_and(|s| s == QUNS_RUNNING_D3D_FULL_SCREEN);
+
+    let (placement, should_hide) = {
         let Ok(mut inner) = state.inner.try_borrow_mut() else {
             return;
         };
         inner.current = next;
-        if !inner.current.visible || inner.current.items.is_empty() {
+        if d3d_exclusive_fullscreen || !inner.current.visible || inner.current.items.is_empty() {
             inner.layout = None;
             inner.hit_rects.clear();
-            None
+            let was_shown = std::mem::replace(&mut inner.popup_shown, false);
+            (None, was_shown)
         } else {
             let caret = inner.current.caret;
             let anchor =
@@ -1382,14 +1391,19 @@ fn apply_ui_state(state: &WindowState, hwnd: HWND, next: CandidateWindowState) {
             inner.hit_rects = layout.items.iter().map(|it| it.rect).collect();
             inner.phys_size = (phys_w as u32, phys_h as u32);
             inner.layout = Some(layout);
-            Some((x, y, phys_w, phys_h))
+            inner.popup_shown = true;
+            (Some((x, y, phys_w, phys_h)), false)
         }
     };
 
     match placement {
-        None => unsafe {
-            let _ = ShowWindow(hwnd, SW_HIDE);
-        },
+        None => {
+            if should_hide {
+                unsafe {
+                    let _ = ShowWindow(hwnd, SW_HIDE);
+                }
+            }
+        }
         Some((x, y, w, h)) => unsafe {
             let _ = SetWindowPos(
                 hwnd,
@@ -1398,7 +1412,7 @@ fn apply_ui_state(state: &WindowState, hwnd: HWND, next: CandidateWindowState) {
                 y,
                 w,
                 h,
-                SWP_NOACTIVATE | SWP_SHOWWINDOW,
+                SWP_NOACTIVATE | SWP_NOOWNERZORDER | SWP_SHOWWINDOW,
             );
             let _ = InvalidateRect(Some(hwnd), None, false);
         },

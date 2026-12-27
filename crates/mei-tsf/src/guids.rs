@@ -16,6 +16,10 @@ pub const GUID_MEI_DISPLAY_ATTR_INPUT: GUID =
 pub const GUID_MEI_DISPLAY_ATTR_LOCKED: GUID =
     GUID::from_u128(0x6b4e9c31_7f2a_4d85_9e1c_3a5b7d9f0104);
 
+/// TSF UIElement GUID for Mei's UI-less candidate list (`ITfCandidateListUIElement`).
+pub const GUID_MEI_UI_ELEMENT_CANDIDATE: GUID =
+    GUID::from_u128(0x6b4e9c31_7f2a_4d85_9e1c_3a5b7d9f0105);
+
 /// Formats a GUID in canonical braced uppercase registry form:
 /// `{XXXXXXXX-XXXX-XXXX-XXXX-XXXXXXXXXXXX}`.
 pub fn format_guid_braced(g: &GUID) -> String {

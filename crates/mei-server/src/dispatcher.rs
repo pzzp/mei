@@ -8,8 +8,8 @@ use crate::config::ServerConfig;
 use mei_core::memory::Lang;
 use mei_core::session::{Engine, InputMode, Session};
 use mei_ipc::{
-    CandidateItem, CandidateWindowState, CaretRect, InputModeWire, KeyModifiers, KeyResponse,
-    PreeditPayload, Request, Response,
+    CandidateItem, CandidatePageWire, CandidateWindowState, CaretRect, InputModeWire,
+    KeyModifiers, KeyResponse, PreeditPayload, Request, Response,
 };
 use std::collections::HashMap;
 
@@ -73,6 +73,9 @@ struct ClientSession {
     caret: CaretRect,
     /// Set on bare `Shift` down; cleared on any non-Shift key down or focus loss.
     bare_shift_pending: bool,
+    /// `true` when host app runs in TSF UI-less mode (e.g. DirectX fullscreen game
+    /// rendering candidates via `ITfCandidateListUIElement`).
+    ui_less: bool,
 }
 
 impl ClientSession {
@@ -81,6 +84,7 @@ impl ClientSession {
             session: Session::new(page_size),
             caret: CaretRect::default(),
             bare_shift_pending: false,
+            ui_less: false,
         }
     }
 }
@@ -303,6 +307,46 @@ impl ServerDispatcher {
                 }
                 let ui = self.forget_candidate(session_id, index_in_page as usize);
                 (Response::Ack, ui)
+            }
+            Request::SetUiLess {
+                session_id,
+                ui_less,
+            } => {
+                let Some(cs) = self.sessions.get_mut(&session_id) else {
+                    return (Response::Error("unknown session".into()), None);
+                };
+                cs.ui_less = ui_less;
+                let ui = if self.active_session == Some(session_id) {
+                    Some(self.build_ui_state(session_id))
+                } else {
+                    None
+                };
+                (Response::Ack, ui)
+            }
+            Request::GetCandidates { session_id } => {
+                let Some(cs) = self.sessions.get(&session_id) else {
+                    return (Response::Error("unknown session".into()), None);
+                };
+                let visible = cs.session.is_composing();
+                let items = if visible {
+                    cs.session
+                        .current_page_candidates()
+                        .iter()
+                        .map(|c| c.text.clone())
+                        .collect()
+                } else {
+                    Vec::new()
+                };
+                (
+                    Response::Candidates(CandidatePageWire {
+                        visible,
+                        page: cs.session.page() as u16,
+                        page_count: cs.session.page_count() as u16,
+                        highlighted: cs.session.highlighted_in_page() as u8,
+                        items,
+                    }),
+                    None,
+                )
             }
             Request::KeyEvent {
                 session_id,
@@ -924,6 +968,9 @@ impl ServerDispatcher {
         let Some(cs) = self.sessions.get(&session_id) else {
             return CandidateWindowState::default();
         };
+        if cs.ui_less {
+            return CandidateWindowState::default();
+        }
         let visible = cs.session.is_composing();
         let items = if visible {
             let mem = self.engine.memory();
@@ -1339,5 +1386,35 @@ mod tests {
         assert!(refreshed.visible);
         assert_eq!(d.engine().memory().en_unigram_count("tokio"), 0.0);
         assert!(d.engine().memory().is_tombstoned("tokio"));
+    }
+
+    #[test]
+    fn ui_less_session_suppresses_popup_and_serves_candidates_over_ipc() {
+        let mut d = make_dispatcher();
+        let (Response::SessionCreated { session_id: sid, .. }, _) =
+            d.handle(Request::CreateSession { client_pid: 777 })
+        else {
+            panic!();
+        };
+        d.handle(Request::SetUiLess {
+            session_id: sid,
+            ui_less: true,
+        });
+
+        for c in "nihao".chars() {
+            let (kr, ui) =
+                send_key(&mut d, sid, c.to_ascii_uppercase() as u16, Some(c), KeyModifiers::default());
+            assert!(kr.eaten);
+            assert!(kr.preedit.is_some());
+            // Server desktop popup must stay strictly hidden in UI-less fullscreen game mode.
+            assert!(!ui.unwrap().visible);
+        }
+
+        let (Response::Candidates(page), _) = d.handle(Request::GetCandidates { session_id: sid })
+        else {
+            panic!("expected Candidates response");
+        };
+        assert!(page.visible);
+        assert_eq!(page.items.first().map(String::as_str), Some("你好"));
     }
 }

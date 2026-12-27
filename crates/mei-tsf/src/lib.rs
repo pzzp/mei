@@ -12,6 +12,8 @@ mod ipc_client;
 mod register;
 #[cfg(windows)]
 mod text_service;
+#[cfg(windows)]
+mod ui_element;
 
 #[cfg(windows)]
 mod win_exports {

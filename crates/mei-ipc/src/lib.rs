@@ -149,6 +149,26 @@ pub enum Request {
         session_id: u64,
         index_in_page: u8,
     },
+    /// Marks a session as TSF UI-less (e.g. DirectX fullscreen game rendering candidates
+    /// natively via `ITfCandidateListUIElement`), suppressing the server desktop popup.
+    SetUiLess {
+        session_id: u64,
+        ui_less: bool,
+    },
+    /// Fetches the active candidate page for TSF UI-less (`ITfCandidateListUIElement`) clients.
+    GetCandidates {
+        session_id: u64,
+    },
+}
+
+/// Compact active candidate page returned to TSF UI-less clients (`ITfCandidateListUIElement`).
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct CandidatePageWire {
+    pub visible: bool,
+    pub page: u16,
+    pub page_count: u16,
+    pub highlighted: u8,
+    pub items: Vec<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -160,6 +180,7 @@ pub enum Response {
     Key(KeyResponse),
     Ack,
     Error(String),
+    Candidates(CandidatePageWire),
 }
 
 /// Single candidate entry displayed in the server-side floating candidate bar.
@@ -480,6 +501,20 @@ pub fn encode_request(req: &Request) -> io::Result<Vec<u8>> {
             e.u8(*index_in_page);
             e.finish()
         }
+        Request::SetUiLess {
+            session_id,
+            ui_less,
+        } => {
+            let mut e = Encoder::new(10);
+            e.u64(*session_id);
+            e.bool(*ui_less);
+            e.finish()
+        }
+        Request::GetCandidates { session_id } => {
+            let mut e = Encoder::new(11);
+            e.u64(*session_id);
+            e.finish()
+        }
     }
 }
 
@@ -542,6 +577,13 @@ pub fn decode_request(buf: &[u8]) -> io::Result<Request> {
             session_id: d.u64()?,
             index_in_page: d.u8()?,
         },
+        10 => Request::SetUiLess {
+            session_id: d.u64()?,
+            ui_less: d.bool()?,
+        },
+        11 => Request::GetCandidates {
+            session_id: d.u64()?,
+        },
         _ => return Err(invalid_data("unknown Request tag")),
     };
     d.expect_eof()?;
@@ -588,6 +630,20 @@ pub fn encode_response(resp: &Response) -> io::Result<Vec<u8>> {
             e.str(msg)?;
             e.finish()
         }
+        Response::Candidates(c) => {
+            let mut e = Encoder::new(5);
+            e.bool(c.visible);
+            e.u16(c.page);
+            e.u16(c.page_count);
+            e.u8(c.highlighted);
+            let n = u8::try_from(c.items.len())
+                .map_err(|_| invalid_data("too many candidate items"))?;
+            e.u8(n);
+            for item in &c.items {
+                e.str(item)?;
+            }
+            e.finish()
+        }
     }
 }
 
@@ -631,6 +687,24 @@ pub fn decode_response(buf: &[u8]) -> io::Result<Response> {
         }
         3 => Response::Ack,
         4 => Response::Error(d.string()?),
+        5 => {
+            let visible = d.bool()?;
+            let page = d.u16()?;
+            let page_count = d.u16()?;
+            let highlighted = d.u8()?;
+            let n = d.u8()? as usize;
+            let mut items = Vec::with_capacity(n.min(MAX_CANDIDATES_PER_PAGE));
+            for _ in 0..n {
+                items.push(d.string()?);
+            }
+            Response::Candidates(CandidatePageWire {
+                visible,
+                page,
+                page_count,
+                highlighted,
+                items,
+            })
+        }
         _ => return Err(invalid_data("unknown Response tag")),
     };
     d.expect_eof()?;
@@ -690,6 +764,11 @@ mod tests {
                 session_id: 7,
                 index_in_page: 2,
             },
+            Request::SetUiLess {
+                session_id: 7,
+                ui_less: true,
+            },
+            Request::GetCandidates { session_id: 7 },
         ];
 
         for req in requests {
@@ -723,6 +802,13 @@ mod tests {
             }),
             Response::Ack,
             Response::Error("session not found".into()),
+            Response::Candidates(CandidatePageWire {
+                visible: true,
+                page: 0,
+                page_count: 2,
+                highlighted: 1,
+                items: vec!["你好".into(), "拟好".into()],
+            }),
         ];
 
         for resp in responses {
