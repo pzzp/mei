@@ -108,7 +108,6 @@ impl ServerDispatcher {
     pub fn with_config(mut engine: Engine, mut config: ServerConfig) -> Self {
         config.page_size = config.page_size.clamp(1, mei_ipc::MAX_CANDIDATES_PER_PAGE);
         engine.config.dag.fuzzy = config.fuzzy;
-        engine.config.auto_space_zh_en = config.auto_space;
         Self {
             engine,
             sessions: HashMap::new(),
@@ -125,10 +124,8 @@ impl ServerDispatcher {
     /// Applies updated configuration live to the engine and all active sessions.
     pub fn apply_config(&mut self, mut config: ServerConfig) -> Option<CandidateWindowState> {
         config.page_size = config.page_size.clamp(1, mei_ipc::MAX_CANDIDATES_PER_PAGE);
-        let needs_redecode = self.config.fuzzy != config.fuzzy
-            || self.config.auto_space != config.auto_space;
+        let needs_redecode = self.config.fuzzy != config.fuzzy;
         self.engine.config.dag.fuzzy = config.fuzzy;
-        self.engine.config.auto_space_zh_en = config.auto_space;
         for cs in self.sessions.values_mut() {
             cs.session.set_page_size(config.page_size);
             cs.session.set_full_width_punct(config.full_width_punct);
@@ -910,9 +907,7 @@ impl ServerDispatcher {
         if !cs.session.is_composing() {
             return None;
         }
-        let view = cs
-            .session
-            .preedit_view(self.engine.config.auto_space_zh_en);
+        let view = cs.session.preedit_view();
         Some(PreeditPayload {
             text: view.text,
             cursor_utf16: view.cursor_utf16 as u32,
@@ -929,7 +924,6 @@ impl ServerDispatcher {
         let Some(cs) = self.sessions.get(&session_id) else {
             return CandidateWindowState::default();
         };
-        let auto_space = self.engine.config.auto_space_zh_en;
         let visible = cs.session.is_composing();
         let items = if visible {
             let mem = self.engine.memory();
@@ -967,7 +961,7 @@ impl ServerDispatcher {
             highlighted: cs.session.highlighted_in_page() as u8,
             input_mode: mode_to_wire(cs.session.input_mode()),
             preedit_text: if visible {
-                cs.session.preedit_display(auto_space)
+                cs.session.preedit_display()
             } else {
                 String::new()
             },

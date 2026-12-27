@@ -54,7 +54,7 @@ use windows::Win32::UI::HiDpi::{
 };
 use windows::Win32::UI::Input::KeyboardAndMouse::{
     INPUT, INPUT_0, INPUT_KEYBOARD, KEYBD_EVENT_FLAGS, KEYBDINPUT, KEYEVENTF_KEYUP, SendInput,
-    VIRTUAL_KEY,
+    TME_LEAVE, TRACKMOUSEEVENT, TrackMouseEvent, VIRTUAL_KEY,
 };
 use windows::Win32::UI::Shell::{
     NIF_ICON, NIF_MESSAGE, NIF_TIP, NIM_ADD, NIM_DELETE, NOTIFYICONDATAW, Shell_NotifyIconW,
@@ -62,25 +62,26 @@ use windows::Win32::UI::Shell::{
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     AppendMenuW, CS_DROPSHADOW, CreateIconIndirect, CreatePopupMenu, CreateWindowExW,
-    DefWindowProcW, DestroyIcon, DestroyMenu, DestroyWindow, DispatchMessageW, EndMenu,
-    GWLP_USERDATA, GetCursorPos, GetMessageW, GetWindowLongPtrW, HICON, HMENU, HWND_TOPMOST,
-    ICONINFO, IDC_ARROW, IDI_APPLICATION, LoadCursorW, LoadIconW, MA_NOACTIVATE, MF_CHECKED,
-    MF_GRAYED, MF_POPUP, MF_SEPARATOR, MF_STRING, MF_UNCHECKED, MSG, PostMessageW, PostQuitMessage,
-    RegisterClassExW, RegisterWindowMessageW, SW_HIDE, SW_SHOWNORMAL, SWP_NOACTIVATE,
-    SWP_SHOWWINDOW, SetForegroundWindow, SetWindowLongPtrW, SetWindowPos, ShowWindow, TPM_NONOTIFY,
-    TPM_RETURNCMD, TPM_RIGHTBUTTON, TrackPopupMenuEx, TranslateMessage, WM_APP, WM_CLOSE,
-    WM_CONTEXTMENU, WM_DESTROY, WM_DPICHANGED, WM_ENDSESSION, WM_ERASEBKGND, WM_LBUTTONDOWN,
-    WM_LBUTTONUP, WM_MOUSEACTIVATE, WM_NCDESTROY, WM_NULL, WM_PAINT, WM_QUERYENDSESSION,
-    WM_RBUTTONUP, WNDCLASSEXW, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
+    DefWindowProcW, DestroyIcon, DestroyMenu, DestroyWindow, DispatchMessageW, GWLP_USERDATA,
+    GetCursorPos, GetMessageW, GetWindowLongPtrW, HICON, HMENU, HWND_TOPMOST, ICONINFO, IDC_ARROW,
+    IDI_APPLICATION, LoadCursorW, LoadIconW, MA_NOACTIVATE, MF_CHECKED, MF_POPUP, MF_SEPARATOR,
+    MF_STRING, MF_UNCHECKED, MSG, PostMessageW, PostQuitMessage, RegisterClassExW,
+    RegisterWindowMessageW, SW_HIDE, SW_SHOWNORMAL, SWP_NOACTIVATE, SWP_SHOWWINDOW,
+    SetForegroundWindow, SetWindowLongPtrW, SetWindowPos, ShowWindow, TPM_NONOTIFY, TPM_RETURNCMD,
+    TPM_RIGHTBUTTON, TrackPopupMenuEx, TranslateMessage, WM_APP, WM_CLOSE, WM_CONTEXTMENU,
+    WM_DESTROY, WM_DPICHANGED, WM_ENDSESSION, WM_ERASEBKGND, WM_LBUTTONDOWN, WM_LBUTTONUP,
+    WM_MOUSEACTIVATE, WM_MOUSEMOVE, WM_NCDESTROY, WM_NULL, WM_PAINT,
+    WM_QUERYENDSESSION, WM_RBUTTONUP, WNDCLASSEXW, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW,
+    WS_EX_TOPMOST, WS_POPUP,
 };
 use windows_core::{BOOL, PCWSTR};
 
 const WM_MEI_UPDATE_UI: u32 = WM_APP + 1;
 const WM_MEI_TRAY: u32 = WM_APP + 2;
+const WM_MOUSELEAVE: u32 = 0x02A3;
 const TRAY_ICON_ID: u32 = 1;
 
-// Context menu command IDs.
-const IDM_FORGET_CAND: usize = 1001;
+// Tray menu command IDs.
 const IDM_PAGE_COMMA_PERIOD: usize = 2001;
 const IDM_PAGE_MINUS_EQUAL: usize = 2002;
 const IDM_PAGE_BOTH: usize = 2003;
@@ -90,7 +91,6 @@ const IDM_SIZE_9: usize = 2013;
 const IDM_FUZZY_NONE: usize = 2021;
 const IDM_FUZZY_COMMON: usize = 2022;
 const IDM_FUZZY_ALL: usize = 2023;
-const IDM_AUTO_SPACE: usize = 2031;
 const IDM_FULL_PUNCT: usize = 2032;
 const IDM_OPEN_CONFIG_DIR: usize = 2041;
 const IDM_EXIT: usize = 2099;
@@ -120,6 +120,9 @@ const COLOR_MUTED: D2D1_COLOR_F = rgb(0x6E7781);
 const COLOR_ACCENT: D2D1_COLOR_F = rgb(0x005FB8);
 const COLOR_HIGHLIGHT_BG: D2D1_COLOR_F = rgb(0xE3F0FC);
 const COLOR_HIGHLIGHT_BORDER: D2D1_COLOR_F = rgb(0xA6CCF0);
+const COLOR_DANGER: D2D1_COLOR_F = rgb(0xC42B1C);
+const MENU_PAD_X: f32 = 12.0;
+const MENU_PAD_Y: f32 = 7.0;
 
 fn to_wide(s: &str) -> Vec<u16> {
     s.encode_utf16().chain(std::iter::once(0)).collect()
@@ -225,6 +228,46 @@ impl CandidateWindow {
             }
             .map_err(io::Error::other)?;
 
+            let menu_class = to_wide("MeiCandidateMenu");
+            let menu_wc = WNDCLASSEXW {
+                cbSize: std::mem::size_of::<WNDCLASSEXW>() as u32,
+                style: CS_DROPSHADOW,
+                lpfnWndProc: Some(menu_wnd_proc),
+                hInstance: hinstance,
+                hCursor: cursor,
+                lpszClassName: PCWSTR(menu_class.as_ptr()),
+                ..Default::default()
+            };
+            if unsafe { RegisterClassExW(&menu_wc) } == 0
+                && unsafe { GetLastError() } != ERROR_CLASS_ALREADY_EXISTS
+            {
+                let _ = unsafe { DestroyWindow(hwnd) };
+                return Err(io::Error::last_os_error());
+            }
+
+            let menu_hwnd = match unsafe {
+                CreateWindowExW(
+                    WS_EX_TOPMOST | WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW,
+                    PCWSTR(menu_class.as_ptr()),
+                    PCWSTR(title.as_ptr()),
+                    WS_POPUP,
+                    0,
+                    0,
+                    1,
+                    1,
+                    None,
+                    None,
+                    Some(hinstance),
+                    None,
+                )
+            } {
+                Ok(h) => h,
+                Err(e) => {
+                    let _ = unsafe { DestroyWindow(hwnd) };
+                    return Err(io::Error::other(e));
+                }
+            };
+
             let hwnd_atomic = Arc::new(AtomicIsize::new(hwnd.0 as isize));
             let shared_state = Arc::new(Mutex::new(CandidateWindowState::default()));
             let handle = UiHandle {
@@ -247,28 +290,33 @@ impl CandidateWindow {
 
             let state = Box::new(WindowState {
                 hwnd_atomic,
+                menu_hwnd,
                 shared_state,
                 dispatcher,
                 shutdown,
                 config_path,
                 tray_icon,
                 taskbar_created_msg,
-                menu_open: Cell::new(false),
+                tray_menu_open: Cell::new(false),
                 inner: RefCell::new(RenderState {
                     d2d,
                     dwrite,
                     cand_fmt,
                     meta_fmt,
                     render: None,
+                    menu_render: None,
                     dpi: initial_dpi,
                     phys_size: (1, 1),
                     current: CandidateWindowState::default(),
                     layout: None,
                     hit_rects: Vec::new(),
+                    cand_menu: None,
                 }),
             });
+            let state_ptr = Box::into_raw(state) as isize;
             unsafe {
-                SetWindowLongPtrW(hwnd, GWLP_USERDATA, Box::into_raw(state) as isize);
+                SetWindowLongPtrW(hwnd, GWLP_USERDATA, state_ptr);
+                SetWindowLongPtrW(menu_hwnd, GWLP_USERDATA, state_ptr);
             }
             Ok((hwnd, handle))
         })();
@@ -346,28 +394,51 @@ struct PopupLayout {
     items: Vec<CandidateLayoutItem>,
 }
 
+struct MenuRenderResources {
+    target: ID2D1HwndRenderTarget,
+    size: (u32, u32),
+    border: ID2D1SolidColorBrush,
+    hover_bg: ID2D1SolidColorBrush,
+    danger: ID2D1SolidColorBrush,
+    muted: ID2D1SolidColorBrush,
+}
+
+struct CandidateMenuAction {
+    index_in_page: usize,
+    can_forget: bool,
+    label_u16: Vec<u16>,
+    width_dip: f32,
+    height_dip: f32,
+    phys_size: (u32, u32),
+    dpi: u32,
+    hovered: bool,
+}
+
 struct RenderState {
     d2d: ID2D1Factory,
     dwrite: IDWriteFactory,
     cand_fmt: IDWriteTextFormat,
     meta_fmt: IDWriteTextFormat,
     render: Option<RenderResources>,
+    menu_render: Option<MenuRenderResources>,
     dpi: u32,
     phys_size: (u32, u32),
     current: CandidateWindowState,
     layout: Option<PopupLayout>,
     hit_rects: Vec<D2D_RECT_F>,
+    cand_menu: Option<CandidateMenuAction>,
 }
 
 struct WindowState {
     hwnd_atomic: Arc<AtomicIsize>,
+    menu_hwnd: HWND,
     shared_state: Arc<Mutex<CandidateWindowState>>,
     dispatcher: Arc<Mutex<ServerDispatcher>>,
     shutdown: Arc<AtomicBool>,
     config_path: PathBuf,
     tray_icon: Option<HICON>,
     taskbar_created_msg: u32,
-    menu_open: Cell<bool>,
+    tray_menu_open: Cell<bool>,
     inner: RefCell<RenderState>,
 }
 
@@ -667,6 +738,129 @@ impl RenderState {
             }
         }
     }
+
+    fn ensure_menu_resources(
+        &mut self,
+        menu_hwnd: HWND,
+        phys_size: (u32, u32),
+        dpi: u32,
+    ) -> windows_core::Result<()> {
+        if let Some(res) = &mut self.menu_render {
+            if res.size != phys_size {
+                let sz = D2D_SIZE_U {
+                    width: phys_size.0,
+                    height: phys_size.1,
+                };
+                unsafe { res.target.Resize(&sz) }?;
+                res.size = phys_size;
+            }
+            return Ok(());
+        }
+
+        let rt_props = D2D1_RENDER_TARGET_PROPERTIES {
+            r#type: D2D1_RENDER_TARGET_TYPE_DEFAULT,
+            pixelFormat: D2D1_PIXEL_FORMAT {
+                format: DXGI_FORMAT_B8G8R8A8_UNORM,
+                alphaMode: D2D1_ALPHA_MODE_IGNORE,
+            },
+            dpiX: dpi as f32,
+            dpiY: dpi as f32,
+            usage: D2D1_RENDER_TARGET_USAGE_NONE,
+            minLevel: D2D1_FEATURE_LEVEL_DEFAULT,
+        };
+        let hwnd_props = D2D1_HWND_RENDER_TARGET_PROPERTIES {
+            hwnd: menu_hwnd,
+            pixelSize: D2D_SIZE_U {
+                width: phys_size.0,
+                height: phys_size.1,
+            },
+            presentOptions: D2D1_PRESENT_OPTIONS_NONE,
+        };
+        let target = unsafe { self.d2d.CreateHwndRenderTarget(&rt_props, &hwnd_props) }?;
+        let brush = |c: D2D1_COLOR_F| unsafe { target.CreateSolidColorBrush(&c, None) };
+        self.menu_render = Some(MenuRenderResources {
+            border: brush(COLOR_BORDER)?,
+            hover_bg: brush(COLOR_HIGHLIGHT_BG)?,
+            danger: brush(COLOR_DANGER)?,
+            muted: brush(COLOR_MUTED)?,
+            target,
+            size: phys_size,
+        });
+        Ok(())
+    }
+
+    fn paint_menu(&mut self, menu_hwnd: HWND) {
+        let Some((phys_size, dpi, width_dip, height_dip, hovered, can_forget)) = self
+            .cand_menu
+            .as_ref()
+            .map(|m| (m.phys_size, m.dpi, m.width_dip, m.height_dip, m.hovered, m.can_forget))
+        else {
+            return;
+        };
+        if self.ensure_menu_resources(menu_hwnd, phys_size, dpi).is_err() {
+            return;
+        }
+        let Some(menu) = &self.cand_menu else {
+            return;
+        };
+        let Some(res) = &self.menu_render else {
+            return;
+        };
+
+        let target = &res.target;
+        unsafe {
+            target.SetDpi(dpi as f32, dpi as f32);
+            target.BeginDraw();
+            target.Clear(Some(&COLOR_BG));
+
+            if hovered && can_forget {
+                let fill = D2D1_ROUNDED_RECT {
+                    rect: D2D_RECT_F {
+                        left: 3.0,
+                        top: 3.0,
+                        right: width_dip - 3.0,
+                        bottom: height_dip - 3.0,
+                    },
+                    radiusX: 4.0,
+                    radiusY: 4.0,
+                };
+                target.FillRoundedRectangle(&fill, &res.hover_bg);
+            }
+
+            let border_rect = D2D_RECT_F {
+                left: 0.5,
+                top: 0.5,
+                right: width_dip - 0.5,
+                bottom: height_dip - 0.5,
+            };
+            target.DrawRectangle(&border_rect, &res.border, 1.0, None);
+
+            let text_rect = D2D_RECT_F {
+                left: MENU_PAD_X,
+                top: MENU_PAD_Y,
+                right: width_dip - MENU_PAD_X + 2.0,
+                bottom: height_dip - MENU_PAD_Y,
+            };
+            let brush = if can_forget { &res.danger } else { &res.muted };
+            target.DrawText(
+                &menu.label_u16,
+                &self.cand_fmt,
+                &text_rect,
+                brush,
+                D2D1_DRAW_TEXT_OPTIONS_NONE,
+                DWRITE_MEASURING_MODE_NATURAL,
+            );
+        }
+
+        if let Err(e) = unsafe { target.EndDraw(None, None) }
+            && e.code() == D2DERR_RECREATE_TARGET
+        {
+            self.menu_render = None;
+            unsafe {
+                let _ = InvalidateRect(Some(menu_hwnd), None, false);
+            }
+        }
+    }
 }
 
 /// Renders a crisp 32x32 Win11-style blue rounded tile with white `"梅"` into a Win32 `HICON`.
@@ -837,12 +1031,9 @@ fn remove_tray_icon(hwnd: HWND) {
     }
 }
 
-fn append_menu_item(hmenu: HMENU, id: usize, label: &str, checked: bool, enabled: bool) {
+fn append_menu_item(hmenu: HMENU, id: usize, label: &str, checked: bool) {
     let w = to_wide(label);
-    let mut flags = MF_STRING | if checked { MF_CHECKED } else { MF_UNCHECKED };
-    if !enabled {
-        flags |= MF_GRAYED;
-    }
+    let flags = MF_STRING | if checked { MF_CHECKED } else { MF_UNCHECKED };
     unsafe {
         let _ = AppendMenuW(hmenu, flags, id, PCWSTR(w.as_ptr()));
     }
@@ -861,62 +1052,103 @@ fn append_separator(hmenu: HMENU) {
     }
 }
 
-/// Shows a right-click context menu on a candidate item without stealing foreground focus
-/// from the host application (so the active inline TSF composition stays intact).
-fn show_candidate_menu(state: &WindowState, hwnd: HWND, idx: usize, item: &CandidateItem) {
-    if state.menu_open.get() {
-        return;
+fn hide_candidate_menu(state: &WindowState) {
+    if let Ok(mut inner) = state.inner.try_borrow_mut() {
+        inner.cand_menu = None;
     }
-    let Ok(hmenu) = (unsafe { CreatePopupMenu() }) else {
-        return;
-    };
-    if item.can_forget {
-        let label = if item.from_user {
-            format!("删除用户词「{}」", item.text)
-        } else {
-            format!("隐藏词条「{}」", item.text)
-        };
-        append_menu_item(hmenu, IDM_FORGET_CAND, &label, false, true);
-    } else {
-        append_menu_item(hmenu, 0, "多词整句暂不支持单独删除", false, false);
+    unsafe {
+        let _ = ShowWindow(state.menu_hwnd, SW_HIDE);
     }
+}
 
+/// Shows a `WS_EX_NOACTIVATE` Direct2D candidate context popup on right-click.
+/// Unlike Win32 `TrackPopupMenuEx` (`#32768`), clicking this popup NEVER steals foreground
+/// focus from the host app, keeping the active TSF composition intact while deleting words.
+fn show_candidate_menu(state: &WindowState, idx: usize, item: &CandidateItem) {
     let mut pt = POINT::default();
     unsafe {
         let _ = GetCursorPos(&mut pt);
     }
-    state.menu_open.set(true);
-    let cmd = unsafe {
-        TrackPopupMenuEx(
-            hmenu,
-            (TPM_RETURNCMD | TPM_RIGHTBUTTON | TPM_NONOTIFY).0,
-            pt.x,
-            pt.y,
-            hwnd,
-            None,
-        )
-    }
-    .0 as usize;
-    state.menu_open.set(false);
-    unsafe {
-        let _ = DestroyMenu(hmenu);
-    }
-
-    if cmd == IDM_FORGET_CAND {
-        let next_ui = state
-            .dispatcher
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .forget_active_candidate(idx);
-        if let Some(ui) = next_ui {
-            apply_ui_state(state, hwnd, ui);
+    let anchor = RECT {
+        left: pt.x,
+        top: pt.y,
+        right: pt.x + 1,
+        bottom: pt.y + 1,
+    };
+    let hmon = unsafe { MonitorFromRect(&anchor, MONITOR_DEFAULTTONEAREST) };
+    let mut mi = MONITORINFO {
+        cbSize: std::mem::size_of::<MONITORINFO>() as u32,
+        ..Default::default()
+    };
+    let work = if unsafe { GetMonitorInfoW(hmon, &mut mi) }.as_bool() {
+        mi.rcWork
+    } else {
+        RECT {
+            left: 0,
+            top: 0,
+            right: 1920,
+            bottom: 1080,
         }
+    };
+
+    let placement = {
+        let Ok(mut inner) = state.inner.try_borrow_mut() else {
+            return;
+        };
+        let label = if item.can_forget {
+            if item.from_user {
+                format!("删除用户词「{}」", item.text)
+            } else {
+                format!("隐藏词条「{}」", item.text)
+            }
+        } else {
+            "多词整句暂不支持单独删除".to_string()
+        };
+        let label_u16: Vec<u16> = label.encode_utf16().collect();
+        let (tw, th) = measure_text(&inner.dwrite, &inner.cand_fmt, &label_u16);
+        let width_dip = (tw + MENU_PAD_X * 2.0).max(96.0);
+        let height_dip = (th + MENU_PAD_Y * 2.0).max(28.0);
+        let dpi = resolve_monitor_dpi(hmon, state.menu_hwnd, inner.dpi);
+        let scale = dpi as f32 / 96.0;
+        let phys_w = (width_dip * scale).ceil().max(1.0) as i32;
+        let phys_h = (height_dip * scale).ceil().max(1.0) as i32;
+
+        let max_x = (work.right - phys_w).max(work.left);
+        let max_y = (work.bottom - phys_h).max(work.top);
+        let x = pt.x.clamp(work.left, max_x);
+        let y = (pt.y + 2).clamp(work.top, max_y);
+
+        inner.cand_menu = Some(CandidateMenuAction {
+            index_in_page: idx,
+            can_forget: item.can_forget,
+            label_u16,
+            width_dip,
+            height_dip,
+            phys_size: (phys_w as u32, phys_h as u32),
+            dpi,
+            hovered: false,
+        });
+        (x, y, phys_w, phys_h)
+    };
+
+    let (x, y, w, h) = placement;
+    unsafe {
+        let _ = SetWindowPos(
+            state.menu_hwnd,
+            Some(HWND_TOPMOST),
+            x,
+            y,
+            w,
+            h,
+            SWP_NOACTIVATE | SWP_SHOWWINDOW,
+        );
+        let _ = InvalidateRect(Some(state.menu_hwnd), None, false);
     }
 }
 
 /// Shows the minimalist configuration menu when clicking the system tray `"梅"` icon.
 fn show_tray_menu(state: &WindowState, hwnd: HWND) {
-    if state.menu_open.get() {
+    if state.tray_menu_open.get() {
         return;
     }
     let mut cfg: ServerConfig = state
@@ -935,29 +1167,26 @@ fn show_tray_menu(state: &WindowState, hwnd: HWND) {
             IDM_PAGE_COMMA_PERIOD,
             "逗号 / 句号  (, / .)",
             cfg.page_keys == PageKeys::CommaPeriod,
-            true,
         );
         append_menu_item(
             sub_page,
             IDM_PAGE_MINUS_EQUAL,
             "减号 / 等号  (- / =)",
             cfg.page_keys == PageKeys::MinusEqual,
-            true,
         );
         append_menu_item(
             sub_page,
             IDM_PAGE_BOTH,
             "两者同时启用  (,/. 与 -/=)",
             cfg.page_keys == PageKeys::Both,
-            true,
         );
         append_submenu(root, sub_page, "翻页快捷键");
     }
 
     if let Ok(sub_size) = unsafe { CreatePopupMenu() } {
-        append_menu_item(sub_size, IDM_SIZE_5, "5 个", cfg.page_size == 5, true);
-        append_menu_item(sub_size, IDM_SIZE_7, "7 个", cfg.page_size == 7, true);
-        append_menu_item(sub_size, IDM_SIZE_9, "9 个", cfg.page_size == 9, true);
+        append_menu_item(sub_size, IDM_SIZE_5, "5 个", cfg.page_size == 5);
+        append_menu_item(sub_size, IDM_SIZE_7, "7 个", cfg.page_size == 7);
+        append_menu_item(sub_size, IDM_SIZE_9, "9 个", cfg.page_size == 9);
         append_submenu(root, sub_size, "每页候选数");
     }
 
@@ -967,45 +1196,35 @@ fn show_tray_menu(state: &WindowState, hwnd: HWND) {
             IDM_FUZZY_NONE,
             "关闭",
             cfg.fuzzy == FuzzyFlags::NONE,
-            true,
         );
         append_menu_item(
             sub_fuzzy,
             IDM_FUZZY_COMMON,
             "常用 (zh/z, ch/c, sh/s, in/ing...)",
             cfg.fuzzy == FuzzyFlags::COMMON,
-            true,
         );
         append_menu_item(
             sub_fuzzy,
             IDM_FUZZY_ALL,
             "全部",
             cfg.fuzzy == FuzzyFlags::ALL,
-            true,
         );
         append_submenu(root, sub_fuzzy, "模糊音");
     }
 
     append_separator(root);
-    append_menu_item(root, IDM_AUTO_SPACE, "中英自动空格", cfg.auto_space, true);
-    append_menu_item(
-        root,
-        IDM_FULL_PUNCT,
-        "中文全角标点",
-        cfg.full_width_punct,
-        true,
-    );
+    append_menu_item(root, IDM_FULL_PUNCT, "中文全角标点", cfg.full_width_punct);
     append_separator(root);
-    append_menu_item(root, IDM_OPEN_CONFIG_DIR, "打开配置与词库目录...", false, true);
+    append_menu_item(root, IDM_OPEN_CONFIG_DIR, "打开配置与词库目录...", false);
     append_separator(root);
-    append_menu_item(root, IDM_EXIT, "退出 Mei 输入法", false, true);
+    append_menu_item(root, IDM_EXIT, "退出 Mei 输入法", false);
 
     let mut pt = POINT::default();
     unsafe {
         let _ = GetCursorPos(&mut pt);
         let _ = SetForegroundWindow(hwnd);
     }
-    state.menu_open.set(true);
+    state.tray_menu_open.set(true);
     let cmd = unsafe {
         TrackPopupMenuEx(
             root,
@@ -1017,7 +1236,7 @@ fn show_tray_menu(state: &WindowState, hwnd: HWND) {
         )
     }
     .0 as usize;
-    state.menu_open.set(false);
+    state.tray_menu_open.set(false);
     unsafe {
         let _ = PostMessageW(Some(hwnd), WM_NULL, WPARAM(0), LPARAM(0));
         let _ = DestroyMenu(root);
@@ -1034,7 +1253,6 @@ fn show_tray_menu(state: &WindowState, hwnd: HWND) {
         IDM_FUZZY_NONE => cfg.fuzzy = FuzzyFlags::NONE,
         IDM_FUZZY_COMMON => cfg.fuzzy = FuzzyFlags::COMMON,
         IDM_FUZZY_ALL => cfg.fuzzy = FuzzyFlags::ALL,
-        IDM_AUTO_SPACE => cfg.auto_space = !cfg.auto_space,
         IDM_FULL_PUNCT => cfg.full_width_punct = !cfg.full_width_punct,
         IDM_OPEN_CONFIG_DIR => {
             changed = false;
@@ -1252,11 +1470,7 @@ unsafe extern "system" fn wnd_proc(
     match msg {
         WM_MEI_UPDATE_UI => {
             let state = unsafe { &*ptr };
-            if state.menu_open.get() {
-                unsafe {
-                    let _ = EndMenu();
-                }
-            }
+            hide_candidate_menu(state);
             let next = state
                 .shared_state
                 .lock()
@@ -1269,6 +1483,7 @@ unsafe extern "system" fn wnd_proc(
             let event = (lparam.0 & 0xFFFF) as u32;
             if matches!(event, WM_RBUTTONUP | WM_LBUTTONUP | WM_CONTEXTMENU) {
                 let state = unsafe { &*ptr };
+                hide_candidate_menu(state);
                 show_tray_menu(state, hwnd);
             }
             LRESULT(0)
@@ -1291,6 +1506,7 @@ unsafe extern "system" fn wnd_proc(
         WM_MOUSEACTIVATE => LRESULT(MA_NOACTIVATE as isize),
         WM_LBUTTONDOWN => {
             let state = unsafe { &*ptr };
+            hide_candidate_menu(state);
             if let Some((idx, _)) = hit_test_candidate(state, lparam) {
                 send_synthetic_digit(idx);
             }
@@ -1299,7 +1515,9 @@ unsafe extern "system" fn wnd_proc(
         WM_RBUTTONUP => {
             let state = unsafe { &*ptr };
             if let Some((idx, item)) = hit_test_candidate(state, lparam) {
-                show_candidate_menu(state, hwnd, idx, &item);
+                show_candidate_menu(state, idx, &item);
+            } else {
+                hide_candidate_menu(state);
             }
             LRESULT(0)
         }
@@ -1339,8 +1557,13 @@ unsafe extern "system" fn wnd_proc(
         }
         WM_DESTROY => {
             remove_tray_icon(hwnd);
-            unsafe { &*ptr }.hwnd_atomic.store(0, Ordering::Release);
-            unsafe { PostQuitMessage(0) };
+            let menu_hwnd = unsafe { (*ptr).menu_hwnd };
+            unsafe {
+                SetWindowLongPtrW(menu_hwnd, GWLP_USERDATA, 0);
+                let _ = DestroyWindow(menu_hwnd);
+                (*ptr).hwnd_atomic.store(0, Ordering::Release);
+                PostQuitMessage(0);
+            }
             LRESULT(0)
         }
         WM_NCDESTROY => unsafe {
@@ -1354,5 +1577,114 @@ unsafe extern "system" fn wnd_proc(
             DefWindowProcW(hwnd, msg, wparam, lparam)
         },
         _ => unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) },
+    }
+}
+
+unsafe extern "system" fn menu_wnd_proc(
+    menu_hwnd: HWND,
+    msg: u32,
+    wparam: WPARAM,
+    lparam: LPARAM,
+) -> LRESULT {
+    let ptr = unsafe { GetWindowLongPtrW(menu_hwnd, GWLP_USERDATA) } as *mut WindowState;
+    if ptr.is_null() {
+        return unsafe { DefWindowProcW(menu_hwnd, msg, wparam, lparam) };
+    }
+
+    match msg {
+        WM_PAINT => {
+            let state = unsafe { &*ptr };
+            let mut ps = PAINTSTRUCT::default();
+            unsafe {
+                let _ = BeginPaint(menu_hwnd, &mut ps);
+            }
+            if let Ok(mut inner) = state.inner.try_borrow_mut() {
+                inner.paint_menu(menu_hwnd);
+            }
+            unsafe {
+                let _ = EndPaint(menu_hwnd, &ps);
+            }
+            LRESULT(0)
+        }
+        WM_ERASEBKGND => LRESULT(1),
+        WM_MOUSEACTIVATE => LRESULT(MA_NOACTIVATE as isize),
+        WM_MOUSEMOVE => {
+            let state = unsafe { &*ptr };
+            let changed = state.inner.try_borrow_mut().ok().is_some_and(|mut inner| {
+                let Some(menu) = inner.cand_menu.as_mut() else {
+                    return false;
+                };
+                if menu.hovered {
+                    return false;
+                }
+                menu.hovered = true;
+                true
+            });
+            if changed {
+                let mut tme = TRACKMOUSEEVENT {
+                    cbSize: std::mem::size_of::<TRACKMOUSEEVENT>() as u32,
+                    dwFlags: TME_LEAVE,
+                    hwndTrack: menu_hwnd,
+                    dwHoverTime: 0,
+                };
+                unsafe {
+                    let _ = TrackMouseEvent(&mut tme);
+                    let _ = InvalidateRect(Some(menu_hwnd), None, false);
+                }
+            }
+            LRESULT(0)
+        }
+        WM_MOUSELEAVE => {
+            let state = unsafe { &*ptr };
+            let changed = state.inner.try_borrow_mut().ok().is_some_and(|mut inner| {
+                let Some(menu) = inner.cand_menu.as_mut() else {
+                    return false;
+                };
+                if !menu.hovered {
+                    return false;
+                }
+                menu.hovered = false;
+                true
+            });
+            if changed {
+                unsafe {
+                    let _ = InvalidateRect(Some(menu_hwnd), None, false);
+                }
+            }
+            LRESULT(0)
+        }
+        WM_LBUTTONDOWN => {
+            let state = unsafe { &*ptr };
+            let action = state
+                .inner
+                .try_borrow_mut()
+                .ok()
+                .and_then(|mut inner| inner.cand_menu.take());
+            unsafe {
+                let _ = ShowWindow(menu_hwnd, SW_HIDE);
+            }
+            if let Some(act) = action
+                && act.can_forget
+            {
+                let next_ui = state
+                    .dispatcher
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .forget_active_candidate(act.index_in_page);
+                let main_raw = state.hwnd_atomic.load(Ordering::Acquire);
+                if let Some(ui) = next_ui
+                    && main_raw != 0
+                {
+                    apply_ui_state(state, HWND(main_raw as *mut c_void), ui);
+                }
+            }
+            LRESULT(0)
+        }
+        WM_RBUTTONUP => {
+            let state = unsafe { &*ptr };
+            hide_candidate_menu(state);
+            LRESULT(0)
+        }
+        _ => unsafe { DefWindowProcW(menu_hwnd, msg, wparam, lparam) },
     }
 }

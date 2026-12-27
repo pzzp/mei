@@ -3,8 +3,7 @@
 //! paired punctuation state machine, pagination, and commit-ID-bound rollback).
 
 use crate::decoder::{
-    decode, format_segments_text, needs_zh_en_space, Candidate, DecodeResult, DecoderConfig,
-    Lexicon, TraceStep,
+    decode, Candidate, DecodeResult, DecoderConfig, Lexicon, TraceStep,
 };
 use crate::dict::{EnDict, ZhDict};
 use crate::lm::StaticLm;
@@ -119,10 +118,6 @@ impl Engine {
 
     pub fn set_fuzzy(&mut self, flags: FuzzyFlags) {
         self.config.dag.fuzzy = flags;
-    }
-
-    pub fn set_auto_space(&mut self, enabled: bool) {
-        self.config.auto_space_zh_en = enabled;
     }
 
     #[inline]
@@ -455,18 +450,19 @@ impl Session {
     }
 
     /// Text of locked prefix segments so far.
-    pub fn locked_text(&self, auto_space: bool) -> String {
-        let words: Vec<&str> = self
-            .locked_steps
-            .iter()
-            .flat_map(|(segs, _)| segs.iter().map(|s| s.word.as_str()))
-            .collect();
-        format_segments_text(&words, auto_space)
+    pub fn locked_text(&self) -> String {
+        let mut out = String::new();
+        for (segs, _) in &self.locked_steps {
+            for s in segs {
+                out.push_str(&s.word);
+            }
+        }
+        out
     }
 
     /// Preedit string shown inline (locked segments + remaining raw pinyin).
-    pub fn preedit_display(&self, auto_space: bool) -> String {
-        let locked = self.locked_text(auto_space);
+    pub fn preedit_display(&self) -> String {
+        let locked = self.locked_text();
         let rem = self.remaining_input();
         if locked.is_empty() {
             rem.to_string()
@@ -479,8 +475,8 @@ impl Session {
 
     /// Returns a structured preedit view with exact byte and UTF-16 code-unit offsets
     /// (cursor position and active candidate's remaining segment spans).
-    pub fn preedit_view(&self, auto_space: bool) -> PreeditView {
-        let locked = self.locked_text(auto_space);
+    pub fn preedit_view(&self) -> PreeditView {
+        let locked = self.locked_text();
         let rem = self.remaining_input();
         let locked_bytes = locked.len();
         let locked_utf16 = utf16_len(&locked);
@@ -794,7 +790,7 @@ impl Session {
             self.clear();
             Some(committed)
         } else {
-            let committed = self.format_with_locked(&rem, engine.config.auto_space_zh_en);
+            let committed = self.format_with_locked(&rem);
             self.reset_context(engine);
             self.last_was_digit = committed.chars().last().is_some_and(|c| c.is_ascii_digit());
             self.clear();
@@ -808,7 +804,7 @@ impl Session {
         if self.raw_input.is_empty() {
             return None;
         }
-        let committed = self.format_with_locked(self.remaining_input(), engine.config.auto_space_zh_en);
+        let committed = self.format_with_locked(self.remaining_input());
         self.reset_context(engine);
         self.last_was_digit = committed.chars().last().is_some_and(|c| c.is_ascii_digit());
         self.clear();
@@ -873,24 +869,9 @@ impl Session {
         self.last_trace = res.top_trace;
     }
 
-    fn format_with_locked(&self, rem: &str, auto_space: bool) -> String {
-        let mut parts: Vec<&str> = self
-            .locked_steps
-            .iter()
-            .flat_map(|(segs, _)| segs.iter().map(|s| s.word.as_str()))
-            .collect();
-        if !rem.is_empty() {
-            parts.push(rem);
-        }
-        let mut out = format_segments_text(&parts, auto_space);
-        if auto_space
-            && let (Some((prev_w, _)), Some(first)) =
-                (self.last_committed.as_ref(), out.chars().next())
-            && let Some(prev_last) = prev_w.chars().last()
-            && needs_zh_en_space(prev_last, first)
-        {
-            out.insert(0, ' ');
-        }
+    fn format_with_locked(&self, rem: &str) -> String {
+        let mut out = self.locked_text();
+        out.push_str(rem);
         out
     }
 
@@ -900,14 +881,10 @@ impl Session {
         segments: &[LearnedSegment],
         auto_create_compound: bool,
     ) -> String {
-        let auto_space = engine.config.auto_space_zh_en;
         let prev_context = self.last_committed.clone();
         let mut committed_text = String::new();
         let mut segment_ends_chars: Vec<(usize, String, Lang)> = Vec::with_capacity(segments.len());
         let mut segment_ends_utf16: Vec<(usize, String, Lang)> = Vec::with_capacity(segments.len());
-        let mut prev_last: Option<char> = prev_context
-            .as_ref()
-            .and_then(|(w, _)| w.chars().last());
         let mut char_pos = 0usize;
         let mut utf16_pos = 0usize;
 
@@ -915,18 +892,9 @@ impl Session {
             if seg.word.is_empty() {
                 continue;
             }
-            if auto_space
-                && let (Some(prev), Some(next)) = (prev_last, seg.word.chars().next())
-                && needs_zh_en_space(prev, next)
-            {
-                committed_text.push(' ');
-                char_pos += 1;
-                utf16_pos += 1;
-            }
             committed_text.push_str(&seg.word);
             char_pos += seg.word.chars().count();
             utf16_pos += utf16_len(&seg.word);
-            prev_last = seg.word.chars().last();
             segment_ends_chars.push((char_pos, seg.word.clone(), seg.lang));
             segment_ends_utf16.push((utf16_pos, seg.word.clone(), seg.lang));
         }

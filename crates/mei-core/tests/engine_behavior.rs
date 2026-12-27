@@ -2,7 +2,7 @@
 //! correction, fuzzy pinyin, typo repair, mixed ZH-EN code-switching, user memory,
 //! and partial-commit sessions — using only public APIs.
 
-use mei_core::decoder::{format_segments_text, CandidateKind, DecoderConfig};
+use mei_core::decoder::{CandidateKind, DecoderConfig};
 use mei_core::dict::{EnDict, ZhDict};
 use mei_core::format::{
     en_char_to_bit, hash_word, quantize_ln, serialize_image, EnTrieNode, InitialEntry, LmBigram,
@@ -367,18 +367,18 @@ fn make_fixture_engine() -> Engine {
 fn mixed_zh_en_decodes_and_guards_pure_chinese() {
     let engine = make_fixture_engine();
 
-    // Mixed ZH-EN sentence wins cleanly with auto-spacing.
+    // Mixed ZH-EN sentence decodes cleanly without inserting spurious spaces.
     let res = engine.decode_raw("yongrustxieyigeshurufa", None);
-    assert_eq!(res.candidates[0].text, "用 Rust 写一个输入法");
+    assert_eq!(res.candidates[0].text, "用Rust写一个输入法");
 
     // Pure Chinese must NOT be fragmented by short English words ("me", "is", "hi").
     let guard = engine.decode_raw("womeishi", None);
     assert_eq!(guard.candidates[0].text, "我没事");
 
     // Explicit uppercase TitleCase ("Go") + digit/symbol anchored ("win11", "utf-8").
-    assert_eq!(engine.decode_raw("xueGoyuyan", None).candidates[0].text, "学 Go 语言");
-    assert_eq!(engine.decode_raw("shengjidaowin11", None).candidates[0].text, "升级到 win11");
-    assert_eq!(engine.decode_raw("zhichiutf-8bianma", None).candidates[0].text, "支持 UTF-8 编码");
+    assert_eq!(engine.decode_raw("xueGoyuyan", None).candidates[0].text, "学Go语言");
+    assert_eq!(engine.decode_raw("shengjidaowin11", None).candidates[0].text, "升级到win11");
+    assert_eq!(engine.decode_raw("zhichiutf-8bianma", None).candidates[0].text, "支持UTF-8编码");
 }
 
 #[test]
@@ -475,7 +475,7 @@ fn backspace_unlocks_multi_segment_step_and_forget_uses_raw_key() {
     let mut engine = make_fixture_engine();
     let mut session = Session::new(7);
 
-    // Trailing '!' leaves a 3-segment partial sentence ("用 Rust 写", 11/12 bytes) so
+    // Trailing '!' leaves a 3-segment partial sentence ("用Rust写", 11/12 bytes) so
     // selecting it locks a genuine 2+ segment step that Backspace must unlock in one shot.
     for c in "yongrustxie!".chars() {
         session.push_char(c, &engine);
@@ -483,16 +483,16 @@ fn backspace_unlocks_multi_segment_step_and_forget_uses_raw_key() {
     let idx_multi = session
         .candidates()
         .iter()
-        .position(|c| c.text == "用 Rust 写")
+        .position(|c| c.text == "用Rust写")
         .expect("multi-segment partial sentence must exist");
     assert!(session.candidates()[idx_multi].segments.len() >= 2);
     assert!(session.select_global(idx_multi, &mut engine).is_none());
-    assert_eq!(session.locked_text(true), "用 Rust 写");
+    assert_eq!(session.locked_text(), "用Rust写");
     assert_eq!(session.remaining_input(), "!");
 
     session.backspace(&engine);
     assert_eq!(session.remaining_input(), "yongrustxie!");
-    assert_eq!(session.locked_text(true), "");
+    assert_eq!(session.locked_text(), "");
 
     // Multi-segment sentence cannot be tombstoned directly (returns None);
     // single-word candidate CAN be forgotten using its raw key.
@@ -630,14 +630,10 @@ fn atomic_mixed_words_keep_intact_and_dedup_by_text() {
         DecoderConfig::default(),
     );
 
-    // Atomic mixed-script entries never get spaces inserted inside them.
-    assert_eq!(format_segments_text(&["B站"], true), "B站");
-    assert_eq!(format_segments_text(&["U盘"], true), "U盘");
-    assert_eq!(format_segments_text(&["去", "B站", "看"], true), "去 B站看");
-    assert_eq!(format_segments_text(&["买", "U盘"], true), "买 U盘");
+    // Atomic mixed-script entries stay intact with no spaces inserted.
     assert_eq!(engine.decode_raw("bizhan", None).candidates[0].text, "B站");
     assert_eq!(engine.decode_raw("youpan", None).candidates[0].text, "U盘");
-    assert_eq!(engine.decode_raw("qubizhankan", None).candidates[0].text, "去 B站看");
+    assert_eq!(engine.decode_raw("qubizhankan", None).candidates[0].text, "去B站看");
 
     // Candidate dedup by `text` prevents duplicate "实施" (full 6/6 vs partial 4/6 jianpin).
     let res = engine.decode_raw("shishi", None);
@@ -774,7 +770,7 @@ fn select_in_page_bounds_and_commit_raw_pinyin_guard() {
     assert!(engine.memory().en_unigram_count("daachorse") > 0.5);
     assert_eq!(
         engine.decode_raw("yongdaachorse", None).candidates[0].text,
-        "用 daachorse"
+        "用daachorse"
     );
 
     for c in "don't".chars() {
@@ -1099,7 +1095,7 @@ fn symbol_anchored_known_en_token_does_not_swallow_preceding_pinyin() {
         DecoderConfig::default(),
     );
     let res = engine.decode_raw("xieyigec++chengxu", None);
-    assert_eq!(res.candidates[0].text, "写一个 C++ 程序");
+    assert_eq!(res.candidates[0].text, "写一个C++程序");
     assert!(
         !res.candidates
             .iter()
@@ -1235,29 +1231,28 @@ fn backspace_after_commit_undoes_learning_and_aligns_context() {
         "restored prior context must feed bigram '中国->银行'"
     );
 
-    // 3. Partial deletion of a multi-segment commit ("用 Rust 写", 8 chars):
-    //    deleting "写" + space (2 chars) rolls back the commit AND keeps "Rust" as context.
+    // 3. Partial deletion of a multi-segment commit ("用Rust写", 6 chars):
+    //    deleting "写" (1 char) rolls back the commit AND keeps "Rust" as context.
     session.reset_context(&mut engine);
     for c in "yongrustxie".chars() {
         session.push_char(c, &engine);
     }
-    assert_eq!(session.select_highlighted(&mut engine).as_deref(), Some("用 Rust 写"));
+    assert_eq!(session.select_highlighted(&mut engine).as_deref(), Some("用Rust写"));
     assert!(engine.memory().bigram_count_for("Rust", "写") > 0.5);
 
     assert_eq!(
         session.on_committed_backspace(1, &mut engine).as_deref(),
-        Some("用 Rust 写")
+        Some("用Rust写")
     );
     assert_eq!(engine.memory().bigram_count_for("Rust", "写"), 0.0);
-    assert_eq!(session.on_committed_backspace(1, &mut engine), None); // space after "Rust" deleted -> aligned to "Rust"
 
     for c in "shurufa".chars() {
         session.push_char(c, &engine);
     }
     assert_eq!(
         session.select_highlighted(&mut engine).as_deref(),
-        Some(" 输入法"),
-        "aligned 'Rust' context must emit leading ZH-EN auto-space before '输入法'"
+        Some("输入法"),
+        "aligned 'Rust' context commits '输入法' cleanly without inserting spaces"
     );
     assert!(
         engine.memory().bigram_count_for("Rust", "输入法") > 0.5,
@@ -1484,13 +1479,12 @@ fn multi_session_isolation_commit_id_guard_and_focus_lost_flush() {
 }
 
 #[test]
-fn cross_commit_auto_space_aligns_char_and_utf16_backspace_context() {
+fn cross_commit_zh_en_and_utf16_backspace_restores_context() {
     let mut engine = make_fixture_engine();
     let mut session = Session::new(7);
 
-    // 1. Cross-commit ZH -> EN inserts leading space inside Session::record_commit,
-    //    so deleting "Rust" (4 chars) leaves the leading space, and deleting that 5th char
-    //    restores prior "用" context cleanly.
+    // 1. Cross-commit ZH -> EN commits verbatim without inserting a leading space,
+    //    and deleting "Rust" (4 chars) restores prior "用" context cleanly.
     for c in "yong".chars() {
         session.push_char(c, &engine);
     }
@@ -1499,18 +1493,16 @@ fn cross_commit_auto_space_aligns_char_and_utf16_backspace_context() {
     for c in "rust".chars() {
         session.push_char(c, &engine);
     }
-    assert_eq!(session.select_highlighted(&mut engine).as_deref(), Some(" Rust"));
+    assert_eq!(session.select_highlighted(&mut engine).as_deref(), Some("Rust"));
     assert!(engine.memory().bigram_count_for("用", "Rust") > 0.5);
 
     assert_eq!(
         session.on_committed_backspace(1, &mut engine).as_deref(),
-        Some(" Rust")
+        Some("Rust")
     );
     assert_eq!(engine.memory().bigram_count_for("用", "Rust"), 0.0);
-    // Delete remaining "Rus" (3 chars) -> leading space still present (1 char left).
+    // Delete remaining "Rus" (3 chars) -> exact boundary restores "用" context.
     assert_eq!(session.on_committed_backspace(3, &mut engine), None);
-    // Delete leading space (1 char) -> exact boundary restores "用" context.
-    assert_eq!(session.on_committed_backspace(1, &mut engine), None);
 
     for c in "shurufa".chars() {
         session.push_char(c, &engine);
@@ -1518,7 +1510,7 @@ fn cross_commit_auto_space_aligns_char_and_utf16_backspace_context() {
     assert_eq!(session.select_highlighted(&mut engine).as_deref(), Some("输入法"));
     assert!(
         engine.memory().bigram_count_for("用", "输入法") > 0.5,
-        "deleting leading cross-commit space must restore prior '用' context"
+        "deleting full EN commit must restore prior '用' context"
     );
 
     // 2. UTF-16 backspace aligns accurately across non-BMP surrogate pairs (2 UTF-16 code units).
@@ -1579,7 +1571,7 @@ fn partial_lock_commit_raw_preserves_locked_zh_and_guards_apostrophe_pinyin() {
     assert!(session.select_global(idx_yong, &mut engine).is_none());
     assert_eq!(session.remaining_input(), "daachorse");
 
-    assert_eq!(session.commit_raw(&mut engine).as_deref(), Some("用 daachorse"));
+    assert_eq!(session.commit_raw(&mut engine).as_deref(), Some("用daachorse"));
     assert!(engine.memory().en_unigram_count("daachorse") > 0.5);
     assert_eq!(engine.memory().en_unigram_count("yongdaachorse"), 0.0);
     assert!(engine.memory().bigram_count_for("用", "daachorse") > 0.5);
@@ -1591,7 +1583,7 @@ fn partial_lock_commit_raw_preserves_locked_zh_and_guards_apostrophe_pinyin() {
     }
     let idx_yong2 = session.candidates().iter().position(|c| c.text == "用").unwrap();
     assert!(session.select_global(idx_yong2, &mut engine).is_none());
-    assert_eq!(session.commit_raw(&mut engine).as_deref(), Some("用 shurufa"));
+    assert_eq!(session.commit_raw(&mut engine).as_deref(), Some("用shurufa"));
     assert_eq!(engine.memory().en_unigram_count("shurufa"), 0.0);
     assert_eq!(engine.memory().en_unigram_count("yongshurufa"), 0.0);
 
@@ -1603,7 +1595,7 @@ fn partial_lock_commit_raw_preserves_locked_zh_and_guards_apostrophe_pinyin() {
     assert!(session.select_global(idx_yong3, &mut engine).is_none());
     assert_eq!(
         session.commit_raw_without_learning(&mut engine).as_deref(),
-        Some("用 tokio")
+        Some("用tokio")
     );
     assert_eq!(engine.memory().en_unigram_count("tokio"), 0.0);
 
@@ -1676,7 +1668,7 @@ fn preedit_mid_edit_cursor_and_utf16_view_spans() {
     for c in "yongrustxie".chars() {
         session.push_char(c, &engine);
     }
-    let view_multi = session.preedit_view(true);
+    let view_multi = session.preedit_view();
     assert_eq!(view_multi.text, "yongrustxie");
     assert_eq!(view_multi.locked_bytes, 0);
     assert_eq!(view_multi.locked_utf16, 0);
@@ -1694,7 +1686,7 @@ fn preedit_mid_edit_cursor_and_utf16_view_spans() {
     assert!(session.select_global(idx_zg, &mut engine).is_none());
     session.move_cursor(-3); // "ren|min"
 
-    let view = session.preedit_view(true);
+    let view = session.preedit_view();
     assert_eq!(view.text, "中国 renmin");
     assert_eq!(view.locked_bytes, 6);
     assert_eq!(view.locked_utf16, 2);
@@ -1932,4 +1924,54 @@ fn half_typed_pinyin_enter_does_not_pollute_en_memory_and_shurf_matches_shurufa(
     assert_eq!(session.forget_in_page(idx, &mut engine).as_deref(), Some("tokio"));
     assert_eq!(engine.memory().en_unigram_count("tokio"), 0.0);
     assert!(engine.memory().is_tombstoned("tokio"));
+}
+
+#[test]
+fn user_memory_boost_on_top1_never_evicts_close_short_secondary_sentence() {
+    let zh = build_test_zh_dict(&[
+        ("可以", "ke yi", -6.4),
+        ("对", "dui", -6.0),
+        ("的", "de", -6.05),
+        ("孔颖达", "kong ying da", -14.5),
+    ]);
+    let lm = build_test_lm(
+        &[
+            ("<unk>", -14.4, 0.0),
+            ("可以", -6.4, -0.3),
+            ("对", -6.0, -0.3),
+            ("的", -6.05, -0.3),
+            ("孔颖达", -14.5, -0.3),
+        ],
+        &[("可以", "对", -5.98), ("可以", "的", -6.01)],
+    );
+    let mut engine = Engine::new(
+        zh,
+        None,
+        Some(lm),
+        UserMemory::in_memory(MemoryConfig::default()),
+        DecoderConfig::default(),
+    );
+
+    // Commit "可以对" 3 times so UserMemory gives it a strong >3.5 nat boost over "可以的".
+    let mut session = Session::new(7);
+    for _ in 0..3 {
+        for c in "kyd".chars() {
+            session.push_char(c, &engine);
+        }
+        assert_eq!(session.select_highlighted(&mut engine).as_deref(), Some("可以对"));
+        session.reset_context(&mut engine);
+    }
+
+    // Even with "可以对" heavily boosted in UserMemory, close static alternative "可以的"
+    // must still be surfaced right after it (never pruned by the static 2.2 gap check).
+    let texts: Vec<String> = engine
+        .decode_raw("kyd", None)
+        .candidates
+        .into_iter()
+        .map(|c| c.text)
+        .collect();
+    assert!(
+        texts.iter().take(3).any(|t| t == "可以的"),
+        "expected 可以的 near top of kyd candidates after 可以对 boost, got {texts:?}"
+    );
 }

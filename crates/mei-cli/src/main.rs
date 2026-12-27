@@ -122,8 +122,6 @@ enum Commands {
         ext_dicts: Vec<PathBuf>,
         #[arg(long, value_enum, default_value_t = FuzzyArg::None)]
         fuzzy: FuzzyArg,
-        #[arg(long)]
-        no_auto_space: bool,
     },
 }
 
@@ -170,11 +168,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             prev,
             ext_dicts,
             fuzzy,
-            no_auto_space,
         } => {
             let mut engine = load_engine(&data_dir, wal.as_deref(), &ext_dicts)?;
             engine.set_fuzzy(fuzzy.into());
-            engine.set_auto_space(!no_auto_space);
             engine.config.include_trace = true;
             eval::print_trace(&engine, &input, prev.as_deref());
             Ok(())

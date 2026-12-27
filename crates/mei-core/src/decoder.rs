@@ -34,8 +34,6 @@ pub struct DecoderConfig {
     pub node_posting_limit: usize,
     /// Maximum supplemental candidates fetched for `start == 0` exact lookup pagination.
     pub pagination_posting_limit: usize,
-    /// Whether to insert a space at `CJK <-> ASCII alphanumeric` boundaries on display/commit.
-    pub auto_space_zh_en: bool,
     /// Whether to populate `DecodeResult::top_trace` (disable on hot production paths).
     pub include_trace: bool,
 }
@@ -54,7 +52,6 @@ impl Default for DecoderConfig {
             jianpin_shortcut_penalty: -2.8,
             node_posting_limit: 8,
             pagination_posting_limit: 80,
-            auto_space_zh_en: true,
             include_trace: false,
         }
     }
@@ -84,7 +81,7 @@ pub struct WordEdge {
 /// A decoded candidate ready for display and selection.
 #[derive(Debug, Clone)]
 pub struct Candidate {
-    /// Display & commit text (with optional ZH-EN auto-spacing applied).
+    /// Display & commit text (concatenated directly from `segments`).
     pub text: String,
     /// Byte offset in the current remaining input consumed by selecting this candidate.
     pub consumed_bytes: usize,
@@ -139,49 +136,6 @@ pub struct Lexicon<'a> {
     pub ext_zhs: &'a [ZhDict],
     pub en: Option<&'a EnDict>,
     pub lm: Option<&'a StaticLm>,
-}
-
-#[inline]
-pub fn is_cjk(c: char) -> bool {
-    ('\u{4E00}'..='\u{9FFF}').contains(&c)
-}
-
-/// Single authoritative boundary rule for ZH <-> EN automatic spacing.
-#[inline]
-pub fn needs_zh_en_space(prev: char, next: char) -> bool {
-    (is_cjk(prev) && next.is_ascii_alphanumeric())
-        || (prev.is_ascii_alphanumeric() && is_cjk(next))
-        || (matches!(prev, '+' | '#') && is_cjk(next))
-}
-
-/// Joins segment texts, inserting a single space only at adjacent non-empty segment
-/// boundaries that satisfy `needs_zh_en_space` when `auto_space_zh_en` is enabled.
-/// Atomic mixed-script lexicon entries (e.g. `B站`, `U盘`, `T恤`, `Go语言`) stay intact.
-pub fn format_segments_text<S: AsRef<str>>(segments: &[S], auto_space_zh_en: bool) -> String {
-    let total_len: usize = segments.iter().map(|s| s.as_ref().len()).sum();
-    if !auto_space_zh_en {
-        let mut raw = String::with_capacity(total_len);
-        for s in segments {
-            raw.push_str(s.as_ref());
-        }
-        return raw;
-    }
-    let mut out = String::with_capacity(total_len + 4);
-    let mut prev_last: Option<char> = None;
-    for seg in segments {
-        let s = seg.as_ref();
-        if s.is_empty() {
-            continue;
-        }
-        if let (Some(prev), Some(next)) = (prev_last, s.chars().next())
-            && needs_zh_en_space(prev, next)
-        {
-            out.push(' ');
-        }
-        out.push_str(s);
-        prev_last = s.chars().last();
-    }
-    out
 }
 
 /// Decodes `input` given optional `prev_context` (from a prior partial commit or sentence)
@@ -1754,8 +1708,9 @@ fn solve_nbest(
     let mut seen_texts: HashSet<String> = HashSet::new();
     let mut expansions = 0usize;
 
+    let extract_limit = cfg.nbest_sentences.saturating_add(4);
     while let Some(node) = heap.pop() {
-        if paths.len() >= cfg.nbest_sentences || expansions >= 256 {
+        if paths.len() >= extract_limit || expansions >= 256 {
             break;
         }
         expansions += 1;
@@ -2055,12 +2010,11 @@ fn mix_candidates(
     let score_single_edge = |e: &WordEdge| -> f32 { eval_single_edge(e).total };
 
     let build_path_candidate = |path: &DecodedPath| -> Candidate {
-        let texts: Vec<&str> = path
-            .edge_indices
-            .iter()
-            .map(|&i| edges[i].text.as_str())
-            .collect();
-        let text = format_segments_text(&texts, cfg.auto_space_zh_en);
+        let total_len: usize = path.edge_indices.iter().map(|&i| edges[i].text.len()).sum();
+        let mut text = String::with_capacity(total_len);
+        for &i in &path.edge_indices {
+            text.push_str(&edges[i].text);
+        }
         let consumed = path.edge_indices.last().map(|&i| edges[i].end).unwrap_or(0);
         let last_lang = path
             .edge_indices
@@ -2109,34 +2063,69 @@ fn mix_candidates(
             }
         };
 
-        let best_sentence_score = nbest.first().map(|p| p.score).unwrap_or(f32::NEG_INFINITY);
+        let path_static_score = |path: &DecodedPath| -> f32 {
+            let mut ctx = init_ctx;
+            let mut total = 0.0f32;
+            for &ei in &path.edge_indices {
+                let e = &edges[ei];
+                let (step, next_bg_id) =
+                    eval_step_scores(&ctx, has_user_bigrams, e, lex.lm, memory, cfg);
+                total += step.total - step.user_unigram - step.user_bigram;
+                ctx = PrevContext::from_word(
+                    &e.text,
+                    e.lm_id,
+                    next_bg_id,
+                    Some(e.lang),
+                    e.explicit_en_case,
+                    lex.lm,
+                );
+            }
+            total
+        };
+
         let target_pos = suffix_h.len().saturating_sub(1);
 
-        // 1 & 2. Always keep top-1 full-span sentence; keep a secondary multi-word
-        //        sentence only when it is close to top-1 (`<= 2.2`) AND short (`<= 3`
-        //        total chars, e.g. `是的`/`她的`/`好得`). Long (`>= 4` chars) inputs
-        //        keep 1 optimal full sentence followed by clean prefixes.
+        // 1 & 2. Always keep top-1 full-span path; keep secondary multi-word sentences
+        //        (up to `cfg.nbest_sentences` total multi-word sentences) only when they
+        //        are short (`<= 3` total chars, e.g. `是的`/`她的`/`可以的`) AND close to
+        //        the best static LM path (`<= 2.2`, immune to UserMemory boost on top-1).
+        //        Long (`>= 4` chars) inputs keep 1 optimal full sentence followed by prefixes.
         let mut top_full: Vec<(Candidate, TopOrigin)> = Vec::with_capacity(32);
         let mut best_exact_full_score = f32::NEG_INFINITY;
+        let mut best_static_score = f32::NEG_INFINITY;
+        let mut kept_multi_word = 0usize;
         for (rank, path) in nbest.iter().enumerate() {
-            if rank > 0 {
-                if best_sentence_score - path.score > 2.2 {
-                    break;
+            let is_multi = path.edge_indices.len() >= 2;
+            let p_static = path_static_score(path);
+            if rank == 0 {
+                best_static_score = p_static;
+            } else {
+                if !is_multi {
+                    // Single-edge full-span matches are already added below; don't let them
+                    // consume secondary multi-word sentence slots.
+                    continue;
                 }
-                if path.edge_indices.len() >= 2 {
-                    let total_chars: usize = path
-                        .edge_indices
-                        .iter()
-                        .map(|&i| edges[i].char_count as usize)
-                        .sum();
-                    if total_chars > 3 {
-                        continue;
-                    }
+                if kept_multi_word >= cfg.nbest_sentences {
+                    continue;
+                }
+                if best_static_score - p_static > 2.2 {
+                    continue;
+                }
+                let total_chars: usize = path
+                    .edge_indices
+                    .iter()
+                    .map(|&i| edges[i].char_count as usize)
+                    .sum();
+                if total_chars > 3 {
+                    continue;
                 }
             }
+            best_static_score = best_static_score.max(p_static);
+            if is_multi {
+                kept_multi_word += 1;
+            }
             if target_pos == eff_len
-                && (path.edge_indices.len() > 1
-                    || !edges[path.edge_indices[0]].is_prefix_completion)
+                && (is_multi || !edges[path.edge_indices[0]].is_prefix_completion)
             {
                 best_exact_full_score = best_exact_full_score.max(path.score);
             }
@@ -2841,7 +2830,7 @@ mod tests {
 
         // Uppercase known English words (`Rust`, `Go`) must not swallow following lowercase pinyin.
         let r = decode("yongRustxieyigeshurufa", None, &lex, &mem, &cfg);
-        assert_eq!(r.candidates[0].text, "用 Rust 写一个输入法");
+        assert_eq!(r.candidates[0].text, "用Rust写一个输入法");
         assert_eq!(
             r.candidates[0].segment_spans,
             vec![(0, 4), (4, 8), (8, 11), (11, 15), (15, 22)]
@@ -2849,7 +2838,7 @@ mod tests {
         assert_eq!(r.candidates[0].segments.len(), r.candidates[0].segment_spans.len());
 
         let g = decode("xueGoyuyan", None, &lex, &mem, &cfg);
-        assert_eq!(g.candidates[0].text, "学 Go 语言");
+        assert_eq!(g.candidates[0].text, "学Go语言");
         assert_eq!(g.candidates[0].segment_spans, vec![(0, 3), (3, 5), (5, 10)]);
 
         // Tech tokens and acronyms remain intact.

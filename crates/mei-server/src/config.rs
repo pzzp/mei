@@ -50,7 +50,6 @@ pub struct ServerConfig {
     pub page_keys: PageKeys,
     pub page_size: usize,
     pub fuzzy: FuzzyFlags,
-    pub auto_space: bool,
     pub full_width_punct: bool,
 }
 
@@ -60,7 +59,6 @@ impl Default for ServerConfig {
             page_keys: PageKeys::CommaPeriod,
             page_size: 7,
             fuzzy: FuzzyFlags::NONE,
-            auto_space: true,
             full_width_punct: true,
         }
     }
@@ -103,11 +101,6 @@ impl ServerConfig {
                     "all" => cfg.fuzzy = FuzzyFlags::ALL,
                     _ => {}
                 },
-                "auto_space" => {
-                    if let Ok(b) = val.parse::<bool>() {
-                        cfg.auto_space = b;
-                    }
-                }
                 "full_width_punct" => {
                     if let Ok(b) = val.parse::<bool>() {
                         cfg.full_width_punct = b;
@@ -135,14 +128,11 @@ impl ServerConfig {
              page_size = {}\n\
              # 模糊音: none / common / all\n\
              fuzzy = {}\n\
-             # 中英自动空格: true / false\n\
-             auto_space = {}\n\
              # 中文全角标点: true / false\n\
              full_width_punct = {}\n",
             self.page_keys.as_str(),
             self.page_size.clamp(5, 9),
             fuzzy,
-            self.auto_space,
             self.full_width_punct,
         )
     }
@@ -192,14 +182,12 @@ mod tests {
         assert_eq!(def.page_keys, PageKeys::CommaPeriod);
         assert_eq!(def.page_size, 7);
         assert_eq!(def.fuzzy, FuzzyFlags::NONE);
-        assert!(def.auto_space);
         assert!(def.full_width_punct);
 
         let custom = ServerConfig {
             page_keys: PageKeys::Both,
             page_size: 9,
             fuzzy: FuzzyFlags::COMMON,
-            auto_space: false,
             full_width_punct: false,
         };
         let parsed = ServerConfig::parse_str(&custom.to_toml_string());

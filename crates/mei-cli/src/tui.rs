@@ -154,16 +154,6 @@ impl TuiApp {
                 );
                 return;
             }
-            KeyCode::F(5) => {
-                let next = !engine.config.auto_space_zh_en;
-                engine.set_auto_space(next);
-                self.session.redecode(engine);
-                self.status_toast = format!(
-                    "中英自动空格：{}",
-                    if next { "开启" } else { "关闭" }
-                );
-                return;
-            }
             _ => {}
         }
 
@@ -485,7 +475,7 @@ fn draw_ui(f: &mut ratatui::Frame<'_>, app: &TuiApp, engine: &Engine) {
     }
     let last_line = doc_lines.last_mut().unwrap();
     if app.session.is_composing() {
-        let preedit = app.session.preedit_display(engine.config.auto_space_zh_en);
+        let preedit = app.session.preedit_display();
         last_line.spans.push(Span::styled(
             format!(" {preedit}"),
             Style::default()
@@ -519,7 +509,7 @@ fn draw_ui(f: &mut ratatui::Frame<'_>, app: &TuiApp, engine: &Engine) {
 
     // 2. Candidate Bar with horizontal viewport tracking around highlighted item.
     let preedit_line = if app.session.is_composing() {
-        let locked = app.session.locked_text(engine.config.auto_space_zh_en);
+        let locked = app.session.locked_text();
         let rem = app.session.remaining_input();
         let consumed = app.session.raw_input().len() - rem.len();
         let cursor_in_rem = app.session.cursor().saturating_sub(consumed).min(rem.len());
@@ -635,11 +625,10 @@ fn draw_ui(f: &mut ratatui::Frame<'_>, app: &TuiApp, engine: &Engine) {
             ),
             Span::styled(
                 format!(
-                    "  |  词图边数: {}  |  模糊音: {}  |  手误容错: {}  |  中英空格: {}  |  2-gram记忆: {}",
+                    "  |  词图边数: {}  |  模糊音: {}  |  手误容错: {}  |  2-gram记忆: {}",
                     app.session.last_lattice_edges(),
                     fuzzy_str,
                     if engine.config.dag.enable_typo_repair { "开" } else { "关" },
-                    if engine.config.auto_space_zh_en { "开" } else { "关" },
                     engine.memory().bigram_count(),
                 ),
                 Style::default().fg(Color::Gray),
@@ -688,7 +677,7 @@ fn draw_ui(f: &mut ratatui::Frame<'_>, app: &TuiApp, engine: &Engine) {
 
     // 4. Footer Keybindings Help.
     let help = Paragraph::new(Line::from(Span::styled(
-        " Space/1-7 选词 | Enter 原文 | ←→ 高亮 | Ctrl+←→/Home/End 光标 | -/=/PgUp/PgDn 翻页 | Del/Ctrl+D 忘词 | F1 中英 | F2 遥测 | F3 模糊音 | F4 纠错 | F5 空格 | Ctrl+L 清屏 | Ctrl+Q 退出 ",
+        " Space/1-7 选词 | Enter 原文 | ←→ 高亮 | Ctrl+←→/Home/End 光标 | -/=/PgUp/PgDn 翻页 | Del/Ctrl+D 忘词 | F1 中英 | F2 遥测 | F3 模糊音 | F4 纠错 | Ctrl+L 清屏 | Ctrl+Q 退出 ",
         Style::default().fg(Color::DarkGray),
     )))
     .block(Block::default().borders(Borders::ALL));
@@ -771,7 +760,7 @@ mod tests {
         let mut app = TuiApp::new();
 
         type_chars(&mut app, &mut engine, "zhichiutf-16bianma ");
-        assert_eq!(app.document, "支持 utf-16 编码");
+        assert_eq!(app.document, "支持utf-16编码");
 
         app.handle_key(KeyEvent::new(KeyCode::Char('l'), KeyModifiers::CONTROL), &mut engine);
         type_chars(&mut app, &mut engine, "x86_64");
@@ -786,7 +775,7 @@ mod tests {
         app.handle_key(KeyEvent::new(KeyCode::Char('l'), KeyModifiers::CONTROL), &mut engine);
         type_chars(&mut app, &mut engine, "c++ ");
         type_chars(&mut app, &mut engine, "chengxu ");
-        assert_eq!(app.document, "C++ 程序");
+        assert_eq!(app.document, "C++程序");
 
         // Out-of-bounds digit keys (beyond candidate count or 8/9/0) must NOT pollute pinyin.
         app.handle_key(KeyEvent::new(KeyCode::Char('l'), KeyModifiers::CONTROL), &mut engine);
