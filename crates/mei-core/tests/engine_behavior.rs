@@ -1320,3 +1320,73 @@ fn frequent_function_char_memory_does_not_hijack_multichar_words() {
     let yaode = engine.decode_raw("yaode", None);
     assert_eq!(yaode.candidates[0].text, "要得");
 }
+
+#[test]
+fn low_prob_long_sentence_truncates_secondary_and_ranks_valid_prefixes() {
+    // Low-probability 4-word sentence `zhijiedazitiyanshurufa`:
+    // - #1 stays the best full conversion ("直接打字体验输入法"),
+    // - low-prob #2 full sentence ("直接大字体验输入法") is NOT emitted,
+    // - clean prefix "直接" surfaces right at #2 (ahead of dead-end "之际" leaving "e..."
+    //   and never emitting mid-syllable jianpin slices like "直接档" splitting `da`).
+    let zh = build_test_zh_dict_with_flags(
+        &[
+            ("直接", "zhi jie", -8.29),
+            ("之际", "zhi ji", -10.75),
+            ("直接档", "zhi jie dang", -14.0),
+            ("鹅", "e", -9.5),
+            ("打字", "da zi", -13.61),
+            ("大字", "da zi", -14.27),
+            ("体验", "ti yan", -9.43),
+            ("输入法", "shu ru fa", -12.54),
+            ("直", "zhi", -7.5),
+            ("接", "jie", -7.8),
+        ],
+        FLAG_LM_CALIBRATED,
+    );
+    let lm = build_test_lm(
+        &[
+            ("<unk>", -14.44, 0.0),
+            ("直接", -8.29, 0.0),
+            ("之际", -10.75, 0.0),
+            ("直接档", -14.0, 0.0),
+            ("鹅", -9.5, 0.0),
+            ("打字", -13.61, 0.0),
+            ("大字", -14.27, 0.0),
+            ("体验", -9.43, 0.0),
+            ("输入法", -12.54, 0.0),
+            ("直", -7.5, 0.0),
+            ("接", -7.8, 0.0),
+        ],
+        &[],
+    );
+    let engine = Engine::new(
+        zh,
+        None,
+        Some(lm),
+        UserMemory::in_memory(MemoryConfig::default()),
+        DecoderConfig::default(),
+    );
+
+    let res = engine.decode_raw("zhijiedazitiyanshurufa", None);
+    assert_eq!(res.candidates[0].text, "直接打字体验输入法");
+    assert_eq!(
+        res.candidates[1].text, "直接",
+        "rank 2 must truncate to clean prefix instead of a low-prob full sentence: {:?}",
+        res.candidates.iter().take(5).map(|c| &c.text).collect::<Vec<_>>()
+    );
+    assert!(
+        !res.candidates.iter().any(|c| c.text == "直接大字体验输入法"),
+        "low-prob secondary full sentence must be truncated"
+    );
+    assert!(
+        !res.candidates.iter().any(|c| c.text == "直接档"),
+        "mid-syllable jianpin slicing `da` must not appear"
+    );
+    let idx_zhijie = res.candidates.iter().position(|c| c.text == "直接").unwrap();
+    if let Some(idx_zhiji) = res.candidates.iter().position(|c| c.text == "之际") {
+        assert!(
+            idx_zhijie < idx_zhiji,
+            "valid continuation prefix '直接' must outrank dead-end split '之际'"
+        );
+    }
+}

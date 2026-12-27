@@ -1904,6 +1904,65 @@ fn collect_exact_zh_edges(
     edges
 }
 
+/// Computes exact unigram-level backward suffix best scores `h[pos]` from every
+/// reachable byte position `pos` to `target_pos` over the built lattice edges.
+///
+/// Used to rank partial prefixes (`0..end`) in the same full-input probability space
+/// (`prefix_score + h[end]`), naturally demoting dead-end syllable splits (e.g.
+/// `zhiji | edazi...` or `woxi | huanzhe...`) without ad-hoc heuristics.
+fn compute_backward_suffix_scores(
+    bytes: &[u8],
+    target_pos: usize,
+    edges: &[WordEdge],
+    lex: &Lexicon<'_>,
+    memory: &UserMemory,
+    cfg: &DecoderConfig,
+) -> Vec<f32> {
+    let mut h = vec![f32::NEG_INFINITY; target_pos + 1];
+    h[target_pos] = 0.0;
+    if target_pos == 0 {
+        return h;
+    }
+
+    let mut by_start: Vec<Vec<usize>> = vec![Vec::new(); target_pos + 1];
+    for (idx, e) in edges.iter().enumerate() {
+        if e.start < target_pos && e.end <= target_pos {
+            by_start[e.start].push(idx);
+        }
+    }
+
+    let empty_ctx = PrevContext::from_opt(None, lex.lm);
+    for pos in (0..target_pos).rev() {
+        if bytes[pos] == b'\'' {
+            h[pos] = h[pos + 1];
+            continue;
+        }
+        let mut best = f32::NEG_INFINITY;
+        for &ei in &by_start[pos] {
+            let e = &edges[ei];
+            let tail = h[e.end];
+            if tail.is_finite() {
+                let cand =
+                    eval_step_scores(&empty_ctx, false, e, lex.lm, memory, cfg).0.total + tail;
+                if cand > best {
+                    best = cand;
+                }
+            }
+        }
+        h[pos] = best;
+    }
+    h
+}
+
+#[inline]
+fn edge_units(e: &WordEdge) -> usize {
+    if e.lang == Lang::En {
+        2
+    } else {
+        e.char_count as usize
+    }
+}
+
 /// Mixes N-Best sentences, full-span exact words (with full pagination beyond
 /// `node_posting_limit`), start-anchored prefix words, full-pagination single
 /// characters, and raw ASCII using the same unified scoring model.
@@ -1980,16 +2039,76 @@ fn mix_candidates(
         };
 
         let best_sentence_score = nbest.first().map(|p| p.score).unwrap_or(f32::NEG_INFINITY);
+        let target_pos = nbest
+            .first()
+            .and_then(|p| p.edge_indices.last())
+            .map_or(0, |&i| edges[i].end);
 
-        // 1 & 2. Keep at most `nbest_sentences` (default 2) high-confidence full-span A*
-        //        paths (dropping clearly inferior alternatives > 2.2 ln worse than top-1 so
-        //        they never crowd out word/prefix candidates), and rank them together with
-        //        full-span single edges and exact multi-syllable (1..=4) homophone supplements
-        //        in the same unified score space.
+        // Capture longest cohesive multi-word prefix (2..k segments, <= 4 units, stopping
+        // before any weak transition `< -7.5`) from `nbest[0]` before `top_trace` can be
+        // replaced by a supplemental full-span word.
+        let cohesive_prefix: Option<Candidate> = nbest.first().and_then(|path| {
+            if path.edge_indices.len() < 3 || top_trace.len() != path.edge_indices.len() {
+                return None;
+            }
+            let mut units = edge_units(&edges[path.edge_indices[0]]);
+            let mut score = top_trace[0].step_total;
+            let mut prefix_len = 1usize;
+            for m in 1..path.edge_indices.len() - 1 {
+                let next_units = units + edge_units(&edges[path.edge_indices[m]]);
+                if next_units > 4 || top_trace[m].step_total < -7.5 {
+                    break;
+                }
+                units = next_units;
+                score += top_trace[m].step_total;
+                prefix_len = m + 1;
+            }
+            if prefix_len < 2 {
+                return None;
+            }
+            let slice = &path.edge_indices[..prefix_len];
+            let texts: Vec<&str> = slice.iter().map(|&i| edges[i].text.as_str()).collect();
+            let consumed = edges[*slice.last().unwrap()].end;
+            let last_lang = edges[*slice.last().unwrap()].lang;
+            let segments = slice
+                .iter()
+                .map(|&i| LearnedSegment {
+                    word: edges[i].text.clone(),
+                    lang: edges[i].lang,
+                    syllables: edges[i].syllables.clone(),
+                })
+                .collect();
+            Some(Candidate {
+                text: format_segments_text(&texts, cfg.auto_space_zh_en),
+                consumed_bytes: consumed,
+                segments,
+                last_lang,
+                score,
+                kind: CandidateKind::PrefixWord,
+            })
+        });
+
+        // 1 & 2. Always keep top-1 full-span sentence; only keep a 2nd multi-word full
+        //        sentence when it is both close to top-1 (`<= 2.2`) AND has high absolute
+        //        per-unit probability (`>= -4.2 / unit`, or short `<= 3` units). Low-prob
+        //        long alternatives (e.g. `直接大字体验输入法`) are truncated so clean
+        //        prefix candidates surface immediately for incremental word selection.
         let mut top_full: Vec<Candidate> = Vec::with_capacity(32);
         for (rank, path) in nbest.iter().enumerate() {
-            if rank > 0 && best_sentence_score - path.score > 2.2 {
-                break;
+            if rank > 0 {
+                if best_sentence_score - path.score > 2.2 {
+                    break;
+                }
+                if path.edge_indices.len() >= 2 {
+                    let units: usize = path
+                        .edge_indices
+                        .iter()
+                        .map(|&i| edge_units(&edges[i]))
+                        .sum();
+                    if units > 3 && path.score / (units as f32) < -4.2 {
+                        continue;
+                    }
+                }
             }
             top_full.push(build_path_candidate(path));
         }
@@ -2042,50 +2161,65 @@ fn mix_candidates(
             push_cand(c);
         }
 
-        // 4. Start-anchored prefix multi-char words (`start == 0 && end < eff_len`).
-        let mut prefix_words: Vec<(&WordEdge, f32)> = edges
-            .iter()
-            .filter(|e| e.start == 0 && e.end < eff_len && e.char_count > 1)
-            .map(|e| (e, score_single_edge(e)))
-            .collect();
-        prefix_words.sort_by(|a, b| {
-            let ka = a.0.end as f32 * 1.4 + a.1;
-            let kb = b.0.end as f32 * 1.4 + b.1;
-            kb.total_cmp(&ka)
-        });
-        for (e, score) in prefix_words.into_iter().take(12) {
-            push_cand(candidate_from_edge(e, false, score));
-        }
+        // 4. Unified partial prefixes (`consumed < eff_len`): cohesive multi-word prefix
+        //    (when top-1 starts with a tight phrase like `我喜欢` / `苍茫的`), start-anchored
+        //    lattice words/chars, and full pagination postings for the longest exact first
+        //    syllable — all ranked in one full-input probability space `score + h[end]`.
+        if target_pos > 0 {
+            let h = compute_backward_suffix_scores(
+                eff_input.as_bytes(),
+                target_pos,
+                edges,
+                lex,
+                memory,
+                cfg,
+            );
+            let mut prefixes: Vec<(f32, Candidate)> = Vec::with_capacity(96);
 
-        // 5. Start-anchored single characters + supplemental pagination postings for the
-        //    longest exact first syllable at `start == 0` (scored identically via `eval_step_scores`).
-        let mut single_cands: Vec<Candidate> = edges
-            .iter()
-            .filter(|e| e.start == 0 && e.lang == Lang::Zh && e.char_count == 1)
-            .map(|e| candidate_from_edge(e, e.end == eff_len, score_single_edge(e)))
-            .collect();
+            if let Some(cp) = cohesive_prefix
+                && cp.consumed_bytes <= target_pos
+                && cp.consumed_bytes < eff_len
+                && h[cp.consumed_bytes].is_finite()
+            {
+                let rank = cp.score + h[cp.consumed_bytes];
+                prefixes.push((rank, cp));
+            }
 
-        if let Some(first_edge) = dag.edges_from[0]
-            .iter()
-            .filter(|e| e.kind == EdgeKind::Exact)
-            .max_by_key(|e| e.end)
-        {
-            let span = first_edge.end as usize;
-            if span < eff_len {
-                let syls = [first_edge.range.lo];
-                for e in collect_exact_zh_edges(0, span, &syls, lex, memory, cfg) {
-                    let score = score_single_edge(&e);
-                    single_cands.push(candidate_from_edge(&e, false, score));
+            for e in edges
+                .iter()
+                .filter(|e| e.start == 0 && e.end < eff_len && e.end <= target_pos)
+            {
+                let tail = h[e.end];
+                if tail.is_finite() {
+                    let score = score_single_edge(e);
+                    prefixes.push((score + tail, candidate_from_edge(e, false, score)));
                 }
             }
-        }
-        single_cands.sort_by(|a, b| {
-            let ka = a.consumed_bytes as f32 * 1.8 + a.score;
-            let kb = b.consumed_bytes as f32 * 1.8 + b.score;
-            kb.total_cmp(&ka)
-        });
-        for c in single_cands {
-            push_cand(c);
+
+            if let Some(first_edge) = dag.edges_from[0]
+                .iter()
+                .filter(|e| e.kind == EdgeKind::Exact)
+                .max_by_key(|e| e.end)
+            {
+                let span = first_edge.end as usize;
+                if span < eff_len && span <= target_pos && h[span].is_finite() {
+                    let tail = h[span];
+                    let syls = [first_edge.range.lo];
+                    for e in collect_exact_zh_edges(0, span, &syls, lex, memory, cfg) {
+                        let score = score_single_edge(&e);
+                        prefixes.push((score + tail, candidate_from_edge(&e, false, score)));
+                    }
+                }
+            }
+
+            prefixes.sort_by(|(ra, a), (rb, b)| {
+                rb.total_cmp(ra)
+                    .then_with(|| b.consumed_bytes.cmp(&a.consumed_bytes))
+                    .then_with(|| a.segments.len().cmp(&b.segments.len()))
+            });
+            for (_, c) in prefixes {
+                push_cand(c);
+            }
         }
     }
 

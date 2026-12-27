@@ -131,9 +131,11 @@ impl SyllableDag {
             }
 
             // 3. Consonant initial jianpin (1-letter consonant or 2-letter zh/ch/sh).
-            // Only emit if the following byte can actually start a next syllable/separator
-            // (never before `i`/`u`/`v`, which cannot begin a Mandarin syllable).
-            if !exact_flags[1]
+            // Never slice an onset consonant off a valid full syllable starting here
+            // (e.g. `d` inside `da`, `w` inside `wo`, `zh` inside `zhe`), and never
+            // emit before `i`/`u`/`v` which cannot begin a Mandarin syllable.
+            let has_exact_here = exact_flags[1..=max_span.min(6)].iter().any(|&f| f);
+            if !has_exact_here
                 && start + 1 < len
                 && !matches!(bytes[start + 1], b'i' | b'u' | b'v')
             {
@@ -148,7 +150,8 @@ impl SyllableDag {
                     });
                 }
             }
-            if max_span >= 2
+            if !has_exact_here
+                && max_span >= 2
                 && start + 2 < len
                 && !matches!(bytes[start + 2], b'i' | b'u' | b'v')
             {
