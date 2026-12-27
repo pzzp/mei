@@ -189,23 +189,29 @@ impl MeiTextService_Impl {
                 let mut pb_show = TRUE;
                 let mut new_id = 0u32;
                 if unsafe { mgr.BeginUIElement(&elem, &mut pb_show, &mut new_id) }.is_ok() {
-                    let host_wants_ui_less = !pb_show.as_bool();
+                    let ui_less_now = was_ui_less || !pb_show.as_bool();
                     {
                         let mut st = lock_or_recover(&self.state);
                         st.ui_element_id = Some(new_id);
-                        if host_wants_ui_less && !st.ui_less {
+                        if ui_less_now && !st.ui_less {
                             st.ui_less = true;
                             st.ipc.set_ui_less(true);
                         }
                     }
-                    if host_wants_ui_less && !fetched_candidates {
-                        if let Some(page) = lock_or_recover(&self.state).ipc.get_candidates() {
+                    if ui_less_now {
+                        if !fetched_candidates
+                            && let Some(page) = lock_or_recover(&self.state).ipc.get_candidates()
+                        {
                             let mut snap = lock_or_recover(&self.ui_snapshot);
                             snap.doc_mgr = doc_mgr;
                             snap.items = page.items;
                             snap.selection = u32::from(page.highlighted);
                             snap.shown = page.visible;
                         }
+                        // Per TSF UI-less contract (e.g. DXUT / League of Legends),
+                        // `BeginUIElement` only negotiates `*pbShow` while `UpdateUIElement`
+                        // triggers reading `GetCount`/`GetString` for rendering — so always
+                        // follow `BeginUIElement` with `UpdateUIElement` on keystroke #1.
                         let _ = unsafe { mgr.UpdateUIElement(new_id) };
                     }
                 }
