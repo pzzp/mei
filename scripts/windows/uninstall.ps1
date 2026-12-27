@@ -24,7 +24,7 @@ Start-Sleep -Milliseconds 300
 $dllPath = Join-Path $InstallDir 'mei_tsf.dll'
 if (Test-Path $dllPath) {
     Write-Host "[2/3] Unregistering TSF COM server via regsvr32 /u..."
-    $regProc = Start-Process -FilePath 'regsvr32.exe' -ArgumentList @('/u', '/s', $dllPath) -Wait -PassThru
+    $regProc = Start-Process -FilePath 'regsvr32.exe' -ArgumentList @('/u', '/s', "`"$dllPath`"") -Wait -PassThru
     if ($regProc.ExitCode -ne 0) {
         Write-Warning "regsvr32 /u returned exit code $($regProc.ExitCode); continuing cleanup."
     }

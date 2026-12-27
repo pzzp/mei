@@ -104,7 +104,7 @@ if ($LASTEXITCODE -ne 0) {
 }
 
 Write-Host "[4/5] Registering TSF COM server via regsvr32..."
-$regProc = Start-Process -FilePath 'regsvr32.exe' -ArgumentList @('/s', $dstDll) -Wait -PassThru
+$regProc = Start-Process -FilePath 'regsvr32.exe' -ArgumentList @('/s', "`"$dstDll`"") -Wait -PassThru
 if ($regProc.ExitCode -ne 0) {
     throw "regsvr32 failed to register $dstDll (exit code $($regProc.ExitCode))."
 }
