@@ -6,7 +6,6 @@ use mei_core::format::{
     en_char_to_bit, quantize_ln, serialize_image, EnTrieNode, Posting, MAGIC_EN_DICT,
 };
 use std::collections::{HashMap, VecDeque};
-use std::fs;
 use std::path::Path;
 
 #[derive(Debug, Clone)]
@@ -38,7 +37,7 @@ pub struct EnBuildStats {
 
 struct KeyedEnEntry {
     bits: Vec<u8>,
-    code_lower: String,
+    code: String,
     word: String,
     weight: f64,
 }
@@ -78,34 +77,22 @@ pub fn build_en_dict(
         }
         keyed.push(KeyedEnEntry {
             bits,
-            code_lower: e.code.to_ascii_lowercase(),
+            code: e.code,
             word: e.word,
             weight: e.weight,
         });
     }
 
-    // Sort by `(bits, word)` so duplicates collapse cleanly and trie children are
-    // inserted in strictly ascending `en_char_to_bit` index order (`0..42`), matching
-    // `EnDict::find_child`'s popcount rank lookup.
-    keyed.sort_by(|a, b| a.bits.cmp(&b.bits).then_with(|| a.word.cmp(&b.word)));
-
-    let mut write_idx = 0usize;
-    for read_idx in 0..keyed.len() {
-        if write_idx > 0
-            && keyed[write_idx - 1].bits == keyed[read_idx].bits
-            && keyed[write_idx - 1].word == keyed[read_idx].word
-        {
-            if keyed[read_idx].weight > keyed[write_idx - 1].weight {
-                keyed[write_idx - 1].weight = keyed[read_idx].weight;
-            }
-        } else {
-            if write_idx != read_idx {
-                keyed.swap(write_idx, read_idx);
-            }
-            write_idx += 1;
-        }
-    }
-    keyed.truncate(write_idx);
+    // Sort by `(bits, word, weight desc)` so duplicates collapse cleanly to highest weight
+    // and trie children are inserted in strictly ascending `en_char_to_bit` index order (`0..42`),
+    // matching `EnDict::find_child`'s popcount rank lookup.
+    keyed.sort_by(|a, b| {
+        a.bits
+            .cmp(&b.bits)
+            .then_with(|| a.word.cmp(&b.word))
+            .then_with(|| b.weight.total_cmp(&a.weight))
+    });
+    keyed.dedup_by(|a, b| a.bits == b.bits && a.word == b.word);
 
     // Deduplicated UTF-8 string pool.
     let mut strings = Vec::new();
@@ -258,7 +245,7 @@ pub fn write_en_dict<P: AsRef<Path>>(
     opts: &EnBuildOptions,
 ) -> Result<EnBuildStats, CompileError> {
     let (bytes, stats) = build_en_dict(entries, opts)?;
-    fs::write(path, bytes)?;
+    crate::write_image_atomic(path.as_ref(), &bytes)?;
     Ok(stats)
 }
 
@@ -272,7 +259,7 @@ fn score_en_entry(entry: &KeyedEnEntry, opts: &EnBuildOptions) -> f32 {
     };
     let weight_adj = (0.45 * ((entry.weight + 0.01) / 1.01).ln()) as f32;
     // Slight preference when `word` matches `code` directly rather than expanding an alias.
-    let alias_adj = if entry.word.eq_ignore_ascii_case(&entry.code_lower) {
+    let alias_adj = if entry.word.eq_ignore_ascii_case(&entry.code) {
         0.0
     } else {
         -0.1

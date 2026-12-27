@@ -1,7 +1,7 @@
 //! Dynamic user memory with logical-clock exponential decay, 1-gram & 2-gram
 //! learning, automatic compound word creation, tombstones, and append-only WAL.
 
-use crate::format::hash_word;
+use crate::format::{hash_word, log_add_exp};
 use crate::syllable::{pack_syllable_initials, parse_pinyin_sequence, SyllableId};
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::ffi::{OsStr, OsString};
@@ -25,6 +25,40 @@ pub struct MemoryConfig {
     pub prune_threshold: f32,
     /// Auto-compact WAL once it grows beyond this many appended lines.
     pub compact_after_ops: usize,
+}
+
+impl MemoryConfig {
+    /// Validates configuration invariants before constructing a `UserMemory`.
+    pub fn validate(&self) -> Result<(), String> {
+        if !self.half_life_ticks.is_finite() || self.half_life_ticks <= 0.0 {
+            return Err(format!(
+                "MemoryConfig::half_life_ticks must be finite and > 0, got {}",
+                self.half_life_ticks
+            ));
+        }
+        if !self.unigram_prior.is_finite() || self.unigram_prior <= 0.0 {
+            return Err(format!(
+                "MemoryConfig::unigram_prior must be finite and > 0, got {}",
+                self.unigram_prior
+            ));
+        }
+        if !self.bigram_prior.is_finite() || self.bigram_prior <= 0.0 {
+            return Err(format!(
+                "MemoryConfig::bigram_prior must be finite and > 0, got {}",
+                self.bigram_prior
+            ));
+        }
+        if !self.prune_threshold.is_finite() || self.prune_threshold < 0.0001 {
+            return Err(format!(
+                "MemoryConfig::prune_threshold must be finite and >= 0.0001, got {}",
+                self.prune_threshold
+            ));
+        }
+        if self.compact_after_ops == 0 {
+            return Err("MemoryConfig::compact_after_ops must be > 0".to_string());
+        }
+        Ok(())
+    }
 }
 
 impl Default for MemoryConfig {
@@ -71,6 +105,7 @@ pub struct LearnedSegment {
 /// Exact pre-commit snapshot for the single most recent `learn_commit`, enabling
 /// bit-for-bit rollback on immediate Backspace without writing dirty WAL entries.
 struct PendingCommit {
+    id: u64,
     prev_tick: u64,
     prev_total_mass: DecayEntry,
     zh_prev: Vec<(Vec<SyllableId>, String, Option<DecayEntry>)>,
@@ -84,6 +119,7 @@ struct PendingCommit {
 pub struct UserMemory {
     cfg: MemoryConfig,
     now_tick: u64,
+    next_commit_id: u64,
     /// Decayed total token mass `N_total = sum c(w)` across all zh/en unigrams.
     total_unigram_mass: DecayEntry,
     /// Chinese user words keyed by exact `[SyllableId]`.
@@ -113,22 +149,14 @@ impl Drop for UserMemory {
 }
 
 impl UserMemory {
-    pub fn in_memory(cfg: MemoryConfig) -> Self {
-        assert!(
-            cfg.half_life_ticks.is_finite() && cfg.half_life_ticks > 0.0,
-            "MemoryConfig::half_life_ticks must be finite and positive"
-        );
-        assert!(
-            cfg.unigram_prior.is_finite() && cfg.unigram_prior > 0.0,
-            "MemoryConfig::unigram_prior must be finite and positive"
-        );
-        assert!(
-            cfg.bigram_prior.is_finite() && cfg.bigram_prior > 0.0,
-            "MemoryConfig::bigram_prior must be finite and positive"
-        );
-        Self {
+    /// Fallible constructor validating `MemoryConfig` without panicking on external configs.
+    pub fn try_in_memory(cfg: MemoryConfig) -> io::Result<Self> {
+        cfg.validate()
+            .map_err(|msg| io::Error::new(io::ErrorKind::InvalidInput, msg))?;
+        Ok(Self {
             cfg,
             now_tick: 0,
+            next_commit_id: 1,
             total_unigram_mass: DecayEntry {
                 score: 0.0,
                 last_tick: 0,
@@ -143,12 +171,16 @@ impl UserMemory {
             pending_commit: None,
             wal_path: None,
             wal_ops: 0,
-        }
+        })
+    }
+
+    pub fn in_memory(cfg: MemoryConfig) -> Self {
+        Self::try_in_memory(cfg).expect("invalid MemoryConfig")
     }
 
     /// Loads an existing WAL file (if present) and attaches it for future appends.
     pub fn open<P: AsRef<Path>>(path: P, cfg: MemoryConfig) -> io::Result<Self> {
-        let mut mem = Self::in_memory(cfg);
+        let mut mem = Self::try_in_memory(cfg)?;
         let p = path.as_ref().to_path_buf();
         if p.exists() {
             mem.replay_wal(&p)?;
@@ -179,7 +211,7 @@ impl UserMemory {
 
     #[inline]
     pub fn is_tombstoned(&self, word: &str) -> bool {
-        self.tombstones.contains(&hash_word(word))
+        !self.tombstones.is_empty() && self.tombstones.contains(&hash_word(word))
     }
 
     #[inline]
@@ -273,11 +305,12 @@ impl UserMemory {
         let Some(entries) = self.zh_unigrams.get(syllables) else {
             return Vec::new();
         };
+        let threshold = self.cfg.prune_threshold;
         let mut out: Vec<(&str, f32)> = entries
             .iter()
             .filter(|e| !self.is_tombstoned(&e.word))
             .map(|e| (e.word.as_str(), self.decayed(e.score, e.last_tick)))
-            .filter(|(_, c)| *c > 0.01)
+            .filter(|(_, c)| *c >= threshold)
             .collect();
         out.sort_by(|a, b| b.1.total_cmp(&a.1));
         out
@@ -304,10 +337,11 @@ impl UserMemory {
         let Some(refs) = self.zh_initials.get(&key) else {
             return Vec::new();
         };
+        let threshold = self.cfg.prune_threshold;
         let mut out = Vec::new();
         for (syls, word) in refs {
             let count = self.zh_unigram_count(syls, word);
-            if count > 0.05 {
+            if count >= threshold {
                 out.push((word.as_str(), syls.as_slice(), count));
             }
         }
@@ -320,11 +354,12 @@ impl UserMemory {
         let Some(entries) = self.en_unigrams.get(ascii_lower) else {
             return Vec::new();
         };
+        let threshold = self.cfg.prune_threshold;
         let mut out: Vec<(&str, f32)> = entries
             .iter()
             .filter(|e| !self.is_tombstoned(&e.word))
             .map(|e| (e.word.as_str(), self.decayed(e.score, e.last_tick)))
-            .filter(|(_, c)| *c > 0.01)
+            .filter(|(_, c)| *c >= threshold)
             .collect();
         out.sort_by(|a, b| b.1.total_cmp(&a.1));
         out
@@ -332,6 +367,7 @@ impl UserMemory {
 
     /// Prefix English user lookup (excluding exact matches), returning `(word, decayed_count)`.
     pub fn lookup_en_prefix(&self, prefix_lower: &str, limit: usize) -> Vec<(&str, f32)> {
+        let threshold = self.cfg.prune_threshold;
         let mut out = Vec::new();
         for (k, entries) in self
             .en_unigrams
@@ -348,7 +384,7 @@ impl UserMemory {
                     continue;
                 }
                 let count = self.decayed(e.score, e.last_tick);
-                if count > 0.05 {
+                if count >= threshold {
                     out.push((e.word.as_str(), count));
                 }
             }
@@ -412,22 +448,27 @@ impl UserMemory {
     /// In-memory tables update immediately so the next keystroke sees the learned word,
     /// while the WAL write is deferred until `confirm_last_commit()` / next mutation / drop
     /// so `undo_last_commit()` can roll back the turn bit-for-bit with zero WAL pollution.
+    /// Returns the monotonic `commit_id` for this turn (usable with `undo_commit`),
+    /// or `None` if `segments` contains no non-empty words.
     pub fn learn_commit(
         &mut self,
         prev_context: Option<&str>,
         segments: &[LearnedSegment],
         auto_create_compound: bool,
-    ) {
+    ) -> Option<u64> {
         if !segments.iter().any(|s| !s.word.is_empty()) {
-            return;
+            return None;
         }
         self.confirm_last_commit();
 
+        let commit_id = self.next_commit_id;
+        self.next_commit_id += 1;
         let prev_tick = self.now_tick;
         let prev_total_mass = self.total_unigram_mass;
         self.now_tick += 1;
         let tick = self.now_tick;
         let mut pending = PendingCommit {
+            id: commit_id,
             prev_tick,
             prev_total_mass,
             zh_prev: Vec::new(),
@@ -438,7 +479,7 @@ impl UserMemory {
             wal_lines: Vec::new(),
         };
 
-        let mut prev_text: Option<&str> = prev_context;
+        let mut prev_text: Option<&str> = prev_context.filter(|s| !s.is_empty());
         for seg in segments {
             if seg.word.is_empty() {
                 continue;
@@ -526,20 +567,38 @@ impl UserMemory {
         }
 
         self.pending_commit = Some(pending);
+        Some(commit_id)
+    }
+
+    /// Explicitly flushes any unconfirmed `pending_commit` WAL lines to disk, triggers
+    /// auto-compaction once `compact_after_ops` is reached, and closes the rollback window.
+    /// If appending to the WAL fails, `pending_commit` is preserved so the caller can retry.
+    pub fn flush(&mut self) -> io::Result<()> {
+        let Some(pending) = self.pending_commit.take() else {
+            return Ok(());
+        };
+        if let Err(e) = self.write_wal_lines(&pending.wal_lines) {
+            self.pending_commit = Some(pending);
+            return Err(e);
+        }
+        if self.wal_ops >= self.cfg.compact_after_ops {
+            self.compact()?;
+        }
+        Ok(())
     }
 
     /// Confirms the most recent `learn_commit`, flushing its deferred WAL lines to disk
     /// and finalizing it so subsequent backspaces cannot roll it back.
     pub fn confirm_last_commit(&mut self) {
-        if let Some(pending) = self.pending_commit.take() {
-            self.append_wal_lines(&pending.wal_lines);
-        }
+        let _ = self.flush();
     }
 
-    /// Reverts the single most recent unconfirmed `learn_commit` bit-for-bit (unigrams,
-    /// bigrams, auto-compounds, cleared tombstones, and logical clock) and discards its
-    /// deferred WAL writes. Returns `true` if a pending commit was rolled back.
-    pub fn undo_last_commit(&mut self) -> bool {
+    /// Reverts the pending `learn_commit` bit-for-bit ONLY if its `commit_id` matches,
+    /// preventing concurrent sessions from accidentally rolling back another window's commit.
+    pub fn undo_commit(&mut self, commit_id: u64) -> bool {
+        if !self.pending_commit.as_ref().is_some_and(|p| p.id == commit_id) {
+            return false;
+        }
         let Some(pending) = self.pending_commit.take() else {
             return false;
         };
@@ -630,6 +689,14 @@ impl UserMemory {
         true
     }
 
+    /// Reverts the single most recent unconfirmed `learn_commit` bit-for-bit.
+    pub fn undo_last_commit(&mut self) -> bool {
+        let Some(id) = self.pending_commit.as_ref().map(|p| p.id) else {
+            return false;
+        };
+        self.undo_commit(id)
+    }
+
     fn record_zh_prior(
         zh_unigrams: &BTreeMap<Vec<SyllableId>, Vec<UserWordEntry>>,
         zh_prev: &mut Vec<(Vec<SyllableId>, String, Option<DecayEntry>)>,
@@ -702,12 +769,15 @@ impl UserMemory {
             return;
         }
         self.confirm_last_commit();
+        self.pending_commit = None;
         self.now_tick += 1;
         let tick = self.now_tick;
         self.apply_forget(word);
 
         let line = format!("D\t{tick}\t{}", escape_tsv(word));
-        self.append_wal_lines(&[line]);
+        if self.write_wal_lines(&[line]).is_ok() && self.wal_ops >= self.cfg.compact_after_ops {
+            let _ = self.compact();
+        }
     }
 
     /// Shared state transition for both online `forget_word` and WAL replay `"D"`.
@@ -787,25 +857,35 @@ impl UserMemory {
         }
     }
 
-    fn bump_decay_entry(&self, entry: &mut DecayEntry, delta: f32, tick: u64) {
-        let dt = tick.saturating_sub(entry.last_tick) as f32;
-        let eff = entry.score * 0.5f32.powf(dt / self.cfg.half_life_ticks);
-        entry.score = eff + delta;
-        entry.last_tick = tick;
+    fn bump_decay_entry(entry: &mut DecayEntry, delta: f32, tick: u64, half_life: f32) {
+        if tick >= entry.last_tick {
+            let dt = (tick - entry.last_tick) as f32;
+            let eff = if dt <= 0.0 {
+                entry.score
+            } else {
+                entry.score * 0.5f32.powf(dt / half_life)
+            };
+            entry.score = eff + delta;
+            entry.last_tick = tick;
+        } else {
+            let dt = (entry.last_tick - tick) as f32;
+            entry.score += delta * 0.5f32.powf(dt / half_life);
+        }
     }
 
     fn bump_zh(&mut self, syllables: &[SyllableId], word: &str, delta: f32, tick: u64) {
         let half_life = self.cfg.half_life_ticks;
-        let mut total = self.total_unigram_mass;
-        self.bump_decay_entry(&mut total, delta, tick);
-        self.total_unigram_mass = total;
+        Self::bump_decay_entry(&mut self.total_unigram_mass, delta, tick, half_life);
 
         let entries = self.zh_unigrams.entry(syllables.to_vec()).or_default();
         if let Some(existing) = entries.iter_mut().find(|e| e.word == word) {
-            let dt = tick.saturating_sub(existing.last_tick) as f32;
-            let eff = existing.score * 0.5f32.powf(dt / half_life);
-            existing.score = eff + delta;
-            existing.last_tick = tick;
+            let mut d = DecayEntry {
+                score: existing.score,
+                last_tick: existing.last_tick,
+            };
+            Self::bump_decay_entry(&mut d, delta, tick, half_life);
+            existing.score = d.score;
+            existing.last_tick = d.last_tick;
             return;
         }
         entries.push(UserWordEntry {
@@ -825,17 +905,18 @@ impl UserMemory {
 
     fn bump_en(&mut self, word: &str, delta: f32, tick: u64) {
         let half_life = self.cfg.half_life_ticks;
-        let mut total = self.total_unigram_mass;
-        self.bump_decay_entry(&mut total, delta, tick);
-        self.total_unigram_mass = total;
+        Self::bump_decay_entry(&mut self.total_unigram_mass, delta, tick, half_life);
 
         let lower = word.to_ascii_lowercase();
         let entries = self.en_unigrams.entry(lower).or_default();
         if let Some(existing) = entries.iter_mut().find(|e| e.word == word) {
-            let dt = tick.saturating_sub(existing.last_tick) as f32;
-            let eff = existing.score * 0.5f32.powf(dt / half_life);
-            existing.score = eff + delta;
-            existing.last_tick = tick;
+            let mut d = DecayEntry {
+                score: existing.score,
+                last_tick: existing.last_tick,
+            };
+            Self::bump_decay_entry(&mut d, delta, tick, half_life);
+            existing.score = d.score;
+            existing.last_tick = d.last_tick;
             return;
         }
         entries.push(UserWordEntry {
@@ -850,9 +931,7 @@ impl UserMemory {
         let key = (prev_h, hash_word(curr));
         let half_life = self.cfg.half_life_ticks;
         if let Some(out) = self.bigram_out.get_mut(&prev_h) {
-            let dt = tick.saturating_sub(out.last_tick) as f32;
-            out.score = out.score * 0.5f32.powf(dt / half_life) + delta;
-            out.last_tick = tick;
+            Self::bump_decay_entry(out, delta, tick, half_life);
         } else {
             self.bigram_out.insert(
                 prev_h,
@@ -864,10 +943,7 @@ impl UserMemory {
         }
 
         if let Some((_, _, entry)) = self.bigrams.get_mut(&key) {
-            let dt = tick.saturating_sub(entry.last_tick) as f32;
-            let eff = entry.score * 0.5f32.powf(dt / half_life);
-            entry.score = eff + delta;
-            entry.last_tick = tick;
+            Self::bump_decay_entry(entry, delta, tick, half_life);
             return;
         }
         self.bigrams.insert(
@@ -883,17 +959,17 @@ impl UserMemory {
         );
     }
 
-    fn append_wal_lines(&mut self, lines: &[String]) {
+    fn write_wal_lines(&mut self, lines: &[String]) -> io::Result<()> {
         if lines.is_empty() {
-            return;
+            return Ok(());
         }
         let Some(ref path) = self.wal_path else {
-            return;
+            return Ok(());
         };
         if let Some(parent) = path.parent()
             && !parent.as_os_str().is_empty()
         {
-            let _ = std::fs::create_dir_all(parent);
+            std::fs::create_dir_all(parent)?;
         }
         let total_len: usize = lines.iter().map(|l| l.len() + 1).sum();
         let mut payload = String::with_capacity(total_len);
@@ -901,20 +977,16 @@ impl UserMemory {
             payload.push_str(line);
             payload.push('\n');
         }
-        if let Ok(mut file) = OpenOptions::new().create(true).append(true).open(path)
-            && file.write_all(payload.as_bytes()).is_ok()
-        {
-            self.wal_ops += lines.len();
-        }
-        if self.wal_ops >= self.cfg.compact_after_ops {
-            let _ = self.compact();
-        }
+        let mut file = OpenOptions::new().create(true).append(true).open(path)?;
+        file.write_all(payload.as_bytes())?;
+        self.wal_ops += lines.len();
+        Ok(())
     }
 
     /// Prunes decayed entries from memory and rewrites the WAL as a compact snapshot atomically.
+    /// Disk write and atomic replacement complete before in-memory tables or `pending_commit`
+    /// are mutated, so I/O failure never loses the latest unconfirmed commit.
     pub fn compact(&mut self) -> io::Result<()> {
-        // Any pending commit is already reflected in memory and will be written in the snapshot.
-        self.pending_commit = None;
         let now = self.now_tick;
         let threshold = self.cfg.prune_threshold;
         let half_life = self.cfg.half_life_ticks;
@@ -927,7 +999,81 @@ impl UserMemory {
             }
         };
 
-        // Prune dead / tombstoned entries from in-memory tables too.
+        if let Some(ref path) = self.wal_path {
+            if let Some(parent) = path.parent()
+                && !parent.as_os_str().is_empty()
+            {
+                std::fs::create_dir_all(parent)?;
+            }
+            static TMP_COUNTER: AtomicU64 = AtomicU64::new(0);
+            let seq = TMP_COUNTER.fetch_add(1, Ordering::Relaxed);
+            let mut tmp_name = path
+                .file_name()
+                .map(OsStr::to_os_string)
+                .unwrap_or_else(|| OsString::from("user.wal"));
+            tmp_name.push(format!(".{}.{seq}.tmp", std::process::id()));
+            let tmp_path = path.with_file_name(tmp_name);
+
+            let write_result = (|| -> io::Result<()> {
+                let file = File::create(&tmp_path)?;
+                let mut w = BufWriter::new(file);
+                writeln!(w, "S\t{now}")?;
+
+                for (syls, entries) in &self.zh_unigrams {
+                    let mut py_cache: Option<String> = None;
+                    for e in entries {
+                        let eff = decay(e.score, e.last_tick);
+                        if eff >= threshold && !self.is_tombstoned(&e.word) {
+                            let py = py_cache.get_or_insert_with(|| join_syllables(syls));
+                            writeln!(w, "U\t{now}\tZ\t{py}\t{}\t{eff:.4}", escape_tsv(&e.word))?;
+                        }
+                    }
+                }
+                for (key, entries) in &self.en_unigrams {
+                    for e in entries {
+                        let eff = decay(e.score, e.last_tick);
+                        if eff >= threshold && !self.is_tombstoned(&e.word) {
+                            writeln!(
+                                w,
+                                "U\t{now}\tE\t{}\t{}\t{eff:.4}",
+                                escape_tsv(key),
+                                escape_tsv(&e.word)
+                            )?;
+                        }
+                    }
+                }
+                for (&(h1, h2), (prev, curr, e)) in &self.bigrams {
+                    let eff = decay(e.score, e.last_tick);
+                    if eff >= threshold
+                        && !self.tombstones.contains(&h1)
+                        && !self.tombstones.contains(&h2)
+                    {
+                        writeln!(
+                            w,
+                            "B\t{now}\t{}\t{}\t{eff:.4}",
+                            escape_tsv(prev),
+                            escape_tsv(curr)
+                        )?;
+                    }
+                }
+                for word in &self.tombstone_words {
+                    writeln!(w, "D\t{now}\t{}", escape_tsv(word))?;
+                }
+                w.into_inner().map_err(io::Error::from)?.sync_all()?;
+                Ok(())
+            })();
+
+            if let Err(e) = write_result {
+                let _ = std::fs::remove_file(&tmp_path);
+                return Err(e);
+            }
+            if let Err(e) = std::fs::rename(&tmp_path, path) {
+                let _ = std::fs::remove_file(&tmp_path);
+                return Err(e);
+            }
+        }
+
+        // Disk replacement succeeded (or in-memory mode): prune in-memory tables and reset state.
         let tombstones = &self.tombstones;
         for entries in self.zh_unigrams.values_mut() {
             for e in entries.iter_mut() {
@@ -962,71 +1108,7 @@ impl UserMemory {
             e.score >= threshold && !tombstones.contains(&h1) && !tombstones.contains(&h2)
         });
         self.recompute_totals();
-
-        let Some(ref path) = self.wal_path else {
-            return Ok(());
-        };
-        if let Some(parent) = path.parent()
-            && !parent.as_os_str().is_empty()
-        {
-            std::fs::create_dir_all(parent)?;
-        }
-        static TMP_COUNTER: AtomicU64 = AtomicU64::new(0);
-        let seq = TMP_COUNTER.fetch_add(1, Ordering::Relaxed);
-        let mut tmp_name = path
-            .file_name()
-            .map(OsStr::to_os_string)
-            .unwrap_or_else(|| OsString::from("user.wal"));
-        tmp_name.push(format!(".{}.{seq}.tmp", std::process::id()));
-        let tmp_path = path.with_file_name(tmp_name);
-
-        let write_result = (|| -> io::Result<()> {
-            let file = File::create(&tmp_path)?;
-            let mut w = BufWriter::new(file);
-            writeln!(w, "S\t{now}")?;
-
-            for (syls, entries) in &self.zh_unigrams {
-                let py = join_syllables(syls);
-                for e in entries {
-                    writeln!(w, "U\t{now}\tZ\t{py}\t{}\t{:.4}", escape_tsv(&e.word), e.score)?;
-                }
-            }
-            for (key, entries) in &self.en_unigrams {
-                for e in entries {
-                    writeln!(
-                        w,
-                        "U\t{now}\tE\t{}\t{}\t{:.4}",
-                        escape_tsv(key),
-                        escape_tsv(&e.word),
-                        e.score
-                    )?;
-                }
-            }
-            for (prev, curr, e) in self.bigrams.values() {
-                writeln!(
-                    w,
-                    "B\t{now}\t{}\t{}\t{:.4}",
-                    escape_tsv(prev),
-                    escape_tsv(curr),
-                    e.score
-                )?;
-            }
-            for word in &self.tombstone_words {
-                writeln!(w, "D\t{now}\t{}", escape_tsv(word))?;
-            }
-            w.into_inner().map_err(io::Error::from)?.sync_all()?;
-            Ok(())
-        })();
-
-        if let Err(e) = write_result {
-            let _ = std::fs::remove_file(&tmp_path);
-            return Err(e);
-        }
-
-        if let Err(e) = replace_wal_file(&tmp_path, path) {
-            let _ = std::fs::remove_file(&tmp_path);
-            return Err(e);
-        }
+        self.pending_commit = None;
         self.wal_ops = 0;
         Ok(())
     }
@@ -1035,6 +1117,7 @@ impl UserMemory {
         let file = File::open(path)?;
         let mut reader = BufReader::new(file);
         let mut buf = Vec::new();
+        let mut snapshot_tick: Option<u64> = None;
         loop {
             buf.clear();
             let n = reader.read_until(b'\n', &mut buf)?;
@@ -1055,6 +1138,7 @@ impl UserMemory {
                 ["S", tick_s] => {
                     if let Ok(t) = tick_s.parse::<u64>() {
                         self.now_tick = self.now_tick.max(t);
+                        snapshot_tick = Some(snapshot_tick.map_or(t, |st| st.max(t)));
                     }
                 }
                 ["U", tick_s, "Z", py, word, delta_s] => {
@@ -1070,7 +1154,9 @@ impl UserMemory {
                             self.now_tick = self.now_tick.max(tick);
                             self.clear_tombstone(&word);
                             self.bump_zh(&syls, &word, delta, tick);
-                            self.wal_ops += 1;
+                            if snapshot_tick.is_none_or(|st| tick > st) {
+                                self.wal_ops += 1;
+                            }
                         }
                     }
                 }
@@ -1084,7 +1170,9 @@ impl UserMemory {
                             self.now_tick = self.now_tick.max(tick);
                             self.clear_tombstone(&word);
                             self.bump_en(&word, delta, tick);
-                            self.wal_ops += 1;
+                            if snapshot_tick.is_none_or(|st| tick > st) {
+                                self.wal_ops += 1;
+                            }
                         }
                     }
                 }
@@ -1098,7 +1186,9 @@ impl UserMemory {
                         if !prev.is_empty() && !curr.is_empty() {
                             self.now_tick = self.now_tick.max(tick);
                             self.bump_bigram(&prev, &curr, delta, tick);
-                            self.wal_ops += 1;
+                            if snapshot_tick.is_none_or(|st| tick > st) {
+                                self.wal_ops += 1;
+                            }
                         }
                     }
                 }
@@ -1108,7 +1198,9 @@ impl UserMemory {
                         if !word.is_empty() {
                             self.now_tick = self.now_tick.max(tick);
                             self.apply_forget(&word);
-                            self.wal_ops += 1;
+                            if snapshot_tick.is_none_or(|st| tick > st) {
+                                self.wal_ops += 1;
+                            }
                         }
                     }
                 }
@@ -1118,51 +1210,18 @@ impl UserMemory {
                         if !word.is_empty() {
                             self.now_tick = self.now_tick.max(tick);
                             self.clear_tombstone(&word);
-                            self.wal_ops += 1;
+                            if snapshot_tick.is_none_or(|st| tick > st) {
+                                self.wal_ops += 1;
+                            }
                         }
                     }
                 }
                 _ => {}
             }
         }
+        self.recompute_totals();
         Ok(())
     }
-}
-
-#[cfg(not(windows))]
-fn replace_wal_file(tmp_path: &Path, target: &Path) -> io::Result<()> {
-    std::fs::rename(tmp_path, target)
-}
-
-#[cfg(windows)]
-fn replace_wal_file(tmp_path: &Path, target: &Path) -> io::Result<()> {
-    // Isolated Windows compromise: `std::fs::rename` does not overwrite an existing
-    // destination file, so move `target` aside to a unique backup first and restore it
-    // on failure rather than deleting user WAL data unconditionally. Removable if a
-    // direct Win32 `ReplaceFileW` call is ever introduced.
-    if !target.exists() {
-        return std::fs::rename(tmp_path, target);
-    }
-    let mut bak_name = tmp_path
-        .file_name()
-        .map(OsStr::to_os_string)
-        .unwrap_or_else(|| OsString::from("user.wal"));
-    bak_name.push(".bak");
-    let bak_path = target.with_file_name(bak_name);
-    std::fs::rename(target, &bak_path)?;
-    if let Err(e) = std::fs::rename(tmp_path, target) {
-        let _ = std::fs::rename(&bak_path, target);
-        return Err(e);
-    }
-    let _ = std::fs::remove_file(&bak_path);
-    Ok(())
-}
-
-#[inline]
-fn log_add_exp(a: f32, b: f32) -> f32 {
-    let hi = a.max(b);
-    let lo = a.min(b);
-    hi + (lo - hi).exp().ln_1p()
 }
 
 fn join_syllables(syls: &[SyllableId]) -> String {
@@ -1445,6 +1504,194 @@ mod tests {
         assert_eq!(reopened.zh_unigram_count(&s_wo, "我"), 0.0);
         assert_eq!(reopened.en_unigram_count("daachrse"), 0.0);
         assert_eq!(reopened.bigram_count_and_out("前文", "好"), (0.0, 0.0));
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn out_of_order_wal_replay_preserves_normalization_invariants() {
+        let dir = std::env::temp_dir().join(format!("mei_ooo_wal_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let wal = dir.join("user.wal");
+
+        // Replay newer tick (100) BEFORE older tick (10) for zh, en, repeated word, and bigrams.
+        std::fs::write(
+            &wal,
+            concat!(
+                "U\t100\tZ\two\t我\t1.0\n",
+                "U\t10\tZ\tni\t你\t1.0\n",
+                "U\t10\tZ\two\t我\t1.0\n",
+                "U\t50\tE\trust\tRust\t1.0\n",
+                "U\t20\tE\trust\tRust\t1.0\n",
+                "B\t100\t我\t爱\t1.0\n",
+                "B\t10\t我\t们\t1.0\n",
+                "B\t10\t我\t爱\t1.0\n",
+            ),
+        )
+        .unwrap();
+
+        let cfg = MemoryConfig {
+            half_life_ticks: 50.0,
+            ..Default::default()
+        };
+        let mem = UserMemory::open(&wal, cfg).unwrap();
+        assert_eq!(mem.now_tick(), 100);
+
+        let s_wo = parse_pinyin_sequence("wo").unwrap();
+        let s_ni = parse_pinyin_sequence("ni").unwrap();
+        let c_wo = mem.zh_unigram_count(&s_wo, "我");
+        let c_ni = mem.zh_unigram_count(&s_ni, "你");
+        let c_rust = mem.en_unigram_count("Rust");
+
+        let expected_wo = 1.0 + 0.5f32.powf(90.0 / 50.0);
+        let expected_ni = 0.5f32.powf(90.0 / 50.0);
+        let expected_rust = 0.5f32.powf(50.0 / 50.0) + 0.5f32.powf(80.0 / 50.0);
+        assert!((c_wo - expected_wo).abs() < 1e-5, "got {c_wo}, expected {expected_wo}");
+        assert!((c_ni - expected_ni).abs() < 1e-5, "got {c_ni}, expected {expected_ni}");
+        assert!((c_rust - expected_rust).abs() < 1e-5, "got {c_rust}, expected {expected_rust}");
+
+        let sum_uni = c_wo + c_ni + c_rust;
+        assert!(
+            (mem.total_unigram_mass() - sum_uni).abs() < 1e-5,
+            "total_unigram_mass ({}) must equal sum c(w) ({sum_uni})",
+            mem.total_unigram_mass()
+        );
+
+        let (c_bg_ai, c_out_wo) = mem.bigram_count_and_out("我", "爱");
+        let (c_bg_men, c_out_wo2) = mem.bigram_count_and_out("我", "们");
+        assert!((c_out_wo - c_out_wo2).abs() < 1e-6);
+        assert!(c_out_wo >= c_bg_ai && c_out_wo >= c_bg_men);
+        assert!(
+            (c_out_wo - (c_bg_ai + c_bg_men)).abs() < 1e-5,
+            "c_out ({c_out_wo}) must equal sum c_bg ({} + {})",
+            c_bg_ai,
+            c_bg_men
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn snapshot_reload_excludes_baseline_from_wal_ops() {
+        let dir = std::env::temp_dir().join(format!("mei_snap_ops_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let wal = dir.join("user.wal");
+        let s = parse_pinyin_sequence("ce shi").unwrap();
+
+        {
+            let mut mem = UserMemory::open(&wal, MemoryConfig::default()).unwrap();
+            for i in 0..10 {
+                mem.learn_commit(
+                    None,
+                    &[LearnedSegment {
+                        word: format!("词{i}"),
+                        lang: Lang::Zh,
+                        syllables: s.clone(),
+                    }],
+                    false,
+                );
+            }
+            mem.compact().unwrap();
+        }
+
+        let mut reopened = UserMemory::open(
+            &wal,
+            MemoryConfig {
+                compact_after_ops: 5,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(reopened.wal_ops, 0, "snapshot baseline lines must not count as incremental wal_ops");
+
+        reopened.learn_commit(
+            None,
+            &[LearnedSegment {
+                word: "增量".into(),
+                lang: Lang::Zh,
+                syllables: s.clone(),
+            }],
+            false,
+        );
+        reopened.flush().unwrap();
+        assert_eq!(reopened.wal_ops, 1);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn undo_commit_checks_exact_id_and_filters_empty_prev_context() {
+        let mut mem = UserMemory::in_memory(MemoryConfig::default());
+        let s = parse_pinyin_sequence("ce shi").unwrap();
+
+        assert_eq!(mem.learn_commit(None, &[], false), None);
+
+        let id1 = mem
+            .learn_commit(
+                Some(""),
+                &[LearnedSegment {
+                    word: "测试".into(),
+                    lang: Lang::Zh,
+                    syllables: s.clone(),
+                }],
+                false,
+            )
+            .expect("non-empty commit must return commit_id");
+        assert_eq!(mem.bigram_count(), 0, "empty prev_context must not create bogus bigram");
+        assert!(!mem.undo_commit(id1 + 99), "mismatched commit_id must be rejected");
+        assert!(mem.zh_unigram_count(&s, "测试") > 0.5);
+        assert!(mem.undo_commit(id1), "exact commit_id must undo pending commit");
+        assert_eq!(mem.zh_unigram_count(&s, "测试"), 0.0);
+    }
+
+    #[test]
+    fn memory_config_validation_rejects_invalid_params_without_panic() {
+        let bad_configs = [
+            MemoryConfig { half_life_ticks: f32::NAN, ..Default::default() },
+            MemoryConfig { half_life_ticks: 0.0, ..Default::default() },
+            MemoryConfig { unigram_prior: -1.0, ..Default::default() },
+            MemoryConfig { bigram_prior: f32::INFINITY, ..Default::default() },
+            MemoryConfig { prune_threshold: f32::NAN, ..Default::default() },
+            MemoryConfig { prune_threshold: 0.00001, ..Default::default() },
+            MemoryConfig { compact_after_ops: 0, ..Default::default() },
+        ];
+        for cfg in bad_configs {
+            assert!(cfg.validate().is_err());
+            let err = UserMemory::try_in_memory(cfg.clone()).err().unwrap();
+            assert_eq!(err.kind(), io::ErrorKind::InvalidInput);
+            let open_err = UserMemory::open("nonexistent_mei_wal.tmp", cfg).err().unwrap();
+            assert_eq!(open_err.kind(), io::ErrorKind::InvalidInput);
+        }
+    }
+
+    #[test]
+    fn compact_failure_preserves_pending_commit_for_rollback() {
+        let dir = std::env::temp_dir().join(format!("mei_compact_fail_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        // Use a directory path as target so `std::fs::rename(tmp_file, dir)` fails cleanly.
+        let target_dir = dir.join("wal_is_dir");
+        std::fs::create_dir_all(&target_dir).unwrap();
+
+        let mut mem = UserMemory::in_memory(MemoryConfig::default());
+        mem.wal_path = Some(target_dir.clone());
+        let s = parse_pinyin_sequence("ce shi").unwrap();
+        let id = mem
+            .learn_commit(
+                None,
+                &[LearnedSegment {
+                    word: "测试".into(),
+                    lang: Lang::Zh,
+                    syllables: s.clone(),
+                }],
+                false,
+            )
+            .unwrap();
+
+        assert!(mem.compact().is_err());
+        assert!(mem.undo_commit(id), "failed compact must not drop pending_commit");
+        assert_eq!(mem.zh_unigram_count(&s, "测试"), 0.0);
 
         let _ = std::fs::remove_dir_all(&dir);
     }

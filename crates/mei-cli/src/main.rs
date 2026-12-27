@@ -26,7 +26,7 @@ struct Cli {
 }
 
 #[derive(Clone, Copy, Debug, ValueEnum)]
-enum FuzzyArg {
+pub(crate) enum FuzzyArg {
     None,
     Common,
     All,
@@ -42,6 +42,10 @@ impl From<FuzzyArg> for FuzzyFlags {
     }
 }
 
+pub(crate) fn parse_fuzzy_str(raw: &str) -> Result<FuzzyFlags, String> {
+    FuzzyArg::from_str(raw, false).map(FuzzyFlags::from)
+}
+
 #[derive(Clone, Copy, Debug, ValueEnum)]
 enum DictSourceArg {
     Libime,
@@ -50,7 +54,7 @@ enum DictSourceArg {
 
 #[derive(Subcommand)]
 enum Commands {
-    /// Compile raw dictionaries and ARPA 2-gram LM into zero-copy binary images.
+    /// Compile raw dictionaries and ARPA 3-gram LM into zero-copy binary images.
     Build {
         /// Core dictionary source (`libime` pairs `dict_sc.txt` + `lm_sc.arpa`; `rime-ice` compiles Rime YAML).
         #[arg(long, value_enum, default_value_t = DictSourceArg::Libime)]
@@ -63,7 +67,7 @@ enum Commands {
         arpa: PathBuf,
         #[arg(long, default_value = "data/compiled")]
         out_dir: PathBuf,
-        /// Optional min ln-prob pruning for 2-gram LM (e.g. -14.0).
+        /// Optional min ln-prob pruning for 2-gram entries in the 3-gram LM (e.g. -14.0).
         #[arg(long)]
         min_bigram_ln: Option<f32>,
     },
@@ -171,6 +175,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             let mut engine = load_engine(&data_dir, wal.as_deref(), &ext_dicts)?;
             engine.set_fuzzy(fuzzy.into());
             engine.set_auto_space(!no_auto_space);
+            engine.config.include_trace = true;
             eval::print_trace(&engine, &input, prev.as_deref());
             Ok(())
         }
@@ -192,23 +197,15 @@ fn cmd_build(
     let lm_out = out_dir.join("zh_lm.meilm");
     let compiled_lm = if arpa.exists() {
         let t_lm = Instant::now();
-        let lm_stats = write_lm_from_arpa(
-            arpa,
-            &lm_out,
-            &LmBuildOptions {
-                min_bigram_ln,
-                min_trigram_ln: None,
-            },
-        )?;
+        let lm_stats = write_lm_from_arpa(arpa, &lm_out, &LmBuildOptions { min_bigram_ln })?;
         println!(
-            "[zh_lm]  {} unigrams, {} bigrams, {} trigrams (skipped {}/{}, pruned {}/{}, collisions {}), {:.2} MB in {:.2}s",
+            "[zh_lm]  {} unigrams, {} bigrams, {} trigrams (skipped {}/{}, pruned {}, collisions {}), {:.2} MB in {:.2}s",
             lm_stats.unigram_count,
             lm_stats.bigram_count,
             lm_stats.trigram_count,
             lm_stats.skipped_bigrams,
             lm_stats.skipped_trigrams,
             lm_stats.pruned_bigrams,
-            lm_stats.pruned_trigrams,
             lm_stats.hash_collisions,
             lm_stats.image_bytes as f64 / (1024.0 * 1024.0),
             t_lm.elapsed().as_secs_f64()
@@ -218,6 +215,9 @@ fn cmd_build(
         println!("[zh_lm]  skipped ({} not found)", arpa.display());
         None
     };
+
+    let cn_dicts = rime_ice.join("cn_dicts");
+    let en_dicts = rime_ice.join("en_dicts");
 
     // 2. Chinese system dictionary (`zh_sys.meidict`) and optional third-party extensions.
     let t0 = Instant::now();
@@ -235,7 +235,7 @@ fn cmd_build(
                 )
             })?;
             // Filter out Traditional/CJK-Ext-A glyphs when the standard Simplified 8105 table exists.
-            let allow_path = rime_ice.join("cn_dicts/8105.dict.yaml");
+            let allow_path = cn_dicts.join("8105.dict.yaml");
             let allowed_chars: Option<HashSet<char>> = if allow_path.is_file() {
                 let (chars, _) = load_zh_yaml(&allow_path)?;
                 let set: HashSet<char> = chars
@@ -250,6 +250,10 @@ fn cmd_build(
                     .collect();
                 Some(set)
             } else {
+                println!(
+                    "[zh_sys] note: optional {} not found; skipping Simplified character filter",
+                    allow_path.display()
+                );
                 None
             };
             let (raw_entries, st) = load_libime_zh(&dict_sc, allowed_chars.as_ref())?;
@@ -278,13 +282,13 @@ fn cmd_build(
             let mut zh_total_skipped = 0usize;
             let mut char_table = CharPinyinTable::new();
 
-            for rel in [
-                "cn_dicts/8105.dict.yaml",
-                "cn_dicts/base.dict.yaml",
-                "cn_dicts/ext.dict.yaml",
-                "cn_dicts/others.dict.yaml",
+            for file in [
+                "8105.dict.yaml",
+                "base.dict.yaml",
+                "ext.dict.yaml",
+                "others.dict.yaml",
             ] {
-                let p = rime_ice.join(rel);
+                let p = cn_dicts.join(file);
                 if p.exists() {
                     let (entries, st) = load_zh_yaml_with_chars(&p, &mut char_table)?;
                     zh_total_parsed += st.entries;
@@ -311,7 +315,7 @@ fn cmd_build(
                 t0.elapsed().as_secs_f64()
             );
 
-            let tencent_path = rime_ice.join("cn_dicts/tencent.dict.yaml");
+            let tencent_path = cn_dicts.join("tencent.dict.yaml");
             if tencent_path.exists() {
                 let tt = Instant::now();
                 let (t_entries, t_parse) = load_zh_yaml_with_chars(&tencent_path, &mut char_table)?;
@@ -342,39 +346,70 @@ fn cmd_build(
     match source {
         DictSourceArg::Libime => {
             let en_txt = fcitx.join("en_dict.txt");
-            if en_txt.is_file() {
-                let (es, _) = load_libime_en(&en_txt)?;
-                en_entries.extend(es);
+            if !en_txt.is_file() {
+                return Err(format!("libime en_dict.txt not found: {}", en_txt.display()).into());
             }
+            let (es, _) = load_libime_en(&en_txt)?;
+            if es.is_empty() {
+                return Err(format!("no valid entries parsed from {}", en_txt.display()).into());
+            }
+            en_entries.extend(es);
+
             // Supplement curated developer terms (`C++`, `UTF-8`, `GitHub`, `K8s`, ...) and
             // ZH-EN mixed compounds (`B站`, `U盘`, `T恤`) without flattening `en_dict.txt`
             // general-vocabulary frequencies.
-            let en_ext = rime_ice.join("en_dicts/en_ext.dict.yaml");
+            let en_ext = en_dicts.join("en_ext.dict.yaml");
             if en_ext.is_file() {
                 let (es, _) = load_en_yaml(&en_ext)?;
                 en_entries.extend(es);
+            } else {
+                println!(
+                    "[en_sys] note: optional {} not found; skipping developer-term supplement",
+                    en_ext.display()
+                );
             }
         }
         DictSourceArg::RimeIce => {
             let melt_eng = rime_ice.join("melt_eng.dict.yaml");
-            if melt_eng.exists() {
+            if melt_eng.is_file() {
                 let (es, _) = load_en_yaml(&melt_eng)?;
                 en_entries.extend(es);
             } else {
-                for rel in ["en_dicts/en.dict.yaml", "en_dicts/en_ext.dict.yaml"] {
-                    let p = rime_ice.join(rel);
-                    if p.exists() {
+                let mut found_primary = false;
+                for file in ["en.dict.yaml", "en_ext.dict.yaml"] {
+                    let p = en_dicts.join(file);
+                    if p.is_file() {
                         let (es, _) = load_en_yaml(&p)?;
                         en_entries.extend(es);
+                        found_primary = true;
                     }
                 }
+                if !found_primary {
+                    return Err(format!(
+                        "no primary English YAML dictionary found under {}",
+                        rime_ice.display()
+                    )
+                    .into());
+                }
+            }
+            if en_entries.is_empty() {
+                return Err(format!(
+                    "no valid English dictionary entries found under {}",
+                    rime_ice.display()
+                )
+                .into());
             }
         }
     }
-    let cn_en = rime_ice.join("en_dicts/cn_en.txt");
+    let cn_en = en_dicts.join("cn_en.txt");
     if cn_en.is_file() {
         let (es, _) = load_cn_en_txt(&cn_en)?;
         en_entries.extend(es);
+    } else {
+        println!(
+            "[en_sys] note: optional {} not found; skipping ZH-EN mixed supplement",
+            cn_en.display()
+        );
     }
     for &word in SUPPLEMENTAL_EN_WORDS {
         en_entries.push(EnEntry {
@@ -409,6 +444,14 @@ fn cmd_import(
         .unwrap_or("")
         .to_ascii_lowercase();
 
+    if chars_path.is_some() && !matches!(ext.as_str(), "yaml" | "yml") {
+        return Err(format!(
+            "--chars is only supported for YAML (.yaml/.yml) dictionaries, not {}",
+            input.display()
+        )
+        .into());
+    }
+
     let (entries, parse_stats) = match ext.as_str() {
         "scel" => load_scel(input)?,
         "yaml" | "yml" => {
@@ -430,12 +473,6 @@ fn cmd_import(
             parse_stats.skipped
         )
         .into());
-    }
-
-    if let Some(parent) = output.parent()
-        && !parent.as_os_str().is_empty()
-    {
-        std::fs::create_dir_all(parent)?;
     }
 
     let build_opts = ZhBuildOptions {
@@ -482,11 +519,13 @@ fn load_engine(
     };
 
     let mut engine = Engine::new(sys_zh, en, lm, memory, DecoderConfig::default());
+    let mut seen_ext: HashSet<PathBuf> = HashSet::with_capacity(ext_paths.len());
     for p in ext_paths {
-        let name = p.to_string_lossy().into_owned();
-        if engine.ext_dict_names().iter().any(|existing| existing == &name) {
-            return Err(format!("duplicate extension dictionary specified: {name}").into());
+        let canonical = std::fs::canonicalize(p).unwrap_or_else(|_| p.clone());
+        if !seen_ext.insert(canonical) {
+            return Err(format!("duplicate extension dictionary specified: {}", p.display()).into());
         }
+        let name = p.to_string_lossy().into_owned();
         let dict = ZhDict::open(p)?;
         engine.mount_ext_dict(name, dict);
     }

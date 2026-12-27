@@ -4,7 +4,7 @@
 //! - Tab-separated: `word\tpinyin\tweight`, `word\tpinyin`, `pinyin\tword[\tweight]`
 //! - Space-separated: `pinyin word [weight]` (including `'zhong'guo 中国`), `word pinyin [weight]`
 
-use crate::{CompileError, ParseStats, ZhEntry};
+use crate::{parse_weight, CompileError, ParseStats, ZhEntry};
 use mei_core::syllable::{parse_pinyin_sequence, SyllableId};
 use std::fs;
 use std::path::Path;
@@ -126,15 +126,6 @@ fn parse_pinyin_tokens(toks: &[&str]) -> Option<Vec<SyllableId>> {
         out.extend(parse_pinyin_flexible(tok)?);
     }
     if out.is_empty() { None } else { Some(out) }
-}
-
-fn parse_weight(s: &str) -> Option<f64> {
-    let w: f64 = s.parse().ok()?;
-    if w.is_finite() && w >= 0.0 {
-        Some(w)
-    } else {
-        None
-    }
 }
 
 #[cfg(test)]

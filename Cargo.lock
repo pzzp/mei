@@ -391,7 +391,6 @@ name = "mei-dictc"
 version = "0.1.0"
 dependencies = [
  "bytemuck",
- "crc32fast",
  "mei-core",
 ]
 

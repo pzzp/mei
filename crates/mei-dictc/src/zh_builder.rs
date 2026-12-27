@@ -8,7 +8,6 @@ use mei_core::format::{
 };
 use mei_core::syllable::{pack_syllable_initials, SyllableId, SYLLABLE_COUNT};
 use std::collections::{HashMap, VecDeque};
-use std::fs;
 use std::path::Path;
 
 /// Temperature scaling applied to `ln((w + 1) / denom)` for system main dictionaries.
@@ -18,7 +17,6 @@ use std::path::Path;
 const MAIN_LN_TEMPERATURE: f64 = 0.84;
 const MAIN_LN_MIN: f64 = -18.0;
 const MAIN_LN_MAX: f64 = -2.5;
-const SCORED_LN_MAX: f32 = -0.01;
 const MIN_EFFECTIVE_DENOM_RATIO: f64 = 30.0;
 
 /// Chinese dictionary entry with pre-calibrated natural-log probability `ln P(word, reading)`,
@@ -86,24 +84,13 @@ pub fn build_zh_dict(
         })
         .collect();
 
-    deduped.sort_by(|a, b| a.syllables.cmp(&b.syllables).then_with(|| a.word.cmp(&b.word)));
-    let mut write_idx = 0usize;
-    for read_idx in 0..deduped.len() {
-        if write_idx > 0
-            && deduped[write_idx - 1].syllables == deduped[read_idx].syllables
-            && deduped[write_idx - 1].word == deduped[read_idx].word
-        {
-            if deduped[read_idx].weight > deduped[write_idx - 1].weight {
-                deduped[write_idx - 1].weight = deduped[read_idx].weight;
-            }
-        } else {
-            if write_idx != read_idx {
-                deduped.swap(write_idx, read_idx);
-            }
-            write_idx += 1;
-        }
-    }
-    deduped.truncate(write_idx);
+    deduped.sort_by(|a, b| {
+        a.syllables
+            .cmp(&b.syllables)
+            .then_with(|| a.word.cmp(&b.word))
+            .then_with(|| b.weight.total_cmp(&a.weight))
+    });
+    deduped.dedup_by(|a, b| a.syllables == b.syllables && a.word == b.word);
 
     let scores_q = score_entries(&deduped, opts);
     let keyed: Vec<(String, Vec<SyllableId>, i16)> = deduped
@@ -120,6 +107,12 @@ pub fn build_zh_dict_scored(
     entries: Vec<ScoredZhEntry>,
     opts: &ZhBuildOptions,
 ) -> Result<(Vec<u8>, ZhBuildStats), CompileError> {
+    if opts.is_extension {
+        return Err(CompileError::InvalidInput(
+            "build_zh_dict_scored does not support extension dicts".into(),
+        ));
+    }
+
     let input_entries = entries.len();
     let mut deduped: Vec<ScoredZhEntry> = entries
         .into_iter()
@@ -133,33 +126,19 @@ pub fn build_zh_dict_scored(
         })
         .collect();
 
-    deduped.sort_by(|a, b| a.syllables.cmp(&b.syllables).then_with(|| a.word.cmp(&b.word)));
-    let mut write_idx = 0usize;
-    for read_idx in 0..deduped.len() {
-        if write_idx > 0
-            && deduped[write_idx - 1].syllables == deduped[read_idx].syllables
-            && deduped[write_idx - 1].word == deduped[read_idx].word
-        {
-            if deduped[read_idx].ln_prob > deduped[write_idx - 1].ln_prob {
-                deduped[write_idx - 1].ln_prob = deduped[read_idx].ln_prob;
-            }
-        } else {
-            if write_idx != read_idx {
-                deduped.swap(write_idx, read_idx);
-            }
-            write_idx += 1;
-        }
-    }
-    deduped.truncate(write_idx);
+    deduped.sort_by(|a, b| {
+        a.syllables
+            .cmp(&b.syllables)
+            .then_with(|| a.word.cmp(&b.word))
+            .then_with(|| b.ln_prob.total_cmp(&a.ln_prob))
+    });
+    deduped.dedup_by(|a, b| a.syllables == b.syllables && a.word == b.word);
 
     let keyed: Vec<(String, Vec<SyllableId>, i16)> = deduped
         .into_iter()
-        .map(|e| {
-            let clamped = e.ln_prob.clamp(MAIN_LN_MIN as f32, SCORED_LN_MAX);
-            (e.word, e.syllables, quantize_ln(clamped))
-        })
+        .map(|e| (e.word, e.syllables, quantize_ln(e.ln_prob.clamp(-32.0, 0.0))))
         .collect();
-    compile_zh_dict(keyed, input_entries, opts, !opts.is_extension)
+    compile_zh_dict(keyed, input_entries, opts, true)
 }
 
 /// Shared trie / BFS / initial-shortcut / binary serialization core.
@@ -381,7 +360,7 @@ pub fn write_zh_dict<P: AsRef<Path>>(
     opts: &ZhBuildOptions,
 ) -> Result<ZhBuildStats, CompileError> {
     let (bytes, stats) = build_zh_dict(entries, opts)?;
-    fs::write(path, bytes)?;
+    crate::write_image_atomic(path.as_ref(), &bytes)?;
     Ok(stats)
 }
 
@@ -392,7 +371,7 @@ pub fn write_zh_dict_scored<P: AsRef<Path>>(
     opts: &ZhBuildOptions,
 ) -> Result<ZhBuildStats, CompileError> {
     let (bytes, stats) = build_zh_dict_scored(entries, opts)?;
-    fs::write(path, bytes)?;
+    crate::write_image_atomic(path.as_ref(), &bytes)?;
     Ok(stats)
 }
 
@@ -593,6 +572,71 @@ mod tests {
         assert!((di_hits[0].1 - (-7.07)).abs() < 0.01);
         assert_eq!(di_hits[1].0, "的");
         assert!((di_hits[1].1 - (-11.13)).abs() < 0.01);
+    }
+
+    #[test]
+    fn scored_zh_dict_preserves_deep_negative_probs_and_rejects_extension() {
+        let entries = vec![
+            ScoredZhEntry {
+                word: "勃".into(),
+                syllables: vec![lookup_exact("bei").unwrap()],
+                ln_prob: -26.29,
+            },
+            ScoredZhEntry {
+                word: "佛".into(),
+                syllables: vec![lookup_exact("bi").unwrap()],
+                ln_prob: -21.70,
+            },
+            ScoredZhEntry {
+                word: "极".into(),
+                syllables: vec![lookup_exact("ji").unwrap()],
+                ln_prob: -40.0, // clamped to -32.0
+            },
+            ScoredZhEntry {
+                word: "一".into(),
+                syllables: vec![lookup_exact("yi").unwrap()],
+                ln_prob: 0.0, // legal probability boundary preserved
+            },
+        ];
+        let (bytes, _) = build_zh_dict_scored(entries.clone(), &ZhBuildOptions::default()).unwrap();
+        let dict = ZhDict::from_bytes(&bytes).unwrap();
+        assert!(dict.is_lm_calibrated());
+        assert!(!dict.is_extension());
+
+        let bei = dict
+            .lookup_exact(&[lookup_exact("bei").unwrap()], 1)
+            .next()
+            .unwrap();
+        assert_eq!(bei.0, "勃");
+        assert!((bei.1 - (-26.29)).abs() < 0.002);
+
+        let bi = dict
+            .lookup_exact(&[lookup_exact("bi").unwrap()], 1)
+            .next()
+            .unwrap();
+        assert_eq!(bi.0, "佛");
+        assert!((bi.1 - (-21.70)).abs() < 0.002);
+
+        let ji = dict
+            .lookup_exact(&[lookup_exact("ji").unwrap()], 1)
+            .next()
+            .unwrap();
+        assert!((ji.1 - (-32.0)).abs() < 0.002);
+
+        let yi = dict
+            .lookup_exact(&[lookup_exact("yi").unwrap()], 1)
+            .next()
+            .unwrap();
+        assert!((yi.1 - 0.0).abs() < 0.002);
+
+        let ext_opts = ZhBuildOptions {
+            is_extension: true,
+            ..Default::default()
+        };
+        assert!(matches!(
+            build_zh_dict_scored(entries, &ext_opts),
+            Err(CompileError::InvalidInput(_))
+        ));
     }
 
     #[test]

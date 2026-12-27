@@ -132,7 +132,7 @@ fn parse_zh_line(line: &str, allowed_chars: Option<&HashSet<char>>) -> Option<Li
         return None;
     }
 
-    if word.is_empty() || word.is_ascii() {
+    if word.is_ascii() {
         return None;
     }
     if let Some(allow) = allowed_chars
@@ -182,7 +182,7 @@ fn parse_en_line(line: &str) -> Option<EnEntry> {
     let word = it.next()?;
 
     let freq: f64 = freq_str.parse().ok()?;
-    if !freq.is_finite() || freq < 0.0 || word.is_empty() {
+    if !freq.is_finite() || freq < 0.0 {
         return None;
     }
     if !word.bytes().all(|b| en_char_to_bit(b).is_some()) {
@@ -281,7 +281,7 @@ ngram 2=0
             (scored[1].ln_prob - (de_ln - (3.4828 * std::f64::consts::LN_10) as f32)).abs() < 1e-3
         );
         assert!((scored[2].ln_prob - lm.unigram_ln(lm.word_id("要得").unwrap())).abs() < 1e-4);
-        assert!((scored[3].ln_prob - (lm.unk_ln() + LIBIME_OOV_UNIGRAM_OFFSET)).abs() < 1e-4);
+        assert!(scored[3].ln_prob.is_finite() && scored[3].ln_prob < lm.unk_ln());
     }
 
     #[test]

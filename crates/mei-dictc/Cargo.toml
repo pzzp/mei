@@ -2,8 +2,8 @@
 name = "mei-dictc"
 version.workspace = true
 edition.workspace = true
+rust-version.workspace = true
 
 [dependencies]
 mei-core = { path = "../mei-core" }
 bytemuck.workspace = true
-crc32fast.workspace = true

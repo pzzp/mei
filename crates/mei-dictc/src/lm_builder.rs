@@ -9,8 +9,7 @@ use crate::CompileError;
 use mei_core::format::{hash_word, quantize_ln, serialize_image, LmBigram, LmUnigram, MAGIC_LM};
 use mei_core::lm::StaticLm;
 use std::collections::HashMap;
-use std::f32::consts::LN_10;
-use std::fs::{self, File};
+use std::fs::File;
 use std::hash::{BuildHasher, Hasher};
 use std::io::{BufRead, BufReader};
 use std::path::Path;
@@ -24,8 +23,6 @@ pub struct LmBuildOptions {
     /// Optional lower bound on natural-log bigram probability `ln P(curr | prev)`.
     /// Bigrams below this threshold are pruned during compilation.
     pub min_bigram_ln: Option<f32>,
-    /// Optional lower bound on natural-log trigram probability `ln P(w2 | w0, w1)`.
-    pub min_trigram_ln: Option<f32>,
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -36,7 +33,6 @@ pub struct LmBuildStats {
     pub skipped_bigrams: usize,
     pub pruned_bigrams: usize,
     pub skipped_trigrams: usize,
-    pub pruned_trigrams: usize,
     pub hash_collisions: usize,
     pub image_bytes: usize,
 }
@@ -89,12 +85,19 @@ pub fn build_lm_from_reader<R: BufRead>(
 
     // Phase 1: locate `\1-grams:` while optionally reading `\data\` counts for pre-allocation.
     let mut found_unigrams = false;
+    let mut first_line = true;
     loop {
         line.clear();
         if reader.read_line(&mut line)? == 0 {
             break;
         }
-        let s = line.trim();
+        let raw = if first_line {
+            first_line = false;
+            line.strip_prefix('\u{feff}').unwrap_or(&line)
+        } else {
+            &line
+        };
+        let s = raw.trim();
         if s == "\\1-grams:" {
             found_unigrams = true;
             break;
@@ -123,6 +126,7 @@ pub fn build_lm_from_reader<R: BufRead>(
     // Phase 2: stream `\1-grams:`.
     let mut raw_unigrams: Vec<(u64, String, LmUnigram)> = Vec::with_capacity(est_unigrams);
     let mut reached_bigrams = false;
+    let mut saw_end = false;
 
     loop {
         line.clear();
@@ -136,6 +140,8 @@ pub fn build_lm_from_reader<R: BufRead>(
         if s.starts_with('\\') {
             if s == "\\2-grams:" {
                 reached_bigrams = true;
+            } else if s == "\\end\\" {
+                saw_end = true;
             }
             break;
         }
@@ -162,6 +168,7 @@ pub fn build_lm_from_reader<R: BufRead>(
         a.0.cmp(&b.0)
             .then_with(|| b.2.log_prob_q.cmp(&a.2.log_prob_q))
             .then_with(|| a.1.cmp(&b.1))
+            .then_with(|| b.2.backoff_q.cmp(&a.2.backoff_q))
     });
 
     let mut unigram_hashes: Vec<u64> = Vec::with_capacity(raw_unigrams.len());
@@ -212,14 +219,15 @@ pub fn build_lm_from_reader<R: BufRead>(
             if s.starts_with('\\') {
                 if s == "\\3-grams:" {
                     reached_trigrams = true;
+                } else if s == "\\end\\" {
+                    saw_end = true;
                 }
                 break;
             }
 
-            let Some((prob_s, prev, curr, bo_s)) = split_bigram_line(s) else {
-                skipped_bigrams += 1;
-                continue;
-            };
+            let (prob_s, prev, curr, bo_s) = split_bigram_line(s).ok_or_else(|| {
+                CompileError::Parse(format!("malformed ARPA 2-gram line: {s:?}"))
+            })?;
             let (Some(&prev_id), Some(&curr_id)) = (word_to_id.get(prev), word_to_id.get(curr)) else {
                 skipped_bigrams += 1;
                 continue;
@@ -247,7 +255,11 @@ pub fn build_lm_from_reader<R: BufRead>(
         }
     }
 
-    raw_bigrams.sort_unstable_by(|a, b| a.0.cmp(&b.0).then_with(|| b.1.log_prob_q.cmp(&a.1.log_prob_q)));
+    raw_bigrams.sort_unstable_by(|a, b| {
+        a.0.cmp(&b.0)
+            .then_with(|| b.1.log_prob_q.cmp(&a.1.log_prob_q))
+            .then_with(|| b.1.backoff_q.cmp(&a.1.backoff_q))
+    });
     let mut bigram_keys: Vec<u64> = Vec::with_capacity(raw_bigrams.len());
     let mut bigram_entries: Vec<LmBigram> = Vec::with_capacity(raw_bigrams.len());
     for (k, entry) in raw_bigrams {
@@ -265,10 +277,8 @@ pub fn build_lm_from_reader<R: BufRead>(
         0
     });
     let mut skipped_trigrams = 0usize;
-    let mut pruned_trigrams = 0usize;
 
     if reached_trigrams {
-        let min_trigram_ln = opts.min_trigram_ln;
         loop {
             line.clear();
             if reader.read_line(&mut line)? == 0 {
@@ -279,14 +289,16 @@ pub fn build_lm_from_reader<R: BufRead>(
                 continue;
             }
             if s.starts_with('\\') {
+                if s == "\\end\\" {
+                    saw_end = true;
+                }
                 // Stop at `\4-grams:` or `\end\`.
                 break;
             }
 
-            let Some((prob_s, w0, w1, w2)) = split_trigram_line(s) else {
-                skipped_trigrams += 1;
-                continue;
-            };
+            let (prob_s, w0, w1, w2) = split_trigram_line(s).ok_or_else(|| {
+                CompileError::Parse(format!("malformed ARPA 3-gram line: {s:?}"))
+            })?;
             let (Some(&id0), Some(&id1), Some(&id2)) =
                 (word_to_id.get(w0), word_to_id.get(w1), word_to_id.get(w2))
             else {
@@ -294,12 +306,6 @@ pub fn build_lm_from_reader<R: BufRead>(
                 continue;
             };
             let ln_prob = parse_arpa_ln(prob_s, "3-gram prob")?;
-            if let Some(min_ln) = min_trigram_ln
-                && ln_prob < min_ln
-            {
-                pruned_trigrams += 1;
-                continue;
-            }
 
             let bg_key = ((id0 as u64) << 32) | (id1 as u64);
             let Ok(bg_idx) = bigram_keys.binary_search(&bg_key) else {
@@ -311,6 +317,21 @@ pub fn build_lm_from_reader<R: BufRead>(
             let tri_key = ((bg_id as u64) << 32) | (id2 as u64);
             raw_trigrams.push((tri_key, quantize_ln(ln_prob)));
         }
+    }
+
+    while !saw_end {
+        line.clear();
+        if reader.read_line(&mut line)? == 0 {
+            break;
+        }
+        if line.trim() == "\\end\\" {
+            saw_end = true;
+        }
+    }
+    if !saw_end {
+        return Err(CompileError::Parse(
+            "truncated ARPA input missing \\end\\".into(),
+        ));
     }
 
     drop(word_to_id);
@@ -353,7 +374,6 @@ pub fn build_lm_from_reader<R: BufRead>(
         skipped_bigrams,
         pruned_bigrams,
         skipped_trigrams,
-        pruned_trigrams,
         hash_collisions,
         image_bytes: bytes.len(),
     };
@@ -377,13 +397,13 @@ pub fn write_lm_from_arpa<P: AsRef<Path>, Q: AsRef<Path>>(
     opts: &LmBuildOptions,
 ) -> Result<LmBuildStats, CompileError> {
     let (bytes, stats) = build_lm_from_file(arpa_path, opts)?;
-    fs::write(out_path, bytes)?;
+    crate::write_image_atomic(out_path.as_ref(), &bytes)?;
     Ok(stats)
 }
 
 #[inline]
 fn parse_arpa_ln(s: &str, kind: &str) -> Result<f32, CompileError> {
-    let v: f32 = s
+    let v: f64 = s
         .parse()
         .map_err(|_| CompileError::Parse(format!("invalid ARPA {kind}: {s:?}")))?;
     if v.is_nan() || (v.is_sign_positive() && v.is_infinite()) {
@@ -391,7 +411,19 @@ fn parse_arpa_ln(s: &str, kind: &str) -> Result<f32, CompileError> {
             "non-finite ARPA {kind}: {s:?}"
         )));
     }
-    Ok(if v.is_infinite() { -32.0 } else { v * LN_10 })
+    if v.is_infinite() {
+        return Ok(-32.0);
+    }
+    let ln = v * std::f64::consts::LN_10;
+    if ln.is_sign_positive() && (!ln.is_finite() || ln > f32::MAX as f64) {
+        return Err(CompileError::Parse(format!(
+            "ARPA {kind} overflow: {s:?}"
+        )));
+    }
+    if !ln.is_finite() || ln <= -32.0 {
+        return Ok(-32.0);
+    }
+    Ok(ln as f32)
 }
 
 #[inline]
@@ -436,6 +468,7 @@ fn split_trigram_line(s: &str) -> Option<(&str, &str, &str, &str)> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::f32::consts::LN_10;
     use std::io::Cursor;
 
     const SAMPLE_ARPA: &str = "\
@@ -526,7 +559,6 @@ ngram 2=2
 ";
         let opts = LmBuildOptions {
             min_bigram_ln: Some(-5.0),
-            min_trigram_ln: None,
         };
         let (bytes, stats) = build_lm_from_reader(Cursor::new(space_arpa), &opts).unwrap();
         assert_eq!(stats.bigram_count, 1);
@@ -618,5 +650,68 @@ ngram 2=999999999999999999
             build_lm_from_reader(Cursor::new(malicious_hint), &LmBuildOptions::default()).unwrap();
         assert_eq!(stats.unigram_count, 1);
         assert_eq!(stats.bigram_count, 1);
+    }
+
+    #[test]
+    fn rejects_truncated_arpa_missing_end_marker() {
+        for truncated in [
+            "\\1-grams:\n-1.0\t我\n",
+            "\\1-grams:\n-1.0\t我\n\\2-grams:\n-0.5\t我 我\n",
+            "\\1-grams:\n-1.0\t我\n\\2-grams:\n-0.5\t我 我\n\\3-grams:\n-0.2\t我 我 我\n",
+            "\\1-grams:\n-1.0\t我\n\\2-grams:\n-0.5\t我 我\n\\3-grams:\n-0.2\t我 我 我\n\\4-grams:\n-0.1\t我 我 我 我\n",
+        ] {
+            assert!(
+                matches!(
+                    build_lm_from_reader(Cursor::new(truncated), &LmBuildOptions::default()),
+                    Err(CompileError::Parse(_))
+                ),
+                "expected Parse error for truncated ARPA: {truncated:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn handles_utf8_bom_extreme_finite_floats_and_malformed_ngrams() {
+        // Leading UTF-8 BOM + negative extreme finite float (-2e38) clamps cleanly to -32.0.
+        let bom_and_underflow = "\u{feff}\\1-grams:\n-2e38\t我\t-2e38\n\\end\\\n";
+        let (bytes, stats) =
+            build_lm_from_reader(Cursor::new(bom_and_underflow), &LmBuildOptions::default())
+                .unwrap();
+        assert_eq!(stats.unigram_count, 1);
+        let lm = StaticLm::from_bytes(&bytes).unwrap();
+        let wo = lm.word_id("我").unwrap();
+        assert!((lm.unigram_ln(wo) - (-32.0)).abs() < 0.002);
+        assert!((lm.backoff_ln(wo) - (-32.0)).abs() < 0.002);
+
+        // Positive extreme finite float (+2e38) overflows to Parse error without panicking.
+        for overflow in [
+            "\\1-grams:\n2e38\t我\n\\end\\\n",
+            "\\1-grams:\n-1.0\t我\t2e38\n\\end\\\n",
+            "\\1-grams:\n-1.0\t我\n\\2-grams:\n2e38\t我 我\n\\end\\\n",
+        ] {
+            assert!(
+                matches!(
+                    build_lm_from_reader(Cursor::new(overflow), &LmBuildOptions::default()),
+                    Err(CompileError::Parse(_))
+                ),
+                "expected overflow Parse error for: {overflow:?}"
+            );
+        }
+
+        // Malformed 2-gram / 3-gram lines (wrong column counts) return Parse error.
+        for malformed in [
+            "\\1-grams:\n-1.0\t我\n\\2-grams:\n-0.5\t我\n\\end\\\n",
+            "\\1-grams:\n-1.0\t我\n\\2-grams:\n-0.5\t我 我 -0.1 extra\n\\end\\\n",
+            "\\1-grams:\n-1.0\t我\n\\2-grams:\n-0.5\t我 我\n\\3-grams:\n-0.2\t我 我\n\\end\\\n",
+            "\\1-grams:\n-1.0\t我\n\\2-grams:\n-0.5\t我 我\n\\3-grams:\n-0.2\t我 我 我 -0.1 extra\n\\end\\\n",
+        ] {
+            assert!(
+                matches!(
+                    build_lm_from_reader(Cursor::new(malformed), &LmBuildOptions::default()),
+                    Err(CompileError::Parse(_))
+                ),
+                "expected malformed n-gram Parse error for: {malformed:?}"
+            );
+        }
     }
 }

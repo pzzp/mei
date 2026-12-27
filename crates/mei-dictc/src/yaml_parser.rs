@@ -4,8 +4,8 @@
 //! (e.g. `tencent.dict.yaml`'s `[text, weight]` auto-annotated via a `CharPinyinTable`
 //! using Rime's 5% polyphone weight ratio threshold).
 
-use crate::{CompileError, EnEntry, ParseStats, ZhEntry};
-use mei_core::syllable::{lookup_exact, SyllableId};
+use crate::{parse_weight, CompileError, EnEntry, ParseStats, ZhEntry};
+use mei_core::syllable::{parse_pinyin_sequence, SyllableId};
 use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -298,29 +298,17 @@ fn parse_inline_list(rest: &str) -> Option<Vec<String>> {
     Some(items)
 }
 
-fn parse_lowercase_pinyin(code: &str) -> Option<Vec<SyllableId>> {
-    let mut out = Vec::new();
-    for tok in code.split_whitespace() {
-        out.push(lookup_exact(tok)?);
-    }
-    if out.is_empty() { None } else { Some(out) }
-}
-
-fn parse_weight(s: &str) -> Option<f64> {
-    let w: f64 = s.trim().parse().ok()?;
-    if w.is_finite() && w >= 0.0 {
-        Some(w)
-    } else {
-        None
-    }
-}
-
 fn resolve_import_path(base_dir: &Path, table: &str) -> PathBuf {
-    if table.ends_with(".dict.yaml") {
-        base_dir.join(table)
-    } else {
-        base_dir.join(format!("{table}.dict.yaml"))
+    let mut path = base_dir.to_path_buf();
+    let mut segs = table.split('/').filter(|s| !s.is_empty()).peekable();
+    while let Some(seg) = segs.next() {
+        if segs.peek().is_none() && !seg.ends_with(".dict.yaml") {
+            path.push(format!("{seg}.dict.yaml"));
+        } else {
+            path.push(seg);
+        }
     }
+    path
 }
 
 fn parse_zh_body(
@@ -330,6 +318,7 @@ fn parse_zh_body(
     out: &mut Vec<ZhEntry>,
 ) -> ParseStats {
     let mut stats = ParseStats::default();
+    let mut parts: Vec<&str> = Vec::with_capacity(4);
 
     for raw_line in body.lines() {
         let line = raw_line.trim_end_matches('\r');
@@ -337,8 +326,13 @@ fn parse_zh_body(
         if trimmed.is_empty() || trimmed.starts_with('#') {
             continue;
         }
-        let parts: Vec<&str> = line.split('\t').collect();
-        let Some(word) = parts.get(header.text_col).map(|s| s.trim()).filter(|s| !s.is_empty()) else {
+        parts.clear();
+        parts.extend(line.split('\t'));
+        let Some(word) = parts
+            .get(header.text_col)
+            .map(|s| s.trim())
+            .filter(|s| !s.is_empty() && !s.is_ascii())
+        else {
             stats.skipped += 1;
             continue;
         };
@@ -360,7 +354,7 @@ fn parse_zh_body(
             .map(|s| s.trim())
             .filter(|s| !s.is_empty())
         {
-            let Some(syllables) = parse_lowercase_pinyin(code_str) else {
+            let Some(syllables) = parse_pinyin_sequence(code_str) else {
                 stats.skipped += 1;
                 continue;
             };
@@ -427,17 +421,21 @@ pub fn load_zh_yaml_with_chars<P: AsRef<Path>>(
     let mut visited = HashSet::new();
     let mut entries = Vec::new();
     let mut stats = ParseStats::default();
-    load_zh_yaml_rec(path.as_ref(), char_table, &mut visited, &mut entries, &mut stats)?;
+    load_yaml_rec(path.as_ref(), &mut visited, &mut stats, &mut |body, header| {
+        parse_zh_body(body, header, char_table, &mut entries)
+    })?;
     Ok((entries, stats))
 }
 
-fn load_zh_yaml_rec(
+fn load_yaml_rec<F>(
     path: &Path,
-    char_table: &mut CharPinyinTable,
     visited: &mut HashSet<PathBuf>,
-    entries: &mut Vec<ZhEntry>,
     stats: &mut ParseStats,
-) -> Result<(), CompileError> {
+    parse_body: &mut F,
+) -> Result<(), CompileError>
+where
+    F: FnMut(&str, &YamlHeader) -> ParseStats,
+{
     let canon = fs::canonicalize(path)
         .map_err(|e| std::io::Error::new(e.kind(), format!("{}: {e}", path.display())))?;
     if !visited.insert(canon) {
@@ -452,16 +450,16 @@ fn load_zh_yaml_rec(
 
     for table in &header.import_tables {
         let import_path = resolve_import_path(base_dir, table);
-        load_zh_yaml_rec(&import_path, char_table, visited, entries, stats)?;
+        load_yaml_rec(&import_path, visited, stats, parse_body)?;
     }
 
-    let body_stats = parse_zh_body(body, &header, char_table, entries);
-    stats.merge(body_stats);
+    stats.merge(parse_body(body, &header));
     Ok(())
 }
 
 fn parse_en_body(body: &str, header: &YamlHeader, out: &mut Vec<EnEntry>) -> ParseStats {
     let mut stats = ParseStats::default();
+    let mut parts: Vec<&str> = Vec::with_capacity(4);
 
     for raw_line in body.lines() {
         let line = raw_line.trim_end_matches('\r');
@@ -469,7 +467,8 @@ fn parse_en_body(body: &str, header: &YamlHeader, out: &mut Vec<EnEntry>) -> Par
         if trimmed.is_empty() || trimmed.starts_with('#') {
             continue;
         }
-        let parts: Vec<&str> = line.split('\t').collect();
+        parts.clear();
+        parts.extend(line.split('\t'));
         let Some(word) = parts.get(header.text_col).map(|s| s.trim()).filter(|s| !s.is_empty()) else {
             stats.skipped += 1;
             continue;
@@ -517,36 +516,10 @@ pub fn load_en_yaml<P: AsRef<Path>>(path: P) -> Result<(Vec<EnEntry>, ParseStats
     let mut visited = HashSet::new();
     let mut entries = Vec::new();
     let mut stats = ParseStats::default();
-    load_en_yaml_rec(path.as_ref(), &mut visited, &mut entries, &mut stats)?;
+    load_yaml_rec(path.as_ref(), &mut visited, &mut stats, &mut |body, header| {
+        parse_en_body(body, header, &mut entries)
+    })?;
     Ok((entries, stats))
-}
-
-fn load_en_yaml_rec(
-    path: &Path,
-    visited: &mut HashSet<PathBuf>,
-    entries: &mut Vec<EnEntry>,
-    stats: &mut ParseStats,
-) -> Result<(), CompileError> {
-    let canon = fs::canonicalize(path)
-        .map_err(|e| std::io::Error::new(e.kind(), format!("{}: {e}", path.display())))?;
-    if !visited.insert(canon) {
-        return Ok(());
-    }
-
-    let content = fs::read_to_string(path)
-        .map_err(|e| std::io::Error::new(e.kind(), format!("{}: {e}", path.display())))?;
-    let source = path.display().to_string();
-    let (header, body) = split_yaml_header(&content, &source)?;
-    let base_dir = path.parent().unwrap_or_else(|| Path::new("."));
-
-    for table in &header.import_tables {
-        let import_path = resolve_import_path(base_dir, table);
-        load_en_yaml_rec(&import_path, visited, entries, stats)?;
-    }
-
-    let body_stats = parse_en_body(body, &header, entries);
-    stats.merge(body_stats);
-    Ok(())
 }
 
 /// Parses Rime `cn_en.txt` mixed Chinese-English table text (`word\tcode[\tweight]`).
@@ -570,7 +543,8 @@ pub fn parse_cn_en_txt_str(content: &str) -> (Vec<EnEntry>, ParseStats) {
             stats.skipped += 1;
             continue;
         };
-        let weight = match parts.next() {
+        let weight = match parts.next().map(str::trim) {
+            Some("") | None => 1.0,
             Some(ws) => match parse_weight(ws) {
                 Some(w) => w,
                 None => {
@@ -578,7 +552,6 @@ pub fn parse_cn_en_txt_str(content: &str) -> (Vec<EnEntry>, ParseStats) {
                     continue;
                 }
             },
-            None => 1.0,
         };
         entries.push(EnEntry {
             word: word.to_owned(),
@@ -600,6 +573,7 @@ pub fn load_cn_en_txt<P: AsRef<Path>>(path: P) -> Result<(Vec<EnEntry>, ParseSta
 #[cfg(test)]
 mod tests {
     use super::*;
+    use mei_core::syllable::lookup_exact;
     use std::time::{SystemTime, UNIX_EPOCH};
 
     fn temp_dir(tag: &str) -> PathBuf {
@@ -800,5 +774,55 @@ name: zh_self
         assert!(en_err.contains("nope_en.dict.yaml"), "unexpected error: {en_err}");
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn rejects_lowercase_ascii_words_in_zh_yaml() {
+        let yaml = "\
+---
+name: ascii_filter
+...
+an\tan\t100
+ai\tai
+zhong\tzhong\t50
+中国\tZhong Guo\t200
+";
+        let (entries, stats) = parse_zh_yaml_str(yaml, None).unwrap();
+        assert_eq!(stats.entries, 1);
+        assert_eq!(stats.skipped, 3);
+        assert_eq!(entries[0].word, "中国");
+        assert_eq!(
+            entries[0].syllables,
+            vec![lookup_exact("zhong").unwrap(), lookup_exact("guo").unwrap()]
+        );
+    }
+
+    #[test]
+    fn cn_en_txt_treats_empty_third_column_as_default_weight() {
+        let text = "X光\txguang\t\nB站\tbzhan\t  \nU盘\tupan\t5.5\n坏\thuai\tnot_num\n";
+        let (entries, stats) = parse_cn_en_txt_str(text);
+        assert_eq!(stats.entries, 3);
+        assert_eq!(stats.skipped, 1);
+        assert_eq!(entries[0].weight, 1.0);
+        assert_eq!(entries[1].weight, 1.0);
+        assert_eq!(entries[2].weight, 5.5);
+    }
+
+    #[test]
+    fn resolve_import_path_pushes_segments_individually() {
+        let base = Path::new("root");
+        let p1 = resolve_import_path(base, "cn_dicts/8105");
+        assert_eq!(p1, base.join("cn_dicts").join("8105.dict.yaml"));
+        let comps1: Vec<_> = p1
+            .components()
+            .map(|c| c.as_os_str().to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(comps1, vec!["root", "cn_dicts", "8105.dict.yaml"]);
+
+        let p2 = resolve_import_path(base, "en_dicts/sub/en_ext.dict.yaml");
+        assert_eq!(
+            p2,
+            base.join("en_dicts").join("sub").join("en_ext.dict.yaml")
+        );
     }
 }

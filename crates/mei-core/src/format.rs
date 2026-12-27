@@ -1,11 +1,10 @@
 //! Shared zero-copy binary image format (little-endian, 8-byte aligned sections,
-//! CRC32 checksum) used by Chinese dictionaries, English dictionaries, and 2-gram LM.
+//! CRC32 checksum) used by Chinese dictionaries, English dictionaries, and 3-gram LM.
 
 use bytemuck::{Pod, Zeroable};
 use crc32fast::Hasher;
 use memmap2::Mmap;
 use std::fmt;
-use std::fs::File;
 use std::path::Path;
 
 #[cfg(not(target_endian = "little"))]
@@ -39,6 +38,14 @@ pub fn quantize_ln(ln_p: f32) -> i16 {
 #[inline]
 pub fn dequantize_ln(q: i16) -> f32 {
     q as f32 / PROB_SCALE
+}
+
+/// Numerically stable `ln(exp(a) + exp(b))` shared across LM mixture and user memory.
+#[inline]
+pub(crate) fn log_add_exp(a: f32, b: f32) -> f32 {
+    let hi = a.max(b);
+    let lo = a.min(b);
+    hi + (lo - hi).exp().ln_1p()
 }
 
 /// Deterministic 64-bit hash for UTF-8 word text (FNV-1a 64 + SplitMix64 avalanche).
@@ -203,7 +210,7 @@ pub struct MappedImage {
     sections: Vec<SectionDesc>,
 }
 
-const CHECKSUM_OFFSET: usize = 24;
+const CHECKSUM_OFFSET: usize = std::mem::offset_of!(ImageHeader, checksum);
 
 impl MappedImage {
     pub fn open<P: AsRef<Path>>(
@@ -211,7 +218,18 @@ impl MappedImage {
         expected_magic: [u8; 8],
         expected_sections: usize,
     ) -> Result<Self, FormatError> {
-        let file = File::open(path)?;
+        #[cfg(windows)]
+        let file = {
+            use std::os::windows::fs::OpenOptionsExt;
+            // FILE_SHARE_READ (1): allow concurrent readers while preventing in-place
+            // overwrite/truncation while memory-mapped.
+            std::fs::OpenOptions::new()
+                .read(true)
+                .share_mode(1)
+                .open(path)?
+        };
+        #[cfg(not(windows))]
+        let file = std::fs::File::open(path)?;
         // SAFETY: read-only mapping of an immutable compiled dictionary/LM image.
         let mmap = unsafe { Mmap::map(&file)? };
         Self::from_backing(Backing::Mmap(mmap), expected_magic, expected_sections)
@@ -370,4 +388,29 @@ fn compute_checksum(bytes: &[u8]) -> u32 {
     hasher.update(&[0u8; 4]);
     hasher.update(&bytes[CHECKSUM_OFFSET + 4..]);
     hasher.finalize()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn checksum_offset_and_image_roundtrip() {
+        assert_eq!(CHECKSUM_OFFSET, 24);
+        let raw = serialize_image(MAGIC_LM, FLAG_LM_CALIBRATED, &[b"hello", b"world!"]);
+        let img = MappedImage::from_bytes(&raw, MAGIC_LM, 2).unwrap();
+        assert_eq!(img.flags(), FLAG_LM_CALIBRATED);
+        assert_eq!(img.section_bytes(0), b"hello");
+        assert_eq!(img.section_bytes(1), b"world!");
+    }
+
+    #[test]
+    fn log_add_exp_is_symmetric_and_accurate() {
+        let a = -10.0f32;
+        let b = -10.5f32;
+        let expected = (a.exp() + b.exp()).ln();
+        assert!((log_add_exp(a, b) - expected).abs() < 1e-5);
+        assert!((log_add_exp(b, a) - expected).abs() < 1e-5);
+        assert!((log_add_exp(-5.0, -5.0) - (-5.0 + 2.0f32.ln())).abs() < 1e-5);
+    }
 }

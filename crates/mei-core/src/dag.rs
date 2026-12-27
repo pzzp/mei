@@ -65,6 +65,9 @@ impl SyllableDag {
         let len = input.floor_char_boundary(MAX_INPUT_LEN);
         let bytes = &input.as_bytes()[..len];
         let mut edges_from: Vec<Vec<SyllableEdge>> = vec![Vec::new(); len + 1];
+        // Marks the final `'g'` offset of any exact `-ng` syllable so Step 3 never
+        // slices that coda `'g'` into a bogus jianpin (e.g. `cangmang` -> `can+g`).
+        let mut ng_coda_positions = vec![false; len];
 
         for start in 0..len {
             let b0 = bytes[start];
@@ -88,6 +91,9 @@ impl SyllableDag {
                 let s = std::str::from_utf8(&bytes[start..start + span]).expect("ascii");
                 if let Some(id) = lookup_exact(s) {
                     exact_flags[span] = true;
+                    if s.ends_with("ng") {
+                        ng_coda_positions[start + span - 1] = true;
+                    }
                     out.push(SyllableEdge {
                         start: start as u16,
                         end: (start + span) as u16,
@@ -112,9 +118,11 @@ impl SyllableDag {
 
             // 2. Trailing incomplete prefix at end of input (e.g. "zhon" in "zhong" or "g" in "zhongg").
             let tail_span = len - start;
+            let mut has_tail_prefix_ge2 = false;
             if tail_span <= 5 && tail_span == max_span && !exact_flags[tail_span] {
                 let s = std::str::from_utf8(&bytes[start..len]).expect("ascii");
                 if let Some(range) = lookup_prefix_range(s) {
+                    has_tail_prefix_ge2 = tail_span >= 2;
                     let pen = if tail_span == 1 && len > 1 {
                         cfg.prefix_penalty - 1.30
                     } else {
@@ -131,41 +139,42 @@ impl SyllableDag {
             }
 
             // 3. Consonant initial jianpin (1-letter consonant or 2-letter zh/ch/sh).
-            // Never slice an onset consonant off a valid full syllable starting here
-            // (e.g. `d` inside `da`, `w` inside `wo`, `zh` inside `zhe`), and never
-            // emit before `i`/`u`/`v` which cannot begin a Mandarin syllable.
-            let has_exact_here = exact_flags[1..=max_span.min(6)].iter().any(|&f| f);
-            if !has_exact_here
-                && start + 1 < len
-                && !matches!(bytes[start + 1], b'i' | b'u' | b'v')
+            // Authoritative jianpin legality boundary: never slice an onset off a valid full
+            // syllable (`d` in `da`), a length >= 2 trailing prefix (`z` in `zhon`, `g` in
+            // `zhonggo`), or the coda `'g'` of a preceding `-ng` syllable (`g` in `cangmang` /
+            // `bangmang`); and never emit before `i`/`u`/`v` which cannot begin a syllable.
+            if !exact_flags[1..=max_span.min(6)].iter().any(|&f| f)
+                && !has_tail_prefix_ge2
+                && !ng_coda_positions[start]
             {
-                let s1 = std::str::from_utf8(&bytes[start..start + 1]).expect("ascii");
-                if let Some(range) = lookup_prefix_range(s1) {
-                    out.push(SyllableEdge {
-                        start: start as u16,
-                        end: (start + 1) as u16,
-                        range,
-                        kind: EdgeKind::Jianpin,
-                        penalty: cfg.jianpin_1_penalty,
-                    });
-                }
-            }
-            if !has_exact_here
-                && max_span >= 2
-                && start + 2 < len
-                && !matches!(bytes[start + 2], b'i' | b'u' | b'v')
-            {
-                let s2 = &bytes[start..start + 2];
-                if matches!(s2, b"zh" | b"ch" | b"sh") {
-                    let s2_str = std::str::from_utf8(s2).expect("ascii");
-                    if let Some(range) = lookup_prefix_range(s2_str) {
+                if start + 1 < len && !matches!(bytes[start + 1], b'i' | b'u' | b'v') {
+                    let s1 = std::str::from_utf8(&bytes[start..start + 1]).expect("ascii");
+                    if let Some(range) = lookup_prefix_range(s1) {
                         out.push(SyllableEdge {
                             start: start as u16,
-                            end: (start + 2) as u16,
+                            end: (start + 1) as u16,
                             range,
                             kind: EdgeKind::Jianpin,
-                            penalty: cfg.jianpin_2_penalty,
+                            penalty: cfg.jianpin_1_penalty,
                         });
+                    }
+                }
+                if max_span >= 2
+                    && start + 2 < len
+                    && !matches!(bytes[start + 2], b'i' | b'u' | b'v')
+                {
+                    let s2 = &bytes[start..start + 2];
+                    if matches!(s2, b"zh" | b"ch" | b"sh") {
+                        let s2_str = std::str::from_utf8(s2).expect("ascii");
+                        if let Some(range) = lookup_prefix_range(s2_str) {
+                            out.push(SyllableEdge {
+                                start: start as u16,
+                                end: (start + 2) as u16,
+                                range,
+                                kind: EdgeKind::Jianpin,
+                                penalty: cfg.jianpin_2_penalty,
+                            });
+                        }
                     }
                 }
             }
@@ -295,5 +304,55 @@ mod tests {
         assert!(dag.edges_from[0]
             .iter()
             .any(|e| e.end == 4 && e.kind == EdgeKind::Fuzzy && e.range.lo.as_str() == "zhong"));
+    }
+
+    #[test]
+    fn jianpin_blocks_tail_prefix_and_ng_coda_splits_while_preserving_valid_cases() {
+        let cfg = DagConfig::default();
+
+        // Trailing incomplete syllable prefix (`len >= 2`) must not split into jianpin.
+        let zhon = SyllableDag::build("zhon", &cfg);
+        assert!(!zhon.edges_from[0].iter().any(|e| e.kind == EdgeKind::Jianpin));
+        assert!(zhon.edges_from[0]
+            .iter()
+            .any(|e| e.end == 4 && e.kind == EdgeKind::Prefix));
+
+        let zhonggo = SyllableDag::build("zhonggo", &cfg);
+        assert!(!zhonggo.edges_from[5].iter().any(|e| e.kind == EdgeKind::Jianpin));
+        assert!(zhonggo.edges_from[5]
+            .iter()
+            .any(|e| e.end == 7 && e.kind == EdgeKind::Prefix));
+
+        // Coda `'g'` of exact `-ng` syllables (`cang`, `bang`) must not emit jianpin.
+        let cangmang = SyllableDag::build("cangmang", &cfg);
+        assert!(!cangmang.edges_from[3].iter().any(|e| e.kind == EdgeKind::Jianpin));
+        let bangmang = SyllableDag::build("bangmang", &cfg);
+        assert!(!bangmang.edges_from[3].iter().any(|e| e.kind == EdgeKind::Jianpin));
+
+        // Valid mid-sentence jianpin, pure jianpin, trailing 1/2-char prefix, and separator stay intact.
+        let haowguanxi = SyllableDag::build("haowguanxi", &cfg);
+        assert!(haowguanxi.edges_from[3]
+            .iter()
+            .any(|e| e.end == 4 && e.kind == EdgeKind::Jianpin));
+
+        let wxhn = SyllableDag::build("wxhn", &cfg);
+        assert!(wxhn.edges_from[0].iter().any(|e| e.end == 1 && e.kind == EdgeKind::Jianpin));
+        assert!(wxhn.edges_from[1].iter().any(|e| e.end == 2 && e.kind == EdgeKind::Jianpin));
+        assert!(wxhn.edges_from[2].iter().any(|e| e.end == 3 && e.kind == EdgeKind::Jianpin));
+        assert!(wxhn.edges_from[3].iter().any(|e| e.end == 4 && e.kind == EdgeKind::Prefix));
+
+        let zgrm = SyllableDag::build("zgrm", &cfg);
+        assert!(zgrm.edges_from[0].iter().any(|e| e.end == 1 && e.kind == EdgeKind::Jianpin));
+        assert!(zgrm.edges_from[3].iter().any(|e| e.end == 4 && e.kind == EdgeKind::Prefix));
+
+        let zhongg = SyllableDag::build("zhongg", &cfg);
+        assert!(zhongg.edges_from[0]
+            .iter()
+            .any(|e| e.end == 5 && e.kind == EdgeKind::Exact && e.range.lo.as_str() == "zhong"));
+        assert!(zhongg.edges_from[5].iter().any(|e| e.end == 6 && e.kind == EdgeKind::Prefix));
+
+        let beijingsh = SyllableDag::build("beijingsh", &cfg);
+        assert!(!beijingsh.edges_from[6].iter().any(|e| e.kind == EdgeKind::Jianpin));
+        assert!(beijingsh.edges_from[7].iter().any(|e| e.end == 9 && e.kind == EdgeKind::Prefix));
     }
 }

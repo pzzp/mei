@@ -14,6 +14,9 @@ pub mod zh_builder;
 use mei_core::format::FormatError;
 use mei_core::syllable::SyllableId;
 use std::fmt;
+use std::io::Write;
+use std::path::Path;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 pub use en_builder::{build_en_dict, write_en_dict, EnBuildOptions, EnBuildStats};
 pub use libime_parser::{
@@ -104,5 +107,103 @@ impl From<std::io::Error> for CompileError {
 impl From<FormatError> for CompileError {
     fn from(e: FormatError) -> Self {
         Self::Format(e)
+    }
+}
+
+/// Parses a non-negative finite dictionary weight.
+#[inline]
+pub(crate) fn parse_weight(s: &str) -> Option<f64> {
+    let w: f64 = s.trim().parse().ok()?;
+    (w.is_finite() && w >= 0.0).then_some(w)
+}
+
+/// Atomically writes a compiled binary image to `path` via a same-directory unique temporary
+/// file, `sync_all()`, and `std::fs::rename()`. Cleans up the temp file on any failure.
+pub(crate) fn write_image_atomic(path: &Path, bytes: &[u8]) -> Result<(), CompileError> {
+    if let Some(parent) = path.parent()
+        && !parent.as_os_str().is_empty()
+    {
+        std::fs::create_dir_all(parent)?;
+    }
+
+    static TMP_COUNTER: AtomicU64 = AtomicU64::new(0);
+    let seq = TMP_COUNTER.fetch_add(1, Ordering::Relaxed);
+    let dir = path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    let name = path
+        .file_name()
+        .map(|n| n.to_string_lossy())
+        .unwrap_or_default();
+    let tmp_path = dir.join(format!(".{name}.tmp.{}.{seq}", std::process::id()));
+
+    let write_res = (|| -> std::io::Result<()> {
+        let mut file = std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&tmp_path)?;
+        file.write_all(bytes)?;
+        file.sync_all()?;
+        Ok(())
+    })();
+
+    if let Err(e) = write_res {
+        let _ = std::fs::remove_file(&tmp_path);
+        return Err(e.into());
+    }
+
+    if let Err(e) = std::fs::rename(&tmp_path, path) {
+        let _ = std::fs::remove_file(&tmp_path);
+        return Err(e.into());
+    }
+
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::path::PathBuf;
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    fn temp_dir(tag: &str) -> PathBuf {
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        std::env::temp_dir().join(format!("mei_dictc_{tag}_{}_{nanos}", std::process::id()))
+    }
+
+    #[test]
+    fn write_image_atomic_creates_parents_replaces_and_leaves_no_tmp() {
+        let root = temp_dir("atomic");
+        let target = root.join("nested").join("dict.meidict");
+
+        write_image_atomic(&target, b"first-version").unwrap();
+        assert_eq!(std::fs::read(&target).unwrap(), b"first-version");
+
+        write_image_atomic(&target, b"second-version").unwrap();
+        assert_eq!(std::fs::read(&target).unwrap(), b"second-version");
+
+        let entries: Vec<_> = std::fs::read_dir(target.parent().unwrap())
+            .unwrap()
+            .map(|e| e.unwrap().file_name())
+            .collect();
+        assert_eq!(entries, vec!["dict.meidict"]);
+
+        // Failing rename (target is a directory) must remove the temp file.
+        let dir_target = root.join("nested").join("subdir");
+        std::fs::create_dir_all(&dir_target).unwrap();
+        assert!(write_image_atomic(&dir_target, b"payload").is_err());
+
+        let mut remaining: Vec<String> = std::fs::read_dir(target.parent().unwrap())
+            .unwrap()
+            .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
+        remaining.sort();
+        assert_eq!(remaining, vec!["dict.meidict", "subdir"]);
+
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

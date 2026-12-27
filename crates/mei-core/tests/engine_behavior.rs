@@ -10,7 +10,7 @@ use mei_core::format::{
 };
 use mei_core::lm::StaticLm;
 use mei_core::memory::{Lang, LearnedSegment, MemoryConfig, UserMemory};
-use mei_core::session::{Engine, Session};
+use mei_core::session::{utf16_len, Engine, InputMode, Session};
 use mei_core::syllable::{pack_syllable_initials, parse_pinyin_sequence, FuzzyFlags, SyllableId, SyllableRange};
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::io::Write;
@@ -433,7 +433,7 @@ fn session_partial_commit_learns_and_forgets() {
     assert_eq!(committed, "中国人民");
 
     // Tombstone forget demotes "隐形".
-    engine.memory.forget_word("隐形");
+    engine.forget_word("隐形");
     let yx_after = engine.decode_raw("yinxing", None);
     assert_ne!(yx_after.candidates[0].text, "隐形");
 }
@@ -714,11 +714,11 @@ fn multi_syllable_homophones_paginate_with_unified_scoring_and_tombstones() {
 
     // Multi-char tombstone hides supplemental word completely; single-char tombstone demotes
     // behind non-tombstoned homophones while staying reachable.
-    engine.memory.forget_word("史诗");
+    engine.forget_word("史诗");
     let after_forget_multi = engine.decode_raw("shishi", None);
     assert!(!after_forget_multi.candidates.iter().any(|c| c.text == "史诗"));
 
-    engine.memory.forget_word("一");
+    engine.forget_word("一");
     let yi_after = engine.decode_raw("yi", None);
     let pos_yi = yi_after.candidates.iter().position(|c| c.text == "一").unwrap();
     let pos_yi_rare = yi_after.candidates.iter().position(|c| c.text == "异").unwrap();
@@ -747,14 +747,14 @@ fn select_in_page_bounds_and_commit_raw_pinyin_guard() {
         session.push_char(c, &engine);
     }
     assert_eq!(session.commit_raw(&mut engine).as_deref(), Some("woshishui"));
-    assert_eq!(engine.memory.en_word_count(), 0);
+    assert_eq!(engine.memory().en_word_count(), 0);
 
     // Pure digits must NOT be learned as English either.
     for c in "12345".chars() {
         session.push_char(c, &engine);
     }
     assert_eq!(session.commit_raw(&mut engine).as_deref(), Some("12345"));
-    assert_eq!(engine.memory.en_word_count(), 0);
+    assert_eq!(engine.memory().en_word_count(), 0);
 
     // `commit_raw_without_learning` commits verbatim without touching UserMemory.
     for c in "tokio".chars() {
@@ -764,14 +764,14 @@ fn select_in_page_bounds_and_commit_raw_pinyin_guard() {
         session.commit_raw_without_learning(&mut engine).as_deref(),
         Some("tokio")
     );
-    assert_eq!(engine.memory.en_unigram_count("tokio"), 0.0);
+    assert_eq!(engine.memory().en_unigram_count("tokio"), 0.0);
 
     // Real non-pinyin English words ("daachorse") and contractions ("don't") ARE learned.
     for c in "daachorse".chars() {
         session.push_char(c, &engine);
     }
     assert_eq!(session.commit_raw(&mut engine).as_deref(), Some("daachorse"));
-    assert!(engine.memory.en_unigram_count("daachorse") > 0.5);
+    assert!(engine.memory().en_unigram_count("daachorse") > 0.5);
     assert_eq!(
         engine.decode_raw("yongdaachorse", None).candidates[0].text,
         "用 daachorse"
@@ -781,7 +781,7 @@ fn select_in_page_bounds_and_commit_raw_pinyin_guard() {
         session.push_char(c, &engine);
     }
     assert_eq!(session.commit_raw(&mut engine).as_deref(), Some("don't"));
-    assert!(engine.memory.en_unigram_count("don't") > 0.5);
+    assert!(engine.memory().en_unigram_count("don't") > 0.5);
 }
 
 #[test]
@@ -1164,7 +1164,10 @@ fn mid_sentence_jianpin_single_char_and_trigram_disambiguate_context() {
         None,
         Some(lm),
         UserMemory::in_memory(MemoryConfig::default()),
-        DecoderConfig::default(),
+        DecoderConfig {
+            include_trace: true,
+            ..Default::default()
+        },
     );
 
     let r1 = engine.decode_raw("haowguanxi", None);
@@ -1191,12 +1194,15 @@ fn backspace_after_commit_undoes_learning_and_aligns_context() {
         session.push_char(c, &engine);
     }
     assert_eq!(session.commit_raw(&mut engine).as_deref(), Some("daachrse"));
-    assert!(engine.memory.en_unigram_count("daachrse") > 0.5);
+    assert!(engine.memory().en_unigram_count("daachrse") > 0.5);
 
-    assert_eq!(engine.on_committed_backspace(1).as_deref(), Some("daachrse"));
-    assert_eq!(engine.memory.en_unigram_count("daachrse"), 0.0);
+    assert_eq!(
+        session.on_committed_backspace(1, &mut engine).as_deref(),
+        Some("daachrse")
+    );
+    assert_eq!(engine.memory().en_unigram_count("daachrse"), 0.0);
     // Subsequent backspaces through the same commit do not double-trigger undo.
-    assert_eq!(engine.on_committed_backspace(7), None);
+    assert_eq!(session.on_committed_backspace(7, &mut engine), None);
 
     // 2. Accidental Chinese selection ("隐形") immediately deleted: its boost vanishes
     //    and prior context before the mistake is restored.
@@ -1209,50 +1215,60 @@ fn backspace_after_commit_undoes_learning_and_aligns_context() {
         session.push_char(c, &engine);
     }
     assert_eq!(session.select_highlighted(&mut engine).as_deref(), Some("隐形"));
-    assert!(engine.memory.bigram_count_for("中国", "隐形") > 0.5);
+    assert!(engine.memory().bigram_count_for("中国", "隐形") > 0.5);
 
     // Delete "隐形" (2 chars): rolls back both unigram "隐形" and bigram "中国->隐形",
     // and restores "中国" as context for the next word.
-    assert_eq!(engine.on_committed_backspace(1).as_deref(), Some("隐形"));
-    assert_eq!(engine.on_committed_backspace(1), None);
-    assert_eq!(engine.memory.bigram_count_for("中国", "隐形"), 0.0);
+    assert_eq!(
+        session.on_committed_backspace(1, &mut engine).as_deref(),
+        Some("隐形")
+    );
+    assert_eq!(session.on_committed_backspace(1, &mut engine), None);
+    assert_eq!(engine.memory().bigram_count_for("中国", "隐形"), 0.0);
 
     for c in "yinhang".chars() {
         session.push_char(c, &engine);
     }
     assert_eq!(session.select_highlighted(&mut engine).as_deref(), Some("银行"));
     assert!(
-        engine.memory.bigram_count_for("中国", "银行") > 0.5,
+        engine.memory().bigram_count_for("中国", "银行") > 0.5,
         "restored prior context must feed bigram '中国->银行'"
     );
 
     // 3. Partial deletion of a multi-segment commit ("用 Rust 写", 8 chars):
     //    deleting "写" + space (2 chars) rolls back the commit AND keeps "Rust" as context.
-    engine.reset_context();
+    session.reset_context(&mut engine);
     for c in "yongrustxie".chars() {
         session.push_char(c, &engine);
     }
     assert_eq!(session.select_highlighted(&mut engine).as_deref(), Some("用 Rust 写"));
-    assert!(engine.memory.bigram_count_for("Rust", "写") > 0.5);
+    assert!(engine.memory().bigram_count_for("Rust", "写") > 0.5);
 
-    assert_eq!(engine.on_committed_backspace(1).as_deref(), Some("用 Rust 写"));
-    assert_eq!(engine.memory.bigram_count_for("Rust", "写"), 0.0);
-    assert_eq!(engine.on_committed_backspace(1), None); // space after "Rust" deleted -> aligned to "Rust"
+    assert_eq!(
+        session.on_committed_backspace(1, &mut engine).as_deref(),
+        Some("用 Rust 写")
+    );
+    assert_eq!(engine.memory().bigram_count_for("Rust", "写"), 0.0);
+    assert_eq!(session.on_committed_backspace(1, &mut engine), None); // space after "Rust" deleted -> aligned to "Rust"
 
     for c in "shurufa".chars() {
         session.push_char(c, &engine);
     }
-    assert_eq!(session.select_highlighted(&mut engine).as_deref(), Some("输入法"));
+    assert_eq!(
+        session.select_highlighted(&mut engine).as_deref(),
+        Some(" 输入法"),
+        "aligned 'Rust' context must emit leading ZH-EN auto-space before '输入法'"
+    );
     assert!(
-        engine.memory.bigram_count_for("Rust", "输入法") > 0.5,
+        engine.memory().bigram_count_for("Rust", "输入法") > 0.5,
         "partial delete aligned to segment boundary must preserve 'Rust' context"
     );
 
     // 4. Context reset (e.g. punctuation/newline) confirms the commit so a later Backspace
     //    deleting the punctuation does NOT undo the earlier word.
-    engine.reset_context();
-    assert_eq!(engine.on_committed_backspace(1), None);
-    assert!(engine.memory.bigram_count_for("Rust", "输入法") > 0.5);
+    session.reset_context(&mut engine);
+    assert_eq!(session.on_committed_backspace(1, &mut engine), None);
+    assert!(engine.memory().bigram_count_for("Rust", "输入法") > 0.5);
 }
 
 #[test]
@@ -1291,7 +1307,7 @@ fn frequent_function_char_memory_does_not_hijack_multichar_words() {
     // Commit `的` 10 times across separate sentences.
     let de_syls = parse_pinyin_sequence("de").unwrap();
     for _ in 0..10 {
-        engine.memory.learn_commit(
+        engine.learn_commit(
             None,
             &[LearnedSegment {
                 word: "的".into(),
@@ -1308,7 +1324,7 @@ fn frequent_function_char_memory_does_not_hijack_multichar_words() {
 
     // Meanwhile choosing low-prior dialect word `要得` once must still promote it to Rank 1.
     let yaode_syls = parse_pinyin_sequence("yao de").unwrap();
-    engine.memory.learn_commit(
+    engine.learn_commit(
         None,
         &[LearnedSegment {
             word: "要得".into(),
@@ -1389,4 +1405,468 @@ fn low_prob_long_sentence_truncates_secondary_and_ranks_valid_prefixes() {
             "valid continuation prefix '直接' must outrank dead-end split '之际'"
         );
     }
+}
+
+#[test]
+fn multi_session_isolation_commit_id_guard_and_focus_lost_flush() {
+    let dir = std::env::temp_dir().join(format!("mei_multi_sess_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let wal = dir.join("user.wal");
+
+    let zh = build_test_zh_dict(&[
+        ("中国", "zhong guo", -5.0),
+        ("银行", "yin hang", -6.0),
+        ("写", "xie", -6.0),
+        ("一个", "yi ge", -5.2),
+    ]);
+    let mut engine = Engine::new(
+        zh,
+        None,
+        None,
+        UserMemory::open(&wal, MemoryConfig::default()).unwrap(),
+        DecoderConfig::default(),
+    );
+    let mut sess_a = Session::new(7);
+    let mut sess_b = Session::new(7);
+
+    // Session A commits "中国", then Session B commits "写一个":
+    // Session B must NOT inherit Session A's "中国" context.
+    for c in "zhongguo".chars() {
+        sess_a.push_char(c, &engine);
+    }
+    assert_eq!(sess_a.select_highlighted(&mut engine).as_deref(), Some("中国"));
+
+    for c in "xieyige".chars() {
+        sess_b.push_char(c, &engine);
+    }
+    assert_eq!(sess_b.select_highlighted(&mut engine).as_deref(), Some("写一个"));
+    assert_eq!(
+        engine.memory().bigram_count_for("中国", "写"),
+        0.0,
+        "sessions must never leak cross-sentence context into each other"
+    );
+
+    // Session A backspacing must NOT undo Session B's newer pending commit (`commit_id` guard).
+    assert_eq!(sess_a.on_committed_backspace(1, &mut engine), None);
+    let xie_syls = parse_pinyin_sequence("xie").unwrap();
+    assert!(engine.memory().zh_unigram_count(&xie_syls, "写") > 0.5);
+
+    // Session B backspacing DOES undo its own exact pending commit.
+    assert_eq!(
+        sess_b.on_committed_backspace(1, &mut engine).as_deref(),
+        Some("写一个")
+    );
+    assert_eq!(engine.memory().zh_unigram_count(&xie_syls, "写"), 0.0);
+
+    // Session A commits "银行", starts composing "zhong", then loses focus:
+    // composition clears, WAL flushes immediately to disk, and rollback window closes.
+    for c in "yinhang".chars() {
+        sess_a.push_char(c, &engine);
+    }
+    assert_eq!(sess_a.select_highlighted(&mut engine).as_deref(), Some("银行"));
+    for c in "zhong".chars() {
+        sess_a.push_char(c, &engine);
+    }
+    assert!(sess_a.is_composing());
+
+    sess_a.on_focus_lost(&mut engine);
+    assert!(!sess_a.is_composing());
+    assert_eq!(sess_a.on_committed_backspace(1, &mut engine), None);
+
+    let yinhang_syls = parse_pinyin_sequence("yin hang").unwrap();
+    let reopened = UserMemory::open(&wal, MemoryConfig::default()).unwrap();
+    assert!(
+        reopened.zh_unigram_count(&yinhang_syls, "银行") > 0.5,
+        "on_focus_lost must flush pending commit immediately to WAL"
+    );
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn cross_commit_auto_space_aligns_char_and_utf16_backspace_context() {
+    let mut engine = make_fixture_engine();
+    let mut session = Session::new(7);
+
+    // 1. Cross-commit ZH -> EN inserts leading space inside Session::record_commit,
+    //    so deleting "Rust" (4 chars) leaves the leading space, and deleting that 5th char
+    //    restores prior "用" context cleanly.
+    for c in "yong".chars() {
+        session.push_char(c, &engine);
+    }
+    assert_eq!(session.select_highlighted(&mut engine).as_deref(), Some("用"));
+
+    for c in "rust".chars() {
+        session.push_char(c, &engine);
+    }
+    assert_eq!(session.select_highlighted(&mut engine).as_deref(), Some(" Rust"));
+    assert!(engine.memory().bigram_count_for("用", "Rust") > 0.5);
+
+    assert_eq!(
+        session.on_committed_backspace(1, &mut engine).as_deref(),
+        Some(" Rust")
+    );
+    assert_eq!(engine.memory().bigram_count_for("用", "Rust"), 0.0);
+    // Delete remaining "Rus" (3 chars) -> leading space still present (1 char left).
+    assert_eq!(session.on_committed_backspace(3, &mut engine), None);
+    // Delete leading space (1 char) -> exact boundary restores "用" context.
+    assert_eq!(session.on_committed_backspace(1, &mut engine), None);
+
+    for c in "shurufa".chars() {
+        session.push_char(c, &engine);
+    }
+    assert_eq!(session.select_highlighted(&mut engine).as_deref(), Some("输入法"));
+    assert!(
+        engine.memory().bigram_count_for("用", "输入法") > 0.5,
+        "deleting leading cross-commit space must restore prior '用' context"
+    );
+
+    // 2. UTF-16 backspace aligns accurately across non-BMP surrogate pairs (2 UTF-16 code units).
+    let zh_extb = build_test_zh_dict(&[
+        ("用", "yong", -5.0),
+        ("𠀀", "he", -5.0),
+        ("写", "xie", -5.0),
+    ]);
+    let mut eng_u16 = Engine::new(
+        zh_extb,
+        None,
+        None,
+        UserMemory::in_memory(MemoryConfig::default()),
+        DecoderConfig::default(),
+    );
+    let mut s_u16 = Session::new(7);
+    assert_eq!(utf16_len("𠀀"), 2);
+
+    for c in "yong".chars() {
+        s_u16.push_char(c, &eng_u16);
+    }
+    assert_eq!(s_u16.select_highlighted(&mut eng_u16).as_deref(), Some("用"));
+
+    for c in "he".chars() {
+        s_u16.push_char(c, &eng_u16);
+    }
+    assert_eq!(s_u16.select_highlighted(&mut eng_u16).as_deref(), Some("𠀀"));
+    assert!(eng_u16.memory().bigram_count_for("用", "𠀀") > 0.5);
+
+    // Deleting 2 UTF-16 code units deletes the entire surrogate pair and restores "用".
+    assert_eq!(
+        s_u16.on_committed_backspace_utf16(2, &mut eng_u16).as_deref(),
+        Some("𠀀")
+    );
+    assert_eq!(eng_u16.memory().bigram_count_for("用", "𠀀"), 0.0);
+
+    for c in "xie".chars() {
+        s_u16.push_char(c, &eng_u16);
+    }
+    assert_eq!(s_u16.select_highlighted(&mut eng_u16).as_deref(), Some("写"));
+    assert!(
+        eng_u16.memory().bigram_count_for("用", "写") > 0.5,
+        "UTF-16 backspace across surrogate pair must restore prior context"
+    );
+}
+
+#[test]
+fn partial_lock_commit_raw_preserves_locked_zh_and_guards_apostrophe_pinyin() {
+    let mut engine = make_fixture_engine();
+    let mut session = Session::new(7);
+
+    // 1. Lock "用" in "yongdaachorse", then Enter (`commit_raw`):
+    //    must preserve "用", learn ONLY "daachorse" (and bigram "用->daachorse"), not "yongdaachorse".
+    for c in "yongdaachorse".chars() {
+        session.push_char(c, &engine);
+    }
+    let idx_yong = session.candidates().iter().position(|c| c.text == "用").unwrap();
+    assert!(session.select_global(idx_yong, &mut engine).is_none());
+    assert_eq!(session.remaining_input(), "daachorse");
+
+    assert_eq!(session.commit_raw(&mut engine).as_deref(), Some("用 daachorse"));
+    assert!(engine.memory().en_unigram_count("daachorse") > 0.5);
+    assert_eq!(engine.memory().en_unigram_count("yongdaachorse"), 0.0);
+    assert!(engine.memory().bigram_count_for("用", "daachorse") > 0.5);
+
+    // 2. Lock "用" with pure-pinyin tail "shurufa": keeps "用", learns NO English word.
+    session.reset_context(&mut engine);
+    for c in "yongshurufa".chars() {
+        session.push_char(c, &engine);
+    }
+    let idx_yong2 = session.candidates().iter().position(|c| c.text == "用").unwrap();
+    assert!(session.select_global(idx_yong2, &mut engine).is_none());
+    assert_eq!(session.commit_raw(&mut engine).as_deref(), Some("用 shurufa"));
+    assert_eq!(engine.memory().en_unigram_count("shurufa"), 0.0);
+    assert_eq!(engine.memory().en_unigram_count("yongshurufa"), 0.0);
+
+    // 3. Lock "用" with `commit_raw_without_learning`: keeps "用", learns nothing.
+    for c in "yongtokio".chars() {
+        session.push_char(c, &engine);
+    }
+    let idx_yong3 = session.candidates().iter().position(|c| c.text == "用").unwrap();
+    assert!(session.select_global(idx_yong3, &mut engine).is_none());
+    assert_eq!(
+        session.commit_raw_without_learning(&mut engine).as_deref(),
+        Some("用 tokio")
+    );
+    assert_eq!(engine.memory().en_unigram_count("tokio"), 0.0);
+
+    // 4. Apostrophe-separated valid pinyin `xi'an` must NOT be learned into English memory.
+    for c in "xi'an".chars() {
+        session.push_char(c, &engine);
+    }
+    assert_eq!(session.commit_raw(&mut engine).as_deref(), Some("xi'an"));
+    assert_eq!(engine.memory().en_unigram_count("xi'an"), 0.0);
+}
+
+#[test]
+fn forget_highlighted_clears_matching_last_committed_context() {
+    let mut engine = make_fixture_engine();
+    let mut session = Session::new(7);
+
+    // Commit "隐形", then immediately compose "yinxing" and forget "隐形".
+    for c in "yinxing".chars() {
+        session.push_char(c, &engine);
+    }
+    assert_eq!(session.select_highlighted(&mut engine).as_deref(), Some("隐形"));
+
+    for c in "yinxing".chars() {
+        session.push_char(c, &engine);
+    }
+    assert_eq!(session.forget_highlighted(&mut engine).as_deref(), Some("隐形"));
+    session.clear();
+
+    // Next commit "银行" must NOT record a dangling bigram from tombstoned "隐形".
+    for c in "yinhang".chars() {
+        session.push_char(c, &engine);
+    }
+    assert_eq!(session.select_highlighted(&mut engine).as_deref(), Some("银行"));
+    assert_eq!(
+        engine.memory().bigram_count_for("隐形", "银行"),
+        0.0,
+        "forgetting the last committed word must clear last_committed to prevent dangling bigrams"
+    );
+}
+
+#[test]
+fn preedit_mid_edit_cursor_and_utf16_view_spans() {
+    let mut engine = make_fixture_engine();
+    let mut session = Session::new(7);
+
+    // Mid-edit insertion & deletion inside preedit fixes "zhoguo" -> "zhongguo" ("中国").
+    for c in "zhoguo".chars() {
+        session.push_char(c, &engine);
+    }
+    session.move_cursor(-3); // "zho|guo"
+    assert_eq!(session.cursor(), 3);
+    session.push_char('n', &engine);
+    session.push_char('g', &engine);
+    assert_eq!(session.raw_input(), "zhongguo");
+    assert_eq!(session.candidates()[0].text, "中国");
+
+    // Insert & backspace mid-edit, then Home + forward delete.
+    session.push_char('x', &engine); // "zhongx|guo"
+    session.backspace(&engine); // deletes 'x' before cursor
+    assert_eq!(session.raw_input(), "zhongguo");
+    session.move_cursor_home();
+    session.push_char('z', &engine);
+    session.move_cursor_home();
+    session.delete_forward(&engine);
+    session.move_cursor_end();
+    assert_eq!(session.raw_input(), "zhongguo");
+
+    // Multi-segment remaining spans with no locked prefix.
+    session.clear();
+    for c in "yongrustxie".chars() {
+        session.push_char(c, &engine);
+    }
+    let view_multi = session.preedit_view(true);
+    assert_eq!(view_multi.text, "yongrustxie");
+    assert_eq!(view_multi.locked_bytes, 0);
+    assert_eq!(view_multi.locked_utf16, 0);
+    assert_eq!(view_multi.cursor_bytes, 11);
+    assert_eq!(view_multi.cursor_utf16, 11);
+    assert_eq!(view_multi.total_utf16, 11);
+    assert_eq!(view_multi.remaining_segment_spans_utf16, vec![(0, 4), (4, 8), (8, 11)]);
+
+    // Partial lock "中国" + mid-edit cursor in "ren|min": verify exact byte & UTF-16 offsets.
+    session.clear();
+    for c in "zhongguorenmin".chars() {
+        session.push_char(c, &engine);
+    }
+    let idx_zg = session.candidates().iter().position(|c| c.text == "中国").unwrap();
+    assert!(session.select_global(idx_zg, &mut engine).is_none());
+    session.move_cursor(-3); // "ren|min"
+
+    let view = session.preedit_view(true);
+    assert_eq!(view.text, "中国 renmin");
+    assert_eq!(view.locked_bytes, 6);
+    assert_eq!(view.locked_utf16, 2);
+    assert_eq!(view.cursor_bytes, 10); // "中国 ren" = 6 + 1 + 3
+    assert_eq!(view.cursor_utf16, 6); // 2 + 1 + 3
+    assert_eq!(view.total_utf16, 9); // 2 + 1 + 6
+    assert_eq!(view.remaining_segment_spans_utf16, vec![(3, 9)]);
+}
+
+#[test]
+fn session_input_mode_paired_quotes_and_digit_punctuation_guard() {
+    let mut engine = make_fixture_engine();
+    let mut session = Session::new(7);
+
+    assert_eq!(session.input_mode(), InputMode::Zh);
+    assert!(session.full_width_punct());
+
+    // Paired quotes alternate cleanly even across context resets.
+    assert_eq!(session.map_punctuation('"'), Some("“"));
+    session.reset_context(&mut engine);
+    assert_eq!(session.map_punctuation('"'), Some("”"));
+    assert_eq!(session.map_punctuation('\''), Some("‘"));
+    assert_eq!(session.map_punctuation('\''), Some("’"));
+
+    // Digit guard keeps '.' and ':' half-width immediately after digits (`3.14`, `12:30`),
+    // while a second '.' reverts to full-width '。'.
+    session.note_direct_char('3');
+    assert_eq!(session.map_punctuation('.'), None);
+    assert_eq!(session.map_punctuation('.'), Some("。"));
+    session.note_direct_char('2');
+    assert_eq!(session.map_punctuation(':'), None);
+    assert_eq!(session.map_punctuation(':'), Some("："));
+
+    // Full mapping table check.
+    for (ch, expected) in [
+        (',', "，"),
+        ('?', "？"),
+        ('!', "！"),
+        (';', "；"),
+        ('(', "（"),
+        (')', "）"),
+        ('[', "【"),
+        (']', "】"),
+        ('<', "《"),
+        ('>', "》"),
+        ('\\', "、"),
+        ('^', "……"),
+        ('_', "——"),
+        ('~', "～"),
+        ('$', "￥"),
+    ] {
+        assert_eq!(session.map_punctuation(ch), Some(expected));
+    }
+
+    // Half-width punctuation toggle and En mode both pass punctuation verbatim.
+    session.set_full_width_punct(false);
+    assert_eq!(session.map_punctuation('.'), None);
+    assert_eq!(session.map_punctuation('"'), None);
+
+    session.set_full_width_punct(true);
+    assert_eq!(session.toggle_input_mode(&mut engine), InputMode::En);
+    assert_eq!(session.map_punctuation(','), None);
+    assert_eq!(session.map_punctuation('.'), None);
+}
+
+#[test]
+fn wal_out_of_order_replay_and_snapshot_reload_compaction_budget() {
+    let dir = std::env::temp_dir().join(format!("mei_wal_norm_snap_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+
+    // 1. Out-of-order WAL replay keeps Dirichlet posterior strictly normalized (sum == 1.0).
+    let ooo_wal = dir.join("ooo.wal");
+    std::fs::write(
+        &ooo_wal,
+        "U\t100\tZ\ta\t甲\t1.0\nU\t10\tZ\ta\t乙\t1.0\nB\t100\t前\t甲\t1.0\nB\t10\t前\t乙\t1.0\n",
+    )
+    .unwrap();
+    let cfg_ooo = MemoryConfig {
+        half_life_ticks: 50.0,
+        unigram_prior: 100.0,
+        bigram_prior: 10.0,
+        ..Default::default()
+    };
+    let mem_ooo = UserMemory::open(&ooo_wal, cfg_ooo).unwrap();
+    let s_a = parse_pinyin_sequence("a").unwrap();
+    let sum_prob: f32 = [("甲", 0.5f32), ("乙", 0.3f32), ("丙", 0.2f32)]
+        .iter()
+        .map(|&(w, p0)| {
+            let ln_p0 = p0.ln();
+            let cw = mem_ooo.zh_unigram_count(&s_a, w);
+            let (du, db) = mem_ooo.adapt_transition_ln(ln_p0, ln_p0, cw, "前", w);
+            (ln_p0 + du + db).exp()
+        })
+        .sum();
+    assert!(
+        (sum_prob - 1.0).abs() < 1e-4,
+        "out-of-order WAL replay must preserve normalized posterior sum == 1.0, got {sum_prob}"
+    );
+
+    // 2. Snapshot with 10 baseline entries reloaded under `compact_after_ops = 5`:
+    //    first incremental commit appends instead of immediately rewriting the whole snapshot;
+    //    auto-compaction fires only after 5 incremental ops.
+    let snap_wal = dir.join("snap.wal");
+    let s_ce = parse_pinyin_sequence("ce shi").unwrap();
+    {
+        let mut mem = UserMemory::open(&snap_wal, MemoryConfig::default()).unwrap();
+        for i in 0..10 {
+            mem.learn_commit(
+                None,
+                &[LearnedSegment {
+                    word: format!("基线{i}"),
+                    lang: Lang::Zh,
+                    syllables: s_ce.clone(),
+                }],
+                false,
+            );
+        }
+        mem.compact().unwrap();
+    }
+    let before_snap_header = std::fs::read_to_string(&snap_wal)
+        .unwrap()
+        .lines()
+        .next()
+        .unwrap()
+        .to_string();
+    assert_eq!(before_snap_header, "S\t10");
+
+    let mut reopened = UserMemory::open(
+        &snap_wal,
+        MemoryConfig {
+            compact_after_ops: 5,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    reopened.learn_commit(
+        None,
+        &[LearnedSegment {
+            word: "新增1".into(),
+            lang: Lang::Zh,
+            syllables: s_ce.clone(),
+        }],
+        false,
+    );
+    reopened.flush().unwrap();
+    let after_one = std::fs::read_to_string(&snap_wal).unwrap();
+    assert_eq!(
+        after_one.lines().next().unwrap(),
+        "S\t10",
+        "first commit after snapshot reload must append incrementally, not immediately re-compact"
+    );
+    assert!(after_one.contains("新增1"));
+
+    for i in 2..=5 {
+        reopened.learn_commit(
+            None,
+            &[LearnedSegment {
+                word: format!("新增{i}"),
+                lang: Lang::Zh,
+                syllables: s_ce.clone(),
+            }],
+            false,
+        );
+    }
+    reopened.flush().unwrap();
+    let after_five = std::fs::read_to_string(&snap_wal).unwrap();
+    assert_eq!(
+        after_five.lines().next().unwrap(),
+        "S\t15",
+        "reaching compact_after_ops incremental ops must auto-compact snapshot"
+    );
+
+    let _ = std::fs::remove_dir_all(&dir);
 }

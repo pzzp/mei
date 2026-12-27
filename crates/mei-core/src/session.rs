@@ -1,5 +1,6 @@
-//! Stateful IME engine & composition session (partial commit with context
-//! propagation, pagination, live config toggles, and online learning).
+//! Stateful IME engine & per-window composition session (partial commit with
+//! context propagation, mid-edit preedit cursor & UTF-16 spans, input mode and
+//! paired punctuation state machine, pagination, and commit-ID-bound rollback).
 
 use crate::decoder::{
     decode, format_segments_text, needs_zh_en_space, Candidate, DecodeResult, DecoderConfig,
@@ -7,33 +8,69 @@ use crate::decoder::{
 };
 use crate::dict::{EnDict, ZhDict};
 use crate::lm::StaticLm;
-use crate::memory::{Lang, LearnedSegment, MemoryConfig, UserMemory};
+use crate::memory::{Lang, LearnedSegment, UserMemory};
 use crate::syllable::{lookup_exact, FuzzyFlags};
-use std::path::Path;
+use std::io;
 
-/// Tracks the single most recent learned commit so immediate Backspace deletions
-/// in the host editor roll back its memory impact and keep context aligned.
+/// Returns the number of UTF-16 code units required to encode `s` (for Windows TSF ACP offsets).
+#[inline]
+pub fn utf16_len(s: &str) -> usize {
+    s.encode_utf16().count()
+}
+
+/// Per-window input mode controlling IME composition vs direct ASCII pass-through.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum InputMode {
+    Zh,
+    En,
+}
+
+/// Structured preedit snapshot with byte and UTF-16 code-unit offsets
+/// (ready for Windows TSF `TS_SELECTION_ACP` and `TF_DISPLAYATTRIBUTE`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PreeditView {
+    /// Full inline preedit string (`locked` + optional separator space + `remaining`).
+    pub text: String,
+    /// Byte length of the locked prefix inside `text` (excluding any separator space).
+    pub locked_bytes: usize,
+    /// UTF-16 code-unit length of the locked prefix inside `text` (excluding any separator space).
+    pub locked_utf16: usize,
+    /// Cursor byte offset inside `text`.
+    pub cursor_bytes: usize,
+    /// Cursor UTF-16 code-unit offset inside `text`.
+    pub cursor_utf16: usize,
+    /// Total UTF-16 code-unit length of `text`.
+    pub total_utf16: usize,
+    /// UTF-16 code-unit spans `(start, end)` inside `text` for each segment of the active
+    /// (highlighted, or Top-1) candidate covering the remaining input.
+    pub remaining_segment_spans_utf16: Vec<(usize, usize)>,
+}
+
+/// Tracks a session's single most recent learned commit so immediate Backspace deletions
+/// roll back only that exact `commit_id` and keep cross-sentence context aligned.
+#[derive(Debug, Clone)]
 struct RecentCommit {
+    commit_id: u64,
     committed_text: String,
     remaining_chars: usize,
-    segment_ends: Vec<(usize, String, Lang)>,
+    remaining_utf16: usize,
+    segment_ends_chars: Vec<(usize, String, Lang)>,
+    segment_ends_utf16: Vec<(usize, String, Lang)>,
     prev_context: Option<(String, Lang)>,
     undone: bool,
 }
 
-/// Holds loaded read-only dictionaries, static LM, user dynamic memory, and decoder config.
+/// Holds shared read-only dictionaries, static LM, user dynamic memory, and decoder config.
+/// Per-window editing state (`last_committed`, `recent_commit`, input mode, quotes, cursor)
+/// lives exclusively in `Session` so multiple windows/clients can safely share one `Engine`.
 pub struct Engine {
     pub sys_zh: ZhDict,
     ext_zh_names: Vec<String>,
     ext_zh_dicts: Vec<ZhDict>,
     pub en: Option<EnDict>,
     pub lm: Option<StaticLm>,
-    pub memory: UserMemory,
+    memory: UserMemory,
     pub config: DecoderConfig,
-    /// Last committed word across sessions for cross-sentence context.
-    last_committed: Option<(String, Lang)>,
-    /// Most recent learned commit eligible for Backspace-triggered rollback.
-    recent_commit: Option<RecentCommit>,
 }
 
 impl Engine {
@@ -52,8 +89,6 @@ impl Engine {
             lm,
             memory,
             config,
-            last_committed: None,
-            recent_commit: None,
         }
     }
 
@@ -90,109 +125,39 @@ impl Engine {
         self.config.auto_space_zh_en = enabled;
     }
 
-    /// Confirms any pending commit and resets cross-sentence context
-    /// (call on punctuation, newline, non-learned text insertion, or cursor jump).
-    pub fn reset_context(&mut self) {
+    #[inline]
+    pub fn memory(&self) -> &UserMemory {
+        &self.memory
+    }
+
+    pub fn forget_word(&mut self, word: &str) {
+        self.memory.forget_word(word);
+    }
+
+    pub fn flush_memory(&mut self) -> io::Result<()> {
+        self.memory.flush()
+    }
+
+    pub fn compact_memory(&mut self) -> io::Result<()> {
+        self.memory.compact()
+    }
+
+    pub fn confirm_pending_commit(&mut self) {
         self.memory.confirm_last_commit();
-        self.recent_commit = None;
-        self.last_committed = None;
     }
 
-    /// Notifies the engine that the user deleted `deleted_chars` characters immediately
-    /// after committing (while not composing).
-    ///
-    /// If those characters belong to the immediately preceding learned commit, its memory
-    /// updates are rolled back bit-for-bit on the first deletion (preventing typos or
-    /// accidental selections from polluting `UserMemory` or the WAL), returning the rolled-back
-    /// committed text once. Subsequent backspaces through the same commit update cross-sentence
-    /// context to the remaining intact prefix segment (or restore prior context once fully deleted).
-    pub fn on_committed_backspace(&mut self, deleted_chars: usize) -> Option<String> {
-        if deleted_chars == 0 {
-            return None;
-        }
-        let Some(rc) = self.recent_commit.as_mut() else {
-            self.last_committed = None;
-            return None;
-        };
-
-        let mut undone_text = None;
-        if !rc.undone {
-            rc.undone = true;
-            if self.memory.undo_last_commit() {
-                undone_text = Some(rc.committed_text.clone());
-            }
-        }
-
-        if deleted_chars < rc.remaining_chars {
-            rc.remaining_chars -= deleted_chars;
-            self.last_committed = rc
-                .segment_ends
-                .iter()
-                .find(|(end, _, _)| *end == rc.remaining_chars)
-                .map(|(_, word, lang)| (word.clone(), *lang));
-        } else if deleted_chars == rc.remaining_chars {
-            let prev = rc.prev_context.take();
-            self.recent_commit = None;
-            self.last_committed = prev;
-        } else {
-            self.recent_commit = None;
-            self.last_committed = None;
-        }
-
-        undone_text
-    }
-
-    fn record_commit(
+    pub fn learn_commit(
         &mut self,
+        prev_context: Option<&str>,
         segments: &[LearnedSegment],
         auto_create_compound: bool,
-    ) -> String {
-        let auto_space = self.config.auto_space_zh_en;
-        let mut committed_text = String::new();
-        let mut segment_ends: Vec<(usize, String, Lang)> = Vec::with_capacity(segments.len());
-        let mut prev_last: Option<char> = None;
-        let mut char_pos = 0usize;
-
-        for seg in segments {
-            if seg.word.is_empty() {
-                continue;
-            }
-            if auto_space
-                && let (Some(prev), Some(next)) = (prev_last, seg.word.chars().next())
-                && needs_zh_en_space(prev, next)
-            {
-                committed_text.push(' ');
-                char_pos += 1;
-            }
-            committed_text.push_str(&seg.word);
-            char_pos += seg.word.chars().count();
-            prev_last = seg.word.chars().last();
-            segment_ends.push((char_pos, seg.word.clone(), seg.lang));
-        }
-
-        let prev_context = self.last_committed.clone();
-        self.memory.learn_commit(
-            prev_context.as_ref().map(|(w, _)| w.as_str()),
-            segments,
-            auto_create_compound,
-        );
-
-        self.last_committed = segment_ends
-            .last()
-            .map(|(_, w, l)| (w.clone(), *l));
-        self.recent_commit = (char_pos > 0).then_some(RecentCommit {
-            committed_text: committed_text.clone(),
-            remaining_chars: char_pos,
-            segment_ends,
-            prev_context,
-            undone: false,
-        });
-
-        committed_text
+    ) -> Option<u64> {
+        self.memory
+            .learn_commit(prev_context, segments, auto_create_compound)
     }
 
-    pub fn open_memory<P: AsRef<Path>>(path: P, cfg: MemoryConfig) -> std::io::Result<UserMemory> {
-        UserMemory::open(path, cfg)
+    pub fn undo_commit(&mut self, commit_id: u64) -> bool {
+        self.memory.undo_commit(commit_id)
     }
 
     pub fn decode_raw(&self, input: &str, prev_context: Option<(&str, Lang)>) -> DecodeResult {
@@ -206,7 +171,8 @@ impl Engine {
     }
 }
 
-/// Interactive composition session driving a single input turn.
+/// Interactive per-window composition session holding isolated editing context,
+/// preedit cursor, input mode, paired punctuation state, and rollback tracking.
 #[derive(Debug, Clone)]
 pub struct Session {
     /// Full raw ASCII buffer typed by the user.
@@ -215,6 +181,8 @@ pub struct Session {
     locked_steps: Vec<(Vec<LearnedSegment>, usize)>,
     /// Byte offset in `raw_input` already consumed by `locked_steps`.
     consumed_offset: usize,
+    /// Byte cursor inside `raw_input`, always kept within `consumed_offset..=raw_input.len()`.
+    cursor: usize,
     /// Current candidates for `&raw_input[consumed_offset..]`.
     candidates: Vec<Candidate>,
     last_elapsed_us: u64,
@@ -225,6 +193,20 @@ pub struct Session {
     page_size: usize,
     /// Currently highlighted index within the current page (`0..page_size`).
     highlighted: usize,
+    /// Last committed word in this window for cross-sentence context and auto-spacing.
+    last_committed: Option<(String, Lang)>,
+    /// Most recent learned commit in this window eligible for Backspace rollback.
+    recent_commit: Option<RecentCommit>,
+    /// Per-window input mode (`Zh` vs `En`).
+    input_mode: InputMode,
+    /// Whether Chinese full-width punctuation mapping is enabled in `Zh` mode.
+    full_width_punct: bool,
+    /// Quote pairing state for `"` (`“` / `”`) and `'` (`‘` / `’`).
+    double_quote_open: bool,
+    single_quote_open: bool,
+    /// Whether the immediately preceding committed/direct character was an ASCII digit
+    /// (keeps `.` and `:` half-width for decimals/times like `3.14` and `12:30`).
+    last_was_digit: bool,
 }
 
 impl Default for Session {
@@ -239,6 +221,7 @@ impl Session {
             raw_input: String::new(),
             locked_steps: Vec::new(),
             consumed_offset: 0,
+            cursor: 0,
             candidates: Vec::new(),
             last_elapsed_us: 0,
             last_lattice_edges: 0,
@@ -246,6 +229,13 @@ impl Session {
             page: 0,
             page_size: page_size.max(1),
             highlighted: 0,
+            last_committed: None,
+            recent_commit: None,
+            input_mode: InputMode::Zh,
+            full_width_punct: true,
+            double_quote_open: false,
+            single_quote_open: false,
+            last_was_digit: false,
         }
     }
 
@@ -262,6 +252,182 @@ impl Session {
     #[inline]
     pub fn remaining_input(&self) -> &str {
         &self.raw_input[self.consumed_offset..]
+    }
+
+    #[inline]
+    pub fn cursor(&self) -> usize {
+        self.cursor
+    }
+
+    #[inline]
+    pub fn input_mode(&self) -> InputMode {
+        self.input_mode
+    }
+
+    pub fn set_input_mode(&mut self, mode: InputMode, engine: &mut Engine) {
+        if self.input_mode != mode {
+            self.input_mode = mode;
+            self.reset_context(engine);
+        }
+    }
+
+    pub fn toggle_input_mode(&mut self, engine: &mut Engine) -> InputMode {
+        let next = match self.input_mode {
+            InputMode::Zh => InputMode::En,
+            InputMode::En => InputMode::Zh,
+        };
+        self.set_input_mode(next, engine);
+        next
+    }
+
+    #[inline]
+    pub fn full_width_punct(&self) -> bool {
+        self.full_width_punct
+    }
+
+    pub fn set_full_width_punct(&mut self, enabled: bool) {
+        self.full_width_punct = enabled;
+    }
+
+    /// Updates digit-adjacency state after a direct (non-composed) character is inserted.
+    pub fn note_direct_char(&mut self, ch: char) {
+        self.last_was_digit = ch.is_ascii_digit();
+    }
+
+    /// Maps an ASCII punctuation key according to this session's input mode, full-width
+    /// setting, digit guard (`3.14` / `12:30`), and paired quote state (`“”` / `‘’`).
+    /// Returns `None` when the key should pass through verbatim.
+    pub fn map_punctuation(&mut self, ch: char) -> Option<&'static str> {
+        if self.input_mode == InputMode::En || !self.full_width_punct {
+            self.last_was_digit = ch.is_ascii_digit();
+            return None;
+        }
+        if self.last_was_digit && matches!(ch, '.' | ':') {
+            self.last_was_digit = false;
+            return None;
+        }
+        let mapped = match ch {
+            ',' => "，",
+            '.' => "。",
+            '?' => "？",
+            '!' => "！",
+            ';' => "；",
+            ':' => "：",
+            '(' => "（",
+            ')' => "）",
+            '[' => "【",
+            ']' => "】",
+            '<' => "《",
+            '>' => "》",
+            '\\' => "、",
+            '^' => "……",
+            '_' => "——",
+            '~' => "～",
+            '$' => "￥",
+            '"' => {
+                let s = if self.double_quote_open { "”" } else { "“" };
+                self.double_quote_open = !self.double_quote_open;
+                s
+            }
+            '\'' => {
+                let s = if self.single_quote_open { "’" } else { "‘" };
+                self.single_quote_open = !self.single_quote_open;
+                s
+            }
+            _ => {
+                self.last_was_digit = ch.is_ascii_digit();
+                return None;
+            }
+        };
+        self.last_was_digit = false;
+        Some(mapped)
+    }
+
+    /// Confirms any pending memory commit and resets this session's cross-sentence context,
+    /// rollback window, and digit-adjacency state (e.g. on punctuation, newline, or cursor jump).
+    pub fn reset_context(&mut self, engine: &mut Engine) {
+        engine.confirm_pending_commit();
+        self.recent_commit = None;
+        self.last_committed = None;
+        self.last_was_digit = false;
+    }
+
+    /// Handles window focus loss: clears active composition, flushes pending WAL lines to
+    /// disk immediately, closes the rollback window, and clears this session's context.
+    pub fn on_focus_lost(&mut self, engine: &mut Engine) {
+        self.clear();
+        let _ = engine.flush_memory();
+        self.recent_commit = None;
+        self.last_committed = None;
+        self.last_was_digit = false;
+    }
+
+    /// Notifies this session that the user deleted `deleted_chars` Unicode scalar values
+    /// immediately after committing (while not composing). Rolls back only this session's
+    /// exact `commit_id` on the first deletion and aligns cross-sentence context.
+    pub fn on_committed_backspace(
+        &mut self,
+        deleted_chars: usize,
+        engine: &mut Engine,
+    ) -> Option<String> {
+        self.apply_committed_backspace(deleted_chars, false, engine)
+    }
+
+    /// UTF-16 code-unit counterpart of `on_committed_backspace` for Windows TSF `ITfTextEditSink`.
+    pub fn on_committed_backspace_utf16(
+        &mut self,
+        deleted_utf16: usize,
+        engine: &mut Engine,
+    ) -> Option<String> {
+        self.apply_committed_backspace(deleted_utf16, true, engine)
+    }
+
+    fn apply_committed_backspace(
+        &mut self,
+        deleted: usize,
+        use_utf16: bool,
+        engine: &mut Engine,
+    ) -> Option<String> {
+        if deleted == 0 {
+            return None;
+        }
+        self.last_was_digit = false;
+        let Some(rc) = self.recent_commit.as_mut() else {
+            self.last_committed = None;
+            return None;
+        };
+
+        let mut undone_text = None;
+        if !rc.undone {
+            rc.undone = true;
+            if engine.undo_commit(rc.commit_id) {
+                undone_text = Some(rc.committed_text.clone());
+            }
+        }
+
+        let (remaining, ends) = if use_utf16 {
+            (&mut rc.remaining_utf16, &rc.segment_ends_utf16)
+        } else {
+            (&mut rc.remaining_chars, &rc.segment_ends_chars)
+        };
+
+        if deleted < *remaining {
+            *remaining -= deleted;
+            let cur = *remaining;
+            self.last_committed = ends
+                .iter()
+                .find(|(end, _, _)| *end == cur)
+                .map(|(_, word, lang)| (word.clone(), *lang));
+        } else if deleted == *remaining {
+            let prev = rc.prev_context.take();
+            self.recent_commit = None;
+            self.last_committed = prev;
+        } else {
+            self.recent_commit = None;
+            self.last_committed = None;
+        }
+
+        undone_text
     }
 
     /// Text of locked prefix segments so far.
@@ -284,6 +450,61 @@ impl Session {
             locked
         } else {
             format!("{locked} {rem}")
+        }
+    }
+
+    /// Returns a structured preedit view with exact byte and UTF-16 code-unit offsets
+    /// (cursor position and active candidate's remaining segment spans).
+    pub fn preedit_view(&self, auto_space: bool) -> PreeditView {
+        let locked = self.locked_text(auto_space);
+        let rem = self.remaining_input();
+        let locked_bytes = locked.len();
+        let locked_utf16 = utf16_len(&locked);
+
+        let (text, rem_start_bytes, rem_start_utf16) = if locked.is_empty() {
+            (rem.to_string(), 0, 0)
+        } else if rem.is_empty() {
+            (locked, locked_bytes, locked_utf16)
+        } else {
+            (format!("{locked} {rem}"), locked_bytes + 1, locked_utf16 + 1)
+        };
+
+        let cursor_in_rem = self
+            .cursor
+            .saturating_sub(self.consumed_offset)
+            .min(rem.len());
+        let cursor_bytes = rem_start_bytes + cursor_in_rem;
+        let cursor_utf16 = rem_start_utf16 + utf16_len(&rem[..cursor_in_rem]);
+        let total_utf16 = utf16_len(&text);
+
+        let active_cand = self
+            .highlighted_global_index()
+            .and_then(|i| self.candidates.get(i))
+            .or_else(|| self.candidates.first());
+        let remaining_segment_spans_utf16 = active_cand
+            .map(|cand| {
+                cand.segment_spans
+                    .iter()
+                    .map(|&(s, e)| {
+                        let s = s.min(rem.len());
+                        let e = e.min(rem.len());
+                        (
+                            rem_start_utf16 + utf16_len(&rem[..s]),
+                            rem_start_utf16 + utf16_len(&rem[..e]),
+                        )
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
+
+        PreeditView {
+            text,
+            locked_bytes,
+            locked_utf16,
+            cursor_bytes,
+            cursor_utf16,
+            total_utf16,
+            remaining_segment_spans_utf16,
         }
     }
 
@@ -347,32 +568,68 @@ impl Session {
         &self.last_trace
     }
 
-    /// Appends one ASCII composing character within `MAX_INPUT_LEN` and refreshes candidates.
+    /// Inserts one ASCII composing character at `cursor` within `MAX_INPUT_LEN`
+    /// and refreshes candidates.
     pub fn push_char(&mut self, ch: char, engine: &Engine) {
         if !ch.is_ascii() || self.raw_input.len() + ch.len_utf8() > crate::dag::MAX_INPUT_LEN {
             return;
         }
-        self.raw_input.push(ch);
+        self.raw_input.insert(self.cursor, ch);
+        self.cursor += 1;
         self.redecode(engine);
     }
 
-    /// Handles Backspace: first unlocks the entire last partial selection step if any,
-    /// otherwise deletes the last ASCII character.
+    /// Handles Backspace during composition:
+    /// - Mid-edit inside remaining input (`consumed_offset < cursor < raw_input.len()`):
+    ///   deletes the character immediately before `cursor`.
+    /// - Otherwise, if any partial selection step is locked: unlocks the last locked step.
+    /// - Otherwise, if `cursor > consumed_offset`: deletes the tail ASCII character.
     pub fn backspace(&mut self, engine: &Engine) {
+        if self.cursor > self.consumed_offset && self.cursor < self.raw_input.len() {
+            self.cursor -= 1;
+            self.raw_input.remove(self.cursor);
+            self.redecode(engine);
+            return;
+        }
         if let Some((_, consumed_before)) = self.locked_steps.pop() {
             self.consumed_offset = consumed_before;
             self.redecode(engine);
             return;
         }
-        if self.raw_input.pop().is_some() {
+        if self.cursor > self.consumed_offset && self.raw_input.pop().is_some() {
+            self.cursor = self.raw_input.len();
             self.redecode(engine);
         }
+    }
+
+    /// Forward-deletes the character at `cursor` (if any) and refreshes candidates.
+    pub fn delete_forward(&mut self, engine: &Engine) {
+        if self.cursor < self.raw_input.len() {
+            self.raw_input.remove(self.cursor);
+            self.redecode(engine);
+        }
+    }
+
+    /// Moves the preedit cursor within `consumed_offset..=raw_input.len()`.
+    pub fn move_cursor(&mut self, delta: isize) {
+        self.cursor = (self.cursor as isize + delta)
+            .clamp(self.consumed_offset as isize, self.raw_input.len() as isize)
+            as usize;
+    }
+
+    pub fn move_cursor_home(&mut self) {
+        self.cursor = self.consumed_offset;
+    }
+
+    pub fn move_cursor_end(&mut self) {
+        self.cursor = self.raw_input.len();
     }
 
     pub fn clear(&mut self) {
         self.raw_input.clear();
         self.locked_steps.clear();
         self.consumed_offset = 0;
+        self.cursor = 0;
         self.candidates.clear();
         self.page = 0;
         self.highlighted = 0;
@@ -470,57 +727,64 @@ impl Session {
         if self.consumed_offset >= self.raw_input.len() {
             Some(self.finalize_commit(engine))
         } else {
+            self.cursor = self.raw_input.len();
             self.redecode(engine);
             None
         }
     }
 
-    /// Commits the raw ASCII buffer verbatim (like pressing `Enter` in MS Pinyin)
-    /// and learns it as an English word if it looks like a clean English/code token
-    /// (excluding pure lowercase valid full-pinyin strings so accidental `Enter` presses
-    /// never pollute the English lexicon).
+    /// Commits the remaining raw ASCII buffer verbatim (like pressing `Enter` in MS Pinyin).
+    /// Any already-locked prefix segments are preserved and merged cleanly; only the
+    /// remaining tail is checked for English-word learning (excluding pure valid pinyin
+    /// including apostrophe separators such as `xi'an`).
     pub fn commit_raw(&mut self, engine: &mut Engine) -> Option<String> {
         if self.raw_input.is_empty() {
             return None;
         }
-        let raw = self.raw_input.clone();
-        if (2..=24).contains(&raw.len())
-            && raw.bytes().any(|b| b.is_ascii_alphabetic())
-            && raw.bytes().all(|b| {
-                b.is_ascii_alphanumeric()
-                    || matches!(b, b'-' | b'_' | b'+' | b'.' | b'#' | b'\'')
-            })
-            && !is_pure_valid_pinyin(&raw)
-        {
-            engine.record_commit(
-                &[LearnedSegment {
-                    word: raw.clone(),
-                    lang: Lang::En,
-                    syllables: Vec::new(),
-                }],
-                false,
-            );
-        } else {
-            engine.reset_context();
+        let rem = self.remaining_input().to_string();
+        if rem.is_empty() && !self.locked_steps.is_empty() {
+            return Some(self.finalize_commit(engine));
         }
-        self.clear();
-        Some(raw)
+
+        if is_learnable_en_token(&rem) {
+            let mut segments: Vec<LearnedSegment> = self
+                .locked_steps
+                .iter()
+                .flat_map(|(segs, _)| segs.iter().cloned())
+                .collect();
+            segments.push(LearnedSegment {
+                word: rem,
+                lang: Lang::En,
+                syllables: Vec::new(),
+            });
+            let committed = self.record_commit(engine, &segments, false);
+            self.clear();
+            Some(committed)
+        } else {
+            let committed = self.format_with_locked(&rem, engine.config.auto_space_zh_en);
+            self.reset_context(engine);
+            self.last_was_digit = committed.chars().last().is_some_and(|c| c.is_ascii_digit());
+            self.clear();
+            Some(committed)
+        }
     }
 
-    /// Commits the raw ASCII buffer verbatim without writing to `UserMemory` or keeping
-    /// cross-sentence context (for mode switches like `F1` or fallback commits).
+    /// Commits locked prefix segments + remaining raw ASCII buffer verbatim without writing
+    /// to `UserMemory` or keeping cross-sentence context (for mode switches or fallbacks).
     pub fn commit_raw_without_learning(&mut self, engine: &mut Engine) -> Option<String> {
         if self.raw_input.is_empty() {
             return None;
         }
-        let raw = self.raw_input.clone();
-        engine.reset_context();
+        let committed = self.format_with_locked(self.remaining_input(), engine.config.auto_space_zh_en);
+        self.reset_context(engine);
+        self.last_was_digit = committed.chars().last().is_some_and(|c| c.is_ascii_digit());
         self.clear();
-        Some(raw)
+        Some(committed)
     }
 
     /// Deletes/forgets the currently highlighted single-word candidate from `UserMemory`
-    /// using its raw underlying dictionary key (not space-formatted display text).
+    /// using its raw underlying dictionary key (not space-formatted display text),
+    /// clearing any matching `last_committed` and `recent_commit` in this session.
     /// Returns `None` if the highlighted candidate is a multi-segment sentence.
     pub fn forget_highlighted(&mut self, engine: &mut Engine) -> Option<String> {
         let idx = self.highlighted_global_index()?;
@@ -529,8 +793,15 @@ impl Session {
             return None;
         }
         let raw_word = cand.segments[0].word.clone();
-        engine.recent_commit = None;
-        engine.memory.forget_word(&raw_word);
+        if self
+            .last_committed
+            .as_ref()
+            .is_some_and(|(w, _)| w == &raw_word)
+        {
+            self.last_committed = None;
+        }
+        self.recent_commit = None;
+        engine.forget_word(&raw_word);
         self.redecode(engine);
         Some(raw_word)
     }
@@ -551,13 +822,95 @@ impl Session {
             .last()
             .and_then(|(segs, _)| segs.last())
             .map(|s| (s.word.as_str(), s.lang))
-            .or_else(|| engine.last_committed.as_ref().map(|(w, l)| (w.as_str(), *l)));
+            .or_else(|| self.last_committed.as_ref().map(|(w, l)| (w.as_str(), *l)));
 
         let res = engine.decode_raw(rem, prev_ctx);
         self.candidates = res.candidates;
         self.last_elapsed_us = res.elapsed_us;
         self.last_lattice_edges = res.lattice_edges;
         self.last_trace = res.top_trace;
+    }
+
+    fn format_with_locked(&self, rem: &str, auto_space: bool) -> String {
+        let mut parts: Vec<&str> = self
+            .locked_steps
+            .iter()
+            .flat_map(|(segs, _)| segs.iter().map(|s| s.word.as_str()))
+            .collect();
+        if !rem.is_empty() {
+            parts.push(rem);
+        }
+        let mut out = format_segments_text(&parts, auto_space);
+        if auto_space
+            && let (Some((prev_w, _)), Some(first)) =
+                (self.last_committed.as_ref(), out.chars().next())
+            && let Some(prev_last) = prev_w.chars().last()
+            && needs_zh_en_space(prev_last, first)
+        {
+            out.insert(0, ' ');
+        }
+        out
+    }
+
+    fn record_commit(
+        &mut self,
+        engine: &mut Engine,
+        segments: &[LearnedSegment],
+        auto_create_compound: bool,
+    ) -> String {
+        let auto_space = engine.config.auto_space_zh_en;
+        let prev_context = self.last_committed.clone();
+        let mut committed_text = String::new();
+        let mut segment_ends_chars: Vec<(usize, String, Lang)> = Vec::with_capacity(segments.len());
+        let mut segment_ends_utf16: Vec<(usize, String, Lang)> = Vec::with_capacity(segments.len());
+        let mut prev_last: Option<char> = prev_context
+            .as_ref()
+            .and_then(|(w, _)| w.chars().last());
+        let mut char_pos = 0usize;
+        let mut utf16_pos = 0usize;
+
+        for seg in segments {
+            if seg.word.is_empty() {
+                continue;
+            }
+            if auto_space
+                && let (Some(prev), Some(next)) = (prev_last, seg.word.chars().next())
+                && needs_zh_en_space(prev, next)
+            {
+                committed_text.push(' ');
+                char_pos += 1;
+                utf16_pos += 1;
+            }
+            committed_text.push_str(&seg.word);
+            char_pos += seg.word.chars().count();
+            utf16_pos += utf16_len(&seg.word);
+            prev_last = seg.word.chars().last();
+            segment_ends_chars.push((char_pos, seg.word.clone(), seg.lang));
+            segment_ends_utf16.push((utf16_pos, seg.word.clone(), seg.lang));
+        }
+
+        let commit_id = engine.learn_commit(
+            prev_context.as_ref().map(|(w, _)| w.as_str()),
+            segments,
+            auto_create_compound,
+        );
+
+        self.last_committed = segment_ends_chars
+            .last()
+            .map(|(_, w, l)| (w.clone(), *l));
+        self.last_was_digit = committed_text.chars().last().is_some_and(|c| c.is_ascii_digit());
+        self.recent_commit = commit_id.filter(|_| char_pos > 0).map(|id| RecentCommit {
+            commit_id: id,
+            committed_text: committed_text.clone(),
+            remaining_chars: char_pos,
+            remaining_utf16: utf16_pos,
+            segment_ends_chars,
+            segment_ends_utf16,
+            prev_context,
+            undone: false,
+        });
+
+        committed_text
     }
 
     fn finalize_commit(&mut self, engine: &mut Engine) -> String {
@@ -568,15 +921,33 @@ impl Session {
             .flat_map(|(segs, _)| segs.iter().cloned())
             .collect();
 
-        let committed_text = engine.record_commit(&segments, was_multi_step);
+        let committed_text = self.record_commit(engine, &segments, was_multi_step);
         self.clear();
         committed_text
     }
 }
 
-/// Returns `true` if `s` consists strictly of lowercase ASCII letters that can be
-/// completely partitioned into exact canonical full-pinyin syllables.
+fn is_learnable_en_token(raw: &str) -> bool {
+    (2..=24).contains(&raw.len())
+        && raw.bytes().any(|b| b.is_ascii_alphabetic())
+        && raw.bytes().all(|b| {
+            b.is_ascii_alphanumeric()
+                || matches!(b, b'-' | b'_' | b'+' | b'.' | b'#' | b'\'')
+        })
+        && !is_pure_valid_pinyin(raw)
+}
+
+/// Returns `true` if `s` consists strictly of lowercase ASCII letters (optionally separated
+/// by `'` syllable separators) that can be completely partitioned into canonical full-pinyin
+/// syllables. E.g. `xi'an` -> `true`, `don't` -> `false`.
 fn is_pure_valid_pinyin(s: &str) -> bool {
+    if s.is_empty() || s.len() > 24 {
+        return false;
+    }
+    s.split('\'').all(is_pure_valid_pinyin_part)
+}
+
+fn is_pure_valid_pinyin_part(s: &str) -> bool {
     let bytes = s.as_bytes();
     let n = bytes.len();
     if n == 0 || n > 24 || !bytes.iter().all(|b| b.is_ascii_lowercase()) {
