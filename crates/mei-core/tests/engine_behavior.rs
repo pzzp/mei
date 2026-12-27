@@ -5,8 +5,8 @@
 use mei_core::decoder::{format_segments_text, CandidateKind, DecoderConfig};
 use mei_core::dict::{EnDict, ZhDict};
 use mei_core::format::{
-    en_char_to_bit, hash_word, quantize_ln, serialize_image, EnTrieNode, InitialEntry, LmUnigram,
-    Posting, ZhTrieNode, FLAG_LM_CALIBRATED, MAGIC_EN_DICT, MAGIC_LM, MAGIC_ZH_DICT,
+    en_char_to_bit, hash_word, quantize_ln, serialize_image, EnTrieNode, InitialEntry, LmBigram,
+    LmUnigram, Posting, ZhTrieNode, FLAG_LM_CALIBRATED, MAGIC_EN_DICT, MAGIC_LM, MAGIC_ZH_DICT,
 };
 use mei_core::lm::StaticLm;
 use mei_core::memory::{Lang, LearnedSegment, MemoryConfig, UserMemory};
@@ -224,6 +224,16 @@ fn build_test_en_dict(entries: &[(&str, f32)]) -> EnDict {
 }
 
 fn build_test_lm(unigrams: &[(&str, f32, f32)], bigrams: &[(&str, &str, f32)]) -> StaticLm {
+    let bi_with_bo: Vec<(&str, &str, f32, f32)> =
+        bigrams.iter().map(|&(w1, w2, lp)| (w1, w2, lp, 0.0)).collect();
+    build_test_lm_3(unigrams, &bi_with_bo, &[])
+}
+
+fn build_test_lm_3(
+    unigrams: &[(&str, f32, f32)],
+    bigrams: &[(&str, &str, f32, f32)],
+    trigrams: &[(&str, &str, &str, f32)],
+) -> StaticLm {
     let mut u_list: Vec<(u64, &str, LmUnigram)> = unigrams
         .iter()
         .map(|&(w, lp, bo)| {
@@ -247,16 +257,35 @@ fn build_test_lm(unigrams: &[(&str, f32, f32)], bigrams: &[(&str, &str, f32)]) -
         u_entries.push(e);
     }
 
-    let mut b_list: Vec<(u64, i16)> = bigrams
+    let mut b_list: Vec<(u64, LmBigram)> = bigrams
         .iter()
-        .map(|&(w1, w2, lp)| {
+        .map(|&(w1, w2, lp, bo)| {
             let k = ((id_map[w1] as u64) << 32) | (id_map[w2] as u64);
-            (k, quantize_ln(lp))
+            (
+                k,
+                LmBigram {
+                    log_prob_q: quantize_ln(lp),
+                    backoff_q: quantize_ln(bo),
+                },
+            )
         })
         .collect();
     b_list.sort_by_key(|x| x.0);
     let b_keys: Vec<u64> = b_list.iter().map(|x| x.0).collect();
-    let b_probs: Vec<i16> = b_list.iter().map(|x| x.1).collect();
+    let b_entries: Vec<LmBigram> = b_list.iter().map(|x| x.1).collect();
+
+    let mut t_list: Vec<(u64, i16)> = trigrams
+        .iter()
+        .map(|&(w0, w1, w2, lp)| {
+            let bg_key = ((id_map[w0] as u64) << 32) | (id_map[w1] as u64);
+            let bg_id = b_keys.binary_search(&bg_key).expect("trigram prefix bigram must exist");
+            let tk = ((bg_id as u64) << 32) | (id_map[w2] as u64);
+            (tk, quantize_ln(lp))
+        })
+        .collect();
+    t_list.sort_by_key(|x| x.0);
+    let t_keys: Vec<u64> = t_list.iter().map(|x| x.0).collect();
+    let t_probs: Vec<i16> = t_list.iter().map(|x| x.1).collect();
 
     let bytes = serialize_image(
         MAGIC_LM,
@@ -265,7 +294,9 @@ fn build_test_lm(unigrams: &[(&str, f32, f32)], bigrams: &[(&str, &str, f32)]) -
             bytemuck::cast_slice(&u_hashes),
             bytemuck::cast_slice(&u_entries),
             bytemuck::cast_slice(&b_keys),
-            bytemuck::cast_slice(&b_probs),
+            bytemuck::cast_slice(&b_entries),
+            bytemuck::cast_slice(&t_keys),
+            bytemuck::cast_slice(&t_probs),
         ],
     );
     StaticLm::from_bytes(&bytes).unwrap()
@@ -939,7 +970,7 @@ fn corrupt_images_rejected_for_zh_en_and_lm() {
     assert!((pref[1].1 - (-6.0)).abs() < 1e-3);
     assert_eq!(pref[1].2, 1);
 
-    // StaticLm: length mismatch and unsorted hashes/keys rejected.
+    // StaticLm: length mismatch, unsorted hashes/keys, and OOB trigram prefix index rejected.
     let lm_mismatch = serialize_image(
         MAGIC_LM,
         0,
@@ -949,6 +980,8 @@ fn corrupt_images_rejected_for_zh_en_and_lm() {
                 log_prob_q: -5000,
                 backoff_q: -500,
             }]),
+            &[],
+            &[],
             &[],
             &[],
         ],
@@ -966,6 +999,8 @@ fn corrupt_images_rejected_for_zh_en_and_lm() {
             ]),
             &[],
             &[],
+            &[],
+            &[],
         ],
     );
     assert!(StaticLm::from_bytes(&lm_unsorted_u).is_err());
@@ -980,10 +1015,33 @@ fn corrupt_images_rejected_for_zh_en_and_lm() {
                 LmUnigram { log_prob_q: -5000, backoff_q: -500 },
             ]),
             bytemuck::cast_slice(&[2u64, 1u64]),
-            bytemuck::cast_slice(&[-4000i16, -4000i16]),
+            bytemuck::cast_slice(&[
+                LmBigram { log_prob_q: -4000, backoff_q: 0 },
+                LmBigram { log_prob_q: -4000, backoff_q: 0 },
+            ]),
+            &[],
+            &[],
         ],
     );
     assert!(StaticLm::from_bytes(&lm_unsorted_b).is_err());
+
+    let lm_oob_tri = serialize_image(
+        MAGIC_LM,
+        0,
+        &[
+            bytemuck::cast_slice(&[10u64, 20u64]),
+            bytemuck::cast_slice(&[
+                LmUnigram { log_prob_q: -5000, backoff_q: -500 },
+                LmUnigram { log_prob_q: -5000, backoff_q: -500 },
+            ]),
+            bytemuck::cast_slice(&[1u64]),
+            bytemuck::cast_slice(&[LmBigram { log_prob_q: -4000, backoff_q: -200 }]),
+            // bg_id = 5 >= b_keys.len() (1) must be rejected.
+            bytemuck::cast_slice(&[5u64 << 32]),
+            bytemuck::cast_slice(&[-3000i16]),
+        ],
+    );
+    assert!(StaticLm::from_bytes(&lm_oob_tri).is_err());
 }
 
 #[test]
@@ -1050,4 +1108,74 @@ fn symbol_anchored_known_en_token_does_not_swallow_preceding_pinyin() {
         "known suffix `c++` must not fabricate bogus OOV `gec++`: {:?}",
         res.candidates.iter().map(|c| &c.text).collect::<Vec<_>>()
     );
+}
+
+#[test]
+fn mid_sentence_jianpin_single_char_and_trigram_disambiguate_context() {
+    // 1. Mid-sentence single-initial jianpin (`haowguanxi` -> `毫 + 无 + 关系`).
+    let zh = build_test_zh_dict_with_flags(
+        &[
+            ("毫", "hao", -9.90),
+            ("好", "hao", -6.46),
+            ("无", "wu", -7.58),
+            ("我", "wo", -5.44),
+            ("为", "wei", -5.74),
+            ("好玩", "hao wan", -11.28),
+            ("毫无", "hao wu", -13.84),
+            ("关系", "guan xi", -8.03),
+            ("了", "le", -4.75),
+            ("这个", "zhe ge", -7.82),
+            ("任务", "ren wu", -8.81),
+            ("人物", "ren wu", -8.75),
+        ],
+        FLAG_LM_CALIBRATED,
+    );
+    let lm = build_test_lm_3(
+        &[
+            ("<unk>", -14.44, 0.0),
+            ("毫", -9.90, -1.47),
+            ("好", -6.46, -0.89),
+            ("无", -7.58, -0.82),
+            ("我", -5.44, -1.21),
+            ("为", -5.74, -0.67),
+            ("好玩", -11.28, -0.57),
+            ("毫无", -13.84, -0.30),
+            ("关系", -8.03, -0.85),
+            ("了", -4.75, -0.73),
+            ("这个", -7.82, -0.73),
+            ("任务", -8.81, -0.69),
+            ("人物", -8.75, -0.90),
+        ],
+        &[
+            ("毫", "无", -0.94, -0.40),
+            ("无", "关系", -7.81, 0.0),
+            ("好", "无", -7.79, 0.0),
+            ("了", "这个", -7.57, -0.50),
+            ("这个", "人物", -6.34, 0.0),
+            ("这个", "任务", -7.49, 0.0),
+        ],
+        &[
+            ("毫", "无", "关系", -3.69),
+            ("了", "这个", "任务", -6.09),
+        ],
+    );
+    let engine = Engine::new(
+        zh,
+        None,
+        Some(lm),
+        UserMemory::in_memory(MemoryConfig::default()),
+        DecoderConfig::default(),
+    );
+
+    let r1 = engine.decode_raw("haowguanxi", None);
+    assert_eq!(r1.candidates[0].text, "毫无关系");
+    let trace_sum1: f32 = r1.top_trace.iter().map(|s| s.step_total).sum();
+    assert!((trace_sum1 - r1.candidates[0].score).abs() < 1e-3);
+
+    // 2. 3-gram context (`了 这个 任务 = -6.09`) overrides 2-gram competitor
+    //    (`bo2(-0.50) + 这个 人物 (-6.34) = -6.84`).
+    let r2 = engine.decode_raw("lezhegerenwu", None);
+    assert_eq!(r2.candidates[0].text, "了这个任务");
+    let trace_sum2: f32 = r2.top_trace.iter().map(|s| s.step_total).sum();
+    assert!((trace_sum2 - r2.candidates[0].score).abs() < 1e-3);
 }

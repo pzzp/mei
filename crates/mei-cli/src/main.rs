@@ -181,18 +181,28 @@ fn cmd_build(
 ) -> Result<(), Box<dyn std::error::Error>> {
     std::fs::create_dir_all(out_dir)?;
 
-    // 1. Static 2-gram LM from ARPA (built first so `libime` mode pairs `dict_sc.txt` directly
+    // 1. Static 3-gram LM from ARPA (built first so `libime` mode pairs `dict_sc.txt` directly
     //    with the exact quantized LM unigrams).
     let lm_out = out_dir.join("zh_lm.meilm");
     let compiled_lm = if arpa.exists() {
         let t_lm = Instant::now();
-        let lm_stats = write_lm_from_arpa(arpa, &lm_out, &LmBuildOptions { min_bigram_ln })?;
+        let lm_stats = write_lm_from_arpa(
+            arpa,
+            &lm_out,
+            &LmBuildOptions {
+                min_bigram_ln,
+                min_trigram_ln: None,
+            },
+        )?;
         println!(
-            "[zh_lm]  {} unigrams, {} bigrams (skipped {}, pruned {}, collisions {}), {:.2} MB in {:.2}s",
+            "[zh_lm]  {} unigrams, {} bigrams, {} trigrams (skipped {}/{}, pruned {}/{}, collisions {}), {:.2} MB in {:.2}s",
             lm_stats.unigram_count,
             lm_stats.bigram_count,
+            lm_stats.trigram_count,
             lm_stats.skipped_bigrams,
+            lm_stats.skipped_trigrams,
             lm_stats.pruned_bigrams,
+            lm_stats.pruned_trigrams,
             lm_stats.hash_collisions,
             lm_stats.image_bytes as f64 / (1024.0 * 1024.0),
             t_lm.elapsed().as_secs_f64()
@@ -476,11 +486,12 @@ fn load_engine(
     }
 
     eprintln!(
-        "Loaded engine in {:.2}ms (zh={} postings, en={}, lm={})",
+        "Loaded engine in {:.2}ms (zh={} postings, en={}, lm={} bi / {} tri)",
         t0.elapsed().as_secs_f64() * 1000.0,
         engine.sys_zh.posting_count(),
         engine.en.as_ref().map_or(0, EnDict::posting_count),
         engine.lm.as_ref().map_or(0, StaticLm::bigram_count),
+        engine.lm.as_ref().map_or(0, StaticLm::trigram_count),
     );
     Ok(engine)
 }

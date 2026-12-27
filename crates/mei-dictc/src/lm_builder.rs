@@ -1,11 +1,12 @@
-//! Streaming ARPA 2-gram compiler for `mei_core::lm::StaticLm`.
+//! Streaming ARPA 3-gram compiler for `mei_core::lm::StaticLm`.
 //!
-//! Reads `\1-grams:` and `\2-grams:` from a standard ARPA file, converts log10
-//! probabilities/backoffs to natural-log space (`* LN_10`), stops immediately upon
-//! reaching `\3-grams:` or `\end\`, and writes a zero-copy `MAGIC_LM` image.
+//! Reads `\1-grams:`, `\2-grams:`, and `\3-grams:` from a standard ARPA file, converts
+//! log10 probabilities/backoffs to natural-log space (`* LN_10`), and writes a zero-copy
+//! `MAGIC_LM` image. ARPA inputs containing only 1-grams/2-grams compile cleanly with an
+//! empty 3-gram section.
 
 use crate::CompileError;
-use mei_core::format::{hash_word, quantize_ln, serialize_image, LmUnigram, MAGIC_LM};
+use mei_core::format::{hash_word, quantize_ln, serialize_image, LmBigram, LmUnigram, MAGIC_LM};
 use mei_core::lm::StaticLm;
 use std::collections::HashMap;
 use std::f32::consts::LN_10;
@@ -16,20 +17,26 @@ use std::path::Path;
 
 const MAX_PREALLOC_UNIGRAMS: usize = 1_000_000;
 const MAX_PREALLOC_BIGRAMS: usize = 8_000_000;
+const MAX_PREALLOC_TRIGRAMS: usize = 4_000_000;
 
 #[derive(Debug, Clone, Default)]
 pub struct LmBuildOptions {
     /// Optional lower bound on natural-log bigram probability `ln P(curr | prev)`.
     /// Bigrams below this threshold are pruned during compilation.
     pub min_bigram_ln: Option<f32>,
+    /// Optional lower bound on natural-log trigram probability `ln P(w2 | w0, w1)`.
+    pub min_trigram_ln: Option<f32>,
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct LmBuildStats {
     pub unigram_count: usize,
     pub bigram_count: usize,
+    pub trigram_count: usize,
     pub skipped_bigrams: usize,
     pub pruned_bigrams: usize,
+    pub skipped_trigrams: usize,
+    pub pruned_trigrams: usize,
     pub hash_collisions: usize,
     pub image_bytes: usize,
 }
@@ -70,7 +77,7 @@ impl Hasher for FastHasher {
     }
 }
 
-/// Compiles a 2-gram `StaticLm` image from a buffered ARPA stream.
+/// Compiles a 3-gram `StaticLm` image from a buffered ARPA stream.
 pub fn build_lm_from_reader<R: BufRead>(
     mut reader: R,
     opts: &LmBuildOptions,
@@ -78,6 +85,7 @@ pub fn build_lm_from_reader<R: BufRead>(
     let mut line = String::with_capacity(256);
     let mut est_unigrams = 0usize;
     let mut est_bigrams = 0usize;
+    let mut est_trigrams = 0usize;
 
     // Phase 1: locate `\1-grams:` while optionally reading `\data\` counts for pre-allocation.
     let mut found_unigrams = false;
@@ -95,10 +103,14 @@ pub fn build_lm_from_reader<R: BufRead>(
             if let Ok(n) = rest.trim().parse::<usize>() {
                 est_unigrams = n.min(MAX_PREALLOC_UNIGRAMS);
             }
-        } else if let Some(rest) = s.strip_prefix("ngram 2=")
+        } else if let Some(rest) = s.strip_prefix("ngram 2=") {
+            if let Ok(n) = rest.trim().parse::<usize>() {
+                est_bigrams = n.min(MAX_PREALLOC_BIGRAMS);
+            }
+        } else if let Some(rest) = s.strip_prefix("ngram 3=")
             && let Ok(n) = rest.trim().parse::<usize>()
         {
-            est_bigrams = n.min(MAX_PREALLOC_BIGRAMS);
+            est_trigrams = n.min(MAX_PREALLOC_TRIGRAMS);
         }
     }
 
@@ -176,14 +188,15 @@ pub fn build_lm_from_reader<R: BufRead>(
         word_to_id.insert(word, lm_id);
     }
 
-    // Phase 3: stream `\2-grams:` and stop immediately at `\3-grams:` or `\end\`.
-    let mut raw_bigrams: Vec<(u64, i16)> = Vec::with_capacity(if reached_bigrams {
+    // Phase 3: stream `\2-grams:` (probability + 3-gram backoff).
+    let mut raw_bigrams: Vec<(u64, LmBigram)> = Vec::with_capacity(if reached_bigrams {
         est_bigrams
     } else {
         0
     });
     let mut skipped_bigrams = 0usize;
     let mut pruned_bigrams = 0usize;
+    let mut reached_trigrams = false;
 
     if reached_bigrams {
         let min_bigram_ln = opts.min_bigram_ln;
@@ -197,11 +210,13 @@ pub fn build_lm_from_reader<R: BufRead>(
                 continue;
             }
             if s.starts_with('\\') {
-                // Stop immediately at `\3-grams:` or `\end\`.
+                if s == "\\3-grams:" {
+                    reached_trigrams = true;
+                }
                 break;
             }
 
-            let Some((prob_s, prev, curr)) = split_bigram_line(s) else {
+            let Some((prob_s, prev, curr, bo_s)) = split_bigram_line(s) else {
                 skipped_bigrams += 1;
                 continue;
             };
@@ -210,6 +225,10 @@ pub fn build_lm_from_reader<R: BufRead>(
                 continue;
             };
             let ln_prob = parse_arpa_ln(prob_s, "2-gram prob")?;
+            let ln_bo = match bo_s {
+                Some(bs) => parse_arpa_ln(bs, "2-gram backoff")?,
+                None => 0.0,
+            };
             if let Some(min_ln) = min_bigram_ln
                 && ln_prob < min_ln
             {
@@ -218,25 +237,98 @@ pub fn build_lm_from_reader<R: BufRead>(
             }
 
             let key = ((prev_id as u64) << 32) | (curr_id as u64);
-            raw_bigrams.push((key, quantize_ln(ln_prob)));
+            raw_bigrams.push((
+                key,
+                LmBigram {
+                    log_prob_q: quantize_ln(ln_prob),
+                    backoff_q: quantize_ln(ln_bo),
+                },
+            ));
+        }
+    }
+
+    raw_bigrams.sort_unstable_by(|a, b| a.0.cmp(&b.0).then_with(|| b.1.log_prob_q.cmp(&a.1.log_prob_q)));
+    let mut bigram_keys: Vec<u64> = Vec::with_capacity(raw_bigrams.len());
+    let mut bigram_entries: Vec<LmBigram> = Vec::with_capacity(raw_bigrams.len());
+    for (k, entry) in raw_bigrams {
+        if bigram_keys.last() == Some(&k) {
+            continue;
+        }
+        bigram_keys.push(k);
+        bigram_entries.push(entry);
+    }
+
+    // Phase 4: stream `\3-grams:`, indexing prefix `(w0, w1)` directly into `bigram_keys`.
+    let mut raw_trigrams: Vec<(u64, i16)> = Vec::with_capacity(if reached_trigrams {
+        est_trigrams
+    } else {
+        0
+    });
+    let mut skipped_trigrams = 0usize;
+    let mut pruned_trigrams = 0usize;
+
+    if reached_trigrams {
+        let min_trigram_ln = opts.min_trigram_ln;
+        loop {
+            line.clear();
+            if reader.read_line(&mut line)? == 0 {
+                break;
+            }
+            let s = line.trim();
+            if s.is_empty() {
+                continue;
+            }
+            if s.starts_with('\\') {
+                // Stop at `\4-grams:` or `\end\`.
+                break;
+            }
+
+            let Some((prob_s, w0, w1, w2)) = split_trigram_line(s) else {
+                skipped_trigrams += 1;
+                continue;
+            };
+            let (Some(&id0), Some(&id1), Some(&id2)) =
+                (word_to_id.get(w0), word_to_id.get(w1), word_to_id.get(w2))
+            else {
+                skipped_trigrams += 1;
+                continue;
+            };
+            let ln_prob = parse_arpa_ln(prob_s, "3-gram prob")?;
+            if let Some(min_ln) = min_trigram_ln
+                && ln_prob < min_ln
+            {
+                pruned_trigrams += 1;
+                continue;
+            }
+
+            let bg_key = ((id0 as u64) << 32) | (id1 as u64);
+            let Ok(bg_idx) = bigram_keys.binary_search(&bg_key) else {
+                skipped_trigrams += 1;
+                continue;
+            };
+            let bg_id = u32::try_from(bg_idx)
+                .map_err(|_| CompileError::InvalidInput("LM bigram count exceeds u32".into()))?;
+            let tri_key = ((bg_id as u64) << 32) | (id2 as u64);
+            raw_trigrams.push((tri_key, quantize_ln(ln_prob)));
         }
     }
 
     drop(word_to_id);
 
-    raw_bigrams.sort_unstable_by(|a, b| a.0.cmp(&b.0).then_with(|| b.1.cmp(&a.1)));
-    let mut bigram_keys: Vec<u64> = Vec::with_capacity(raw_bigrams.len());
-    let mut bigram_probs: Vec<i16> = Vec::with_capacity(raw_bigrams.len());
-    for (k, p) in raw_bigrams {
-        if bigram_keys.last() == Some(&k) {
+    raw_trigrams.sort_unstable_by(|a, b| a.0.cmp(&b.0).then_with(|| b.1.cmp(&a.1)));
+    let mut trigram_keys: Vec<u64> = Vec::with_capacity(raw_trigrams.len());
+    let mut trigram_probs: Vec<i16> = Vec::with_capacity(raw_trigrams.len());
+    for (k, p) in raw_trigrams {
+        if trigram_keys.last() == Some(&k) {
             continue;
         }
-        bigram_keys.push(k);
-        bigram_probs.push(p);
+        trigram_keys.push(k);
+        trigram_probs.push(p);
     }
 
     assert_eq!(unigram_hashes.len(), unigram_entries.len());
-    assert_eq!(bigram_keys.len(), bigram_probs.len());
+    assert_eq!(bigram_keys.len(), bigram_entries.len());
+    assert_eq!(trigram_keys.len(), trigram_probs.len());
 
     let bytes = serialize_image(
         MAGIC_LM,
@@ -245,7 +337,9 @@ pub fn build_lm_from_reader<R: BufRead>(
             bytemuck::cast_slice(&unigram_hashes),
             bytemuck::cast_slice(&unigram_entries),
             bytemuck::cast_slice(&bigram_keys),
-            bytemuck::cast_slice(&bigram_probs),
+            bytemuck::cast_slice(&bigram_entries),
+            bytemuck::cast_slice(&trigram_keys),
+            bytemuck::cast_slice(&trigram_probs),
         ],
     );
 
@@ -255,8 +349,11 @@ pub fn build_lm_from_reader<R: BufRead>(
     let stats = LmBuildStats {
         unigram_count: unigram_hashes.len(),
         bigram_count: bigram_keys.len(),
+        trigram_count: trigram_keys.len(),
         skipped_bigrams,
         pruned_bigrams,
+        skipped_trigrams,
+        pruned_trigrams,
         hash_collisions,
         image_bytes: bytes.len(),
     };
@@ -310,16 +407,30 @@ fn split_unigram_line(s: &str) -> Option<(&str, &str, Option<&str>)> {
 }
 
 #[inline]
-fn split_bigram_line(s: &str) -> Option<(&str, &str, &str)> {
+fn split_bigram_line(s: &str) -> Option<(&str, &str, &str, Option<&str>)> {
     let mut it = s.trim().split_ascii_whitespace();
     let prob = it.next()?;
     let prev = it.next()?;
     let curr = it.next()?;
+    let bo = it.next();
+    if it.next().is_some() {
+        return None;
+    }
+    Some((prob, prev, curr, bo))
+}
+
+#[inline]
+fn split_trigram_line(s: &str) -> Option<(&str, &str, &str, &str)> {
+    let mut it = s.trim().split_ascii_whitespace();
+    let prob = it.next()?;
+    let w0 = it.next()?;
+    let w1 = it.next()?;
+    let w2 = it.next()?;
     let _bo = it.next();
     if it.next().is_some() {
         return None;
     }
-    Some((prob, prev, curr))
+    Some((prob, w0, w1, w2))
 }
 
 #[cfg(test)]
@@ -357,6 +468,7 @@ ngram 3=1
             build_lm_from_reader(Cursor::new(SAMPLE_ARPA), &LmBuildOptions::default()).unwrap();
         assert_eq!(stats.unigram_count, 4);
         assert_eq!(stats.bigram_count, 3);
+        assert_eq!(stats.trigram_count, 1);
         assert_eq!(stats.skipped_bigrams, 1);
         assert_eq!(stats.hash_collisions, 0);
 
@@ -375,6 +487,15 @@ ngram 3=1
         // Bigram hit: `P(爱 | 我)`.
         let hit = lm.transition_ln(Some(wo), Some(ai), -15.0);
         assert!((hit - (-0.5 * LN_10)).abs() < 0.002);
+
+        // Trigram hit: `P(中国 | 我, 爱) = -0.2 * LN_10`.
+        let tri_hit = lm.transition_3_ln(Some(wo), Some(ai), Some(zg), -15.0);
+        assert!((tri_hit - (-0.2 * LN_10)).abs() < 0.002);
+
+        // Trigram miss backed off through 2-gram backoff + 1-gram backoff + unigram:
+        // `P(编程 | 我, 爱) = bo2(我,爱) + bo1(爱) + uni(编程) = (-0.1 + -0.2 + -3.0) * LN_10`.
+        let tri_bo = lm.transition_3_ln(Some(wo), Some(ai), Some(bc), -15.0);
+        assert!((tri_bo - (-3.3 * LN_10)).abs() < 0.004);
 
         // Katz backoff miss: `P(中国 | 我) = backoff(我) + unigram(中国)`.
         let bo = lm.transition_ln(Some(wo), Some(zg), -15.0);
@@ -405,6 +526,7 @@ ngram 2=2
 ";
         let opts = LmBuildOptions {
             min_bigram_ln: Some(-5.0),
+            min_trigram_ln: None,
         };
         let (bytes, stats) = build_lm_from_reader(Cursor::new(space_arpa), &opts).unwrap();
         assert_eq!(stats.bigram_count, 1);

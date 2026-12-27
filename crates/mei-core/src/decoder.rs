@@ -3,7 +3,7 @@
 
 use crate::dag::{DagConfig, EdgeKind, SyllableDag, MAX_INPUT_LEN};
 use crate::dict::{EnDict, ZhDict};
-use crate::format::{en_char_to_bit, hash_word};
+use crate::format::{en_char_to_bit, hash_word, LmBigram};
 use crate::lm::StaticLm;
 use crate::memory::{Lang, LearnedSegment, UserMemory};
 use crate::syllable::{pack_initial_bytes, SyllableId};
@@ -938,8 +938,57 @@ fn walk_zh_dict<F>(
             }
             let is_tail_prefix = edge.kind == EdgeKind::Prefix;
             let can_recurse = !is_tail_prefix && depth == 0;
-            let emit_here = is_tail_prefix || depth > 0;
 
+            if depth == 0
+                && !is_tail_prefix
+                && next_pos < dag.len
+                && !matches!(bytes[next_pos], b'a' | b'e' | b'i' | b'o' | b'u' | b'v')
+            {
+                // Mid-sentence single-initial jianpin followed by a consonant or separator
+                // (e.g. `w` in `haowguanxi` -> `毫+无+关系`, `w` in `wxhn` -> `我+喜欢+你`):
+                // keep only the top-4 highest-scoring single chars on the stack (zero heap churn),
+                // skipping normal syllable onsets before vowels (`h` in `hao`, `g` in `guo`).
+                const MAX_MID_JP_CHARS: usize = 4;
+                let mut top: [(SyllableId, &str, f32); MAX_MID_JP_CHARS] =
+                    [(SyllableId::ROOT, "", f32::NEG_INFINITY); MAX_MID_JP_CHARS];
+                let mut top_len = 0usize;
+
+                for rel in 0..count {
+                    let child = base + rel;
+                    let syl = dict.node_syllable(child);
+                    for (word, ln_p) in dict.node_postings(child, 2) {
+                        if top_len == MAX_MID_JP_CHARS && ln_p <= top[MAX_MID_JP_CHARS - 1].2 {
+                            break;
+                        }
+                        let mut pos = top_len.min(MAX_MID_JP_CHARS - 1);
+                        if top_len < MAX_MID_JP_CHARS {
+                            top_len += 1;
+                        }
+                        while pos > 0 && ln_p > top[pos - 1].2 {
+                            top[pos] = top[pos - 1];
+                            pos -= 1;
+                        }
+                        top[pos] = (syl, word, ln_p);
+                    }
+                }
+                for &(syl, word, ln_p) in &top[..top_len] {
+                    syl_stack.push(syl);
+                    emit(
+                        word_start,
+                        next_pos,
+                        word,
+                        syl_stack,
+                        ln_p + layer_bias,
+                        next_pen,
+                        None,
+                        false,
+                        calibrated,
+                    );
+                    syl_stack.pop();
+                }
+            }
+
+            let emit_here = is_tail_prefix || depth > 0;
             for rel in 0..count {
                 let child = base + rel;
                 let syl = dict.node_syllable(child);
@@ -1168,6 +1217,7 @@ struct IncomingArc {
 struct LayerStateSnap {
     edge_idx: Option<usize>,
     lm_id: Option<u32>,
+    bg_id: Option<u32>,
     lang: Option<Lang>,
     explicit_en: bool,
     best_g: f32,
@@ -1178,6 +1228,7 @@ struct DpState {
     edge_idx: Option<usize>,
     word_hash: u64,
     lm_id: Option<u32>,
+    bg_id: Option<u32>,
     lang: Option<Lang>,
     explicit_en: bool,
     best_g: f32,
@@ -1243,9 +1294,14 @@ fn is_explicit_en_text(text: &str, lang: Lang) -> bool {
 struct PrevContext<'a> {
     text: &'a str,
     lm_id: Option<u32>,
+    bg_id: Option<u32>,
     backoff: f32,
+    bg_backoff: f32,
+    bg_base: u32,
     bg_keys: &'a [u64],
-    bg_probs: &'a [i16],
+    bg_entries: &'a [LmBigram],
+    tri_keys: &'a [u64],
+    tri_probs: &'a [i16],
     lang: Option<Lang>,
     explicit_en: bool,
 }
@@ -1254,23 +1310,36 @@ impl<'a> PrevContext<'a> {
     fn from_word(
         text: &'a str,
         lm_id: Option<u32>,
+        bg_id: Option<u32>,
         lang: Option<Lang>,
         explicit_en: bool,
         lm: Option<&'a StaticLm>,
     ) -> Self {
-        let (bg_keys, bg_probs, backoff) = match (lm, lm_id) {
+        let (bg_base, bg_keys, bg_entries, backoff) = match (lm, lm_id) {
             (Some(lm), Some(pid)) => {
-                let (ks, ps) = lm.bigram_slice(pid);
-                (ks, ps, lm.backoff_ln(pid))
+                let (base, ks, es) = lm.bigram_slice(pid);
+                (base, ks, es, lm.backoff_ln(pid))
+            }
+            _ => (0, &[][..], &[][..], 0.0),
+        };
+        let (tri_keys, tri_probs, bg_backoff) = match (lm, bg_id) {
+            (Some(lm), Some(bid)) if lm.trigram_count() > 0 => {
+                let (tks, tps) = lm.trigram_slice(bid);
+                (tks, tps, lm.bigram_backoff_ln(bid))
             }
             _ => (&[][..], &[][..], 0.0),
         };
         Self {
             text,
             lm_id,
+            bg_id,
             backoff,
+            bg_backoff,
+            bg_base,
             bg_keys,
-            bg_probs,
+            bg_entries,
+            tri_keys,
+            tri_probs,
             lang,
             explicit_en,
         }
@@ -1281,17 +1350,21 @@ impl<'a> PrevContext<'a> {
             Some((w, l)) => Self::from_word(
                 w,
                 lm.and_then(|m| m.word_id(w)),
+                None,
                 Some(l),
                 is_explicit_en_text(w, l),
                 lm,
             ),
-            None => Self::from_word("", None, None, false, None),
+            None => Self::from_word("", None, None, None, false, None),
         }
     }
 }
 
 /// Single authoritative scoring function shared by Forward Viterbi, causal trace,
 /// and single-edge / supplemental candidate ranking.
+///
+/// Returns `(scores, next_bg_id)` where `next_bg_id` is the 2-gram index `(prev, curr)`
+/// for 3-gram conditioning on the next step (only populated when `lm` has trigrams).
 #[inline]
 fn eval_step_scores(
     prev: &PrevContext<'_>,
@@ -1300,19 +1373,47 @@ fn eval_step_scores(
     lm: Option<&StaticLm>,
     memory: &UserMemory,
     cfg: &DecoderConfig,
-) -> StepScores {
+) -> (StepScores, Option<u32>) {
+    let mut next_bg_id: Option<u32> = None;
     let (lm_score, reading_adj) = match (e.lang, lm) {
         (Lang::Zh, Some(lm)) => {
-            if let (Some(p), Some(c)) = (prev.lm_id, e.lm_id)
-                && let Some(bg) = StaticLm::bigram_in_slice(prev.bg_keys, prev.bg_probs, p, c)
+            let matched_bg = match (prev.lm_id, e.lm_id) {
+                (Some(p), Some(c)) => {
+                    StaticLm::bigram_in_slice(prev.bg_base, prev.bg_keys, prev.bg_entries, p, c)
+                }
+                _ => None,
+            };
+            if let Some((bid, _)) = matched_bg
+                && lm.bigram_may_extend_trigram(bid)
             {
+                next_bg_id = Some(bid);
+            }
+
+            let tri_hit = match (prev.bg_id, e.lm_id) {
+                (Some(bid), Some(c)) => {
+                    StaticLm::trigram_in_slice(prev.tri_keys, prev.tri_probs, bid, c)
+                }
+                _ => None,
+            };
+
+            if let Some(tri_ln) = tri_hit {
+                let c = e.lm_id.expect("trigram hit implies e.lm_id is Some");
                 let down_diff = (e.static_unigram_ln - lm.unigram_ln(c)).min(0.0);
                 let reading_adj = if e.lm_calibrated || e.char_count == 1 {
                     down_diff
                 } else {
                     0.35 * down_diff
                 };
-                (bg, reading_adj)
+                (tri_ln, reading_adj)
+            } else if let Some((_, bg_ln)) = matched_bg {
+                let c = e.lm_id.expect("bigram hit implies e.lm_id is Some");
+                let down_diff = (e.static_unigram_ln - lm.unigram_ln(c)).min(0.0);
+                let reading_adj = if e.lm_calibrated || e.char_count == 1 {
+                    down_diff
+                } else {
+                    0.35 * down_diff
+                };
+                (prev.bg_backoff + bg_ln, reading_adj)
             } else {
                 // Probabilistic mixture `P_mix = 0.85 * P_lm + 0.15 * P_dict` in natural-log
                 // space (`logaddexp`), applied identically to `Some(c)` and `None` (`lm.unk_ln()`).
@@ -1323,9 +1424,10 @@ fn eval_step_scores(
                     Some(c) => lm.unigram_ln(c),
                     None => lm.unk_ln(),
                 };
+                let bo = prev.bg_backoff + prev.backoff;
                 if e.lm_id.is_some() && (e.char_count == 1 || e.lm_calibrated) {
                     let down_diff = (e.static_unigram_ln - lm_u).min(0.0);
-                    (prev.backoff + lm_u, down_diff)
+                    (bo + lm_u, down_diff)
                 } else {
                     const LN_LM_WEIGHT: f32 = -0.162_518_93; // ln(0.85)
                     const LN_DICT_WEIGHT: f32 = -1.897_12;   // ln(0.15)
@@ -1336,14 +1438,16 @@ fn eval_step_scores(
                     } else {
                         0.0
                     };
-                    (prev.backoff + mix_u + oov_len_adj, 0.0)
+                    (bo + mix_u + oov_len_adj, 0.0)
                 }
             }
         }
         (Lang::En, Some(_)) => {
             let trans = match (prev.lm_id, e.lm_id) {
-                (Some(p), Some(c)) => StaticLm::bigram_in_slice(prev.bg_keys, prev.bg_probs, p, c)
-                    .map_or(e.static_unigram_ln, |bg| bg.max(e.static_unigram_ln)),
+                (Some(p), Some(c)) => {
+                    StaticLm::bigram_in_slice(prev.bg_base, prev.bg_keys, prev.bg_entries, p, c)
+                        .map_or(e.static_unigram_ln, |(_, bg)| bg.max(e.static_unigram_ln))
+                }
                 _ => e.static_unigram_ln,
             };
             (trans, 0.0)
@@ -1380,16 +1484,19 @@ fn eval_step_scores(
         + e.user_unigram_boost
         + user_bigram;
 
-    StepScores {
-        lm_score,
-        reading_adj,
-        pinyin_penalty: e.pinyin_penalty,
-        switch_penalty,
-        word_penalty: cfg.word_insertion_penalty,
-        user_unigram: e.user_unigram_boost,
-        user_bigram,
-        total,
-    }
+    (
+        StepScores {
+            lm_score,
+            reading_adj,
+            pinyin_penalty: e.pinyin_penalty,
+            switch_penalty,
+            word_penalty: cfg.word_insertion_penalty,
+            user_unigram: e.user_unigram_boost,
+            user_bigram,
+            total,
+        },
+        next_bg_id,
+    )
 }
 
 fn solve_nbest(
@@ -1421,6 +1528,7 @@ fn solve_nbest(
         edge_idx: None,
         word_hash: init_hash,
         lm_id: init_ctx.lm_id,
+        bg_id: None,
         lang: init_ctx.lang,
         explicit_en: init_ctx.explicit_en,
         best_g: 0.0,
@@ -1456,6 +1564,7 @@ fn solve_nbest(
             cur_states.push(LayerStateSnap {
                 edge_idx: s.edge_idx,
                 lm_id: s.lm_id,
+                bg_id: s.bg_id,
                 lang: s.lang,
                 explicit_en: s.explicit_en,
                 best_g: s.best_g,
@@ -1467,11 +1576,17 @@ fn solve_nbest(
                 Some(ei) => edges[ei].text.as_str(),
                 None => init_ctx.text,
             };
-            let step_ctx =
-                PrevContext::from_word(prev_text, st.lm_id, st.lang, st.explicit_en, lex.lm);
+            let step_ctx = PrevContext::from_word(
+                prev_text,
+                st.lm_id,
+                st.bg_id,
+                st.lang,
+                st.explicit_en,
+                lex.lm,
+            );
             for &edge_idx in outgoing {
                 let e = &edges[edge_idx];
-                let step =
+                let (step, next_bg_id) =
                     eval_step_scores(&step_ctx, has_user_bigrams, e, lex.lm, memory, cfg);
                 let cand_g = st.best_g + step.total;
                 let dst = &mut layers[e.end];
@@ -1484,6 +1599,7 @@ fn solve_nbest(
 
                 if let Some(existing) = dst.iter_mut().find(|s| {
                     s.word_hash == e.text_hash
+                        && s.bg_id == next_bg_id
                         && s.lang == Some(e.lang)
                         && s.explicit_en == e.explicit_en_case
                 }) {
@@ -1497,6 +1613,7 @@ fn solve_nbest(
                         edge_idx: Some(edge_idx),
                         word_hash: e.text_hash,
                         lm_id: e.lm_id,
+                        bg_id: next_bg_id,
                         lang: Some(e.lang),
                         explicit_en: e.explicit_en_case,
                         best_g: cand_g,
@@ -1600,7 +1717,7 @@ fn build_path_trace(
 
     for &ei in &path.edge_indices {
         let e = &edges[ei];
-        let s = eval_step_scores(&ctx, has_user_bigrams, e, lex.lm, memory, cfg);
+        let (s, next_bg_id) = eval_step_scores(&ctx, has_user_bigrams, e, lex.lm, memory, cfg);
         out.push(TraceStep {
             start: e.start,
             end: e.end,
@@ -1615,7 +1732,14 @@ fn build_path_trace(
             user_bigram: s.user_bigram,
             step_total: s.total,
         });
-        ctx = PrevContext::from_word(&e.text, e.lm_id, Some(e.lang), e.explicit_en_case, lex.lm);
+        ctx = PrevContext::from_word(
+            &e.text,
+            e.lm_id,
+            next_bg_id,
+            Some(e.lang),
+            e.explicit_en_case,
+            lex.lm,
+        );
     }
     out
 }
@@ -1790,7 +1914,7 @@ fn mix_candidates(
     let has_user_bigrams = memory.bigram_count() > 0;
 
     let eval_single_edge = |e: &WordEdge| -> StepScores {
-        eval_step_scores(&init_ctx, has_user_bigrams, e, lex.lm, memory, cfg)
+        eval_step_scores(&init_ctx, has_user_bigrams, e, lex.lm, memory, cfg).0
     };
     let score_single_edge = |e: &WordEdge| -> f32 { eval_single_edge(e).total };
 

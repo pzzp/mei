@@ -14,7 +14,7 @@ compile_error!("mei-core binary images assume a little-endian host");
 pub const FORMAT_VERSION: u32 = 1;
 pub const MAGIC_ZH_DICT: [u8; 8] = *b"MEIZHD01";
 pub const MAGIC_EN_DICT: [u8; 8] = *b"MEIEND01";
-pub const MAGIC_LM: [u8; 8] = *b"MEILM001";
+pub const MAGIC_LM: [u8; 8] = *b"MEILM002";
 
 /// Flag bit 0 in `ImageHeader.flags`: marks an extension/third-party dictionary.
 pub const FLAG_EXTENSION_DICT: u32 = 1 << 0;
@@ -137,13 +137,17 @@ pub struct EnTrieNode {
     pub _pad2: u32,
 }
 
-/// Quantized unigram probability and Katz/KN backoff weight in static 2-gram LM.
+/// Quantized probability and Katz/KN backoff weight in static n-gram LM
+/// (shared by 1-gram and 2-gram tables).
 #[repr(C)]
 #[derive(Debug, Clone, Copy, Pod, Zeroable)]
 pub struct LmUnigram {
     pub log_prob_q: i16,
     pub backoff_q: i16,
 }
+
+/// Quantized 2-gram probability and 3-gram backoff weight (`(prev, curr) -> prob, bo`).
+pub type LmBigram = LmUnigram;
 
 #[derive(Debug)]
 pub enum FormatError {

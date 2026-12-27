@@ -64,6 +64,7 @@
     { "id": "jp_10", "category": "jianpin", "input": "shuruf", "expected": ["输入法"] },
     { "id": "jp_11", "category": "jianpin", "input": "beijingsh", "expected": ["北京市"] },
     { "id": "jp_12", "category": "jianpin", "input": "wxhn", "expected": ["我喜欢你"] },
+    { "id": "jp_13", "category": "jianpin", "input": "haowguanxi", "expected": ["毫无关系"] },
 
     { "id": "fz_01", "category": "fuzzy", "fuzzy": "common", "input": "zongguo", "expected": ["中国"] },
     { "id": "fz_02", "category": "fuzzy", "fuzzy": "common", "input": "sijie", "expected": ["世界"] },
