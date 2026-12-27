@@ -362,9 +362,9 @@ fn run_memory_scenarios(engine: &mut Engine) -> Result<(), Box<dyn std::error::E
         sess4.push_char(c, engine);
     }
     let _ = sess4.commit_raw(engine);
-    let boosted_before = engine.memory.en_unigram_boost("wrngtypo") > 0.5;
+    let boosted_before = engine.memory.en_unigram_count("wrngtypo") > 0.5;
     let undone = engine.on_committed_backspace(1).as_deref() == Some("wrngtypo");
-    let erased_after = engine.memory.en_unigram_boost("wrngtypo") == 0.0;
+    let erased_after = engine.memory.en_unigram_count("wrngtypo") == 0.0;
     let ok_undo = boosted_before && undone && erased_after;
     if !ok_undo {
         failed += 1;

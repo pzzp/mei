@@ -70,7 +70,7 @@ pub struct WordEdge {
     pub static_unigram_ln: f32,
     pub lm_id: Option<u32>,
     pub pinyin_penalty: f32,
-    pub user_unigram_boost: f32,
+    pub user_unigram_count: f32,
     pub explicit_en_case: bool,
     pub is_prefix_completion: bool,
     pub from_user_dict: bool,
@@ -298,7 +298,7 @@ impl LatticeBuilder {
         syllables: &[SyllableId],
         static_unigram_ln: f32,
         pinyin_penalty: f32,
-        user_unigram_boost: f32,
+        user_unigram_count: f32,
         explicit_en_case: bool,
         is_prefix_completion: bool,
         from_user_dict: bool,
@@ -310,13 +310,15 @@ impl LatticeBuilder {
         };
         let text_hash = hash_word(text);
         let key = (start as u16, end as u16, lang as u8, text_hash);
-        let new_rank = static_ln + pinyin_penalty + user_unigram_boost;
+        let new_rank = memory.adapt_unigram_ln(static_ln, static_ln, user_unigram_count) + pinyin_penalty;
 
         if let Some(&idx) = self.dedup.get(&key) {
             let old = &mut self.edges[idx];
-            let old_rank = old.static_unigram_ln + old.pinyin_penalty + old.user_unigram_boost;
+            let old_rank =
+                memory.adapt_unigram_ln(old.static_unigram_ln, old.static_unigram_ln, old.user_unigram_count)
+                    + old.pinyin_penalty;
             let merged_from_user = old.from_user_dict || from_user_dict;
-            let merged_boost = old.user_unigram_boost.max(user_unigram_boost);
+            let merged_count = old.user_unigram_count.max(user_unigram_count);
             if new_rank > old_rank {
                 let merged_syllables = if syllables.is_empty() && !old.syllables.is_empty() {
                     std::mem::take(&mut old.syllables)
@@ -334,7 +336,7 @@ impl LatticeBuilder {
                     static_unigram_ln: static_ln,
                     lm_id: None,
                     pinyin_penalty,
-                    user_unigram_boost: merged_boost,
+                    user_unigram_count: merged_count,
                     explicit_en_case,
                     is_prefix_completion,
                     from_user_dict: merged_from_user,
@@ -342,7 +344,7 @@ impl LatticeBuilder {
                 };
             } else {
                 old.from_user_dict = merged_from_user;
-                old.user_unigram_boost = merged_boost;
+                old.user_unigram_count = merged_count;
                 if old.syllables.is_empty() && !syllables.is_empty() {
                     old.syllables = syllables.to_vec();
                 }
@@ -361,7 +363,7 @@ impl LatticeBuilder {
                 static_unigram_ln: static_ln,
                 lm_id: None,
                 pinyin_penalty,
-                user_unigram_boost,
+                user_unigram_count,
                 explicit_en_case,
                 is_prefix_completion,
                 from_user_dict,
@@ -384,7 +386,7 @@ fn build_word_lattice(
     collect_zh_edges(input.as_bytes(), dag, lex, memory, cfg, &mut lattice);
     collect_en_edges(input, lex, memory, cfg, &mut lattice);
 
-    let mut kept_edges = prune_lattice_edges(lattice.edges, len);
+    let mut kept_edges = prune_lattice_edges(lattice.edges, len, memory);
     if let Some(lm) = lex.lm {
         for e in &mut kept_edges {
             e.lm_id = lm.word_id(&e.text);
@@ -413,9 +415,9 @@ fn collect_zh_edges(
                        precomputed_boost: Option<f32>,
                        from_user: bool,
                        lm_calibrated: bool| {
-        let user_boost = precomputed_boost.unwrap_or_else(|| {
+        let user_count = precomputed_boost.unwrap_or_else(|| {
             if memory.zh_word_count() > 0 && !syls.is_empty() {
-                memory.zh_unigram_boost(syls, word)
+                memory.zh_unigram_count(syls, word)
             } else {
                 0.0
             }
@@ -428,7 +430,7 @@ fn collect_zh_edges(
             syls,
             static_ln,
             pinyin_pen,
-            user_boost,
+            user_count,
             false,
             false,
             from_user,
@@ -546,13 +548,13 @@ fn collect_en_edges(
                     if span_len == 1 && !has_upper && !whole_input {
                         continue;
                     }
-                    let user_boost = if memory.en_word_count() > 0 {
-                        memory.en_unigram_boost(word)
+                    let user_count = if memory.en_word_count() > 0 {
+                        memory.en_unigram_count(word)
                     } else {
                         0.0
                     };
                     let short_pen =
-                        en_short_penalty(span_len, explicit_en_case, whole_input, user_boost, cfg);
+                        en_short_penalty(span_len, explicit_en_case, whole_input, user_count, cfg);
                     lattice.insert(
                         start,
                         end,
@@ -561,7 +563,7 @@ fn collect_en_edges(
                         &[],
                         base_ln,
                         short_pen,
-                        user_boost,
+                        user_count,
                         explicit_en_case,
                         false,
                         false,
@@ -572,8 +574,8 @@ fn collect_en_edges(
                     if has_upper {
                         let typed = &input[start..end];
                         if typed != word {
-                            let ub = if memory.en_word_count() > 0 {
-                                memory.en_unigram_boost(typed)
+                            let uc = if memory.en_word_count() > 0 {
+                                memory.en_unigram_count(typed)
                             } else {
                                 0.0
                             };
@@ -585,7 +587,7 @@ fn collect_en_edges(
                                 &[],
                                 base_ln - 0.15,
                                 0.0,
-                                ub,
+                                uc,
                                 true,
                                 false,
                                 false,
@@ -600,8 +602,8 @@ fn collect_en_edges(
                 if end == len && (span_len >= 3 || (span_len >= 2 && has_upper)) {
                     for (comp, comp_ln, extra_len) in en_dict.lookup_prefix(&bytes[start..end], 6, 8)
                     {
-                        let ub = if memory.en_word_count() > 0 {
-                            memory.en_unigram_boost(comp)
+                        let uc = if memory.en_word_count() > 0 {
+                            memory.en_unigram_count(comp)
                         } else {
                             0.0
                         };
@@ -614,7 +616,7 @@ fn collect_en_edges(
                             &[],
                             base_ln,
                             cfg.en_prefix_penalty,
-                            ub,
+                            uc,
                             explicit_en_case,
                             true,
                             false,
@@ -707,7 +709,7 @@ fn collect_en_edges(
                 let span_len = all_upper_end - start;
                 let text = &input[start..all_upper_end];
                 let base = -5.0 - 0.8 * span_len as f32;
-                let ub = memory.en_unigram_boost(text);
+                let uc = memory.en_unigram_count(text);
                 lattice.insert(
                     start,
                     all_upper_end,
@@ -716,7 +718,7 @@ fn collect_en_edges(
                     &[],
                     base,
                     0.0,
-                    ub,
+                    uc,
                     true,
                     false,
                     false,
@@ -738,9 +740,9 @@ fn collect_en_edges(
                 if end == max_end || span_len <= 12 {
                     let text = &input[start..end];
                     let base = -4.5 - 1.65 * span_len as f32;
-                    let ub = memory.en_unigram_boost(text);
+                    let uc = memory.en_unigram_count(text);
                     lattice.insert(
-                        start, end, text, Lang::En, &[], base, 0.0, ub, true, false, false, false,
+                        start, end, text, Lang::En, &[], base, 0.0, uc, true, false, false, false,
                         memory,
                     );
                 }
@@ -753,9 +755,9 @@ fn collect_en_edges(
                 end += 1;
             }
             let text = &input[start..end];
-            let ub = memory.en_unigram_boost(text);
+            let uc = memory.en_unigram_count(text);
             lattice.insert(
-                start, end, text, Lang::En, &[], -8.5, 0.0, ub, true, false, false, false, memory,
+                start, end, text, Lang::En, &[], -8.5, 0.0, uc, true, false, false, false, memory,
             );
         }
     }
@@ -799,9 +801,9 @@ fn collect_en_edges(
                 } else {
                     -8.0 - 2.0 * back as f32
                 };
-                let ub = memory.en_unigram_boost(text);
+                let uc = memory.en_unigram_count(text);
                 lattice.insert(
-                    tok_start, anchor_end, text, Lang::En, &[], base, 0.0, ub, true, false, false,
+                    tok_start, anchor_end, text, Lang::En, &[], base, 0.0, uc, true, false, false,
                     false, memory,
                 );
             }
@@ -812,7 +814,7 @@ fn collect_en_edges(
 }
 
 /// Prunes redundant low-scoring edges per `(start, end, lang)` span before LM ID lookup.
-fn prune_lattice_edges(edges: Vec<WordEdge>, len: usize) -> Vec<WordEdge> {
+fn prune_lattice_edges(edges: Vec<WordEdge>, len: usize, memory: &UserMemory) -> Vec<WordEdge> {
     let mut by_span: HashMap<(usize, usize, u8), Vec<usize>> = HashMap::with_capacity(len * 4);
     for (idx, e) in edges.iter().enumerate() {
         by_span
@@ -831,10 +833,16 @@ fn prune_lattice_edges(edges: Vec<WordEdge>, len: usize) -> Vec<WordEdge> {
         };
         if idxs.len() > cap {
             idxs.sort_by(|&a, &b| {
-                let sa =
-                    edges[a].static_unigram_ln + edges[a].pinyin_penalty + edges[a].user_unigram_boost;
-                let sb =
-                    edges[b].static_unigram_ln + edges[b].pinyin_penalty + edges[b].user_unigram_boost;
+                let sa = memory.adapt_unigram_ln(
+                    edges[a].static_unigram_ln,
+                    edges[a].static_unigram_ln,
+                    edges[a].user_unigram_count,
+                ) + edges[a].pinyin_penalty;
+                let sb = memory.adapt_unigram_ln(
+                    edges[b].static_unigram_ln,
+                    edges[b].static_unigram_ln,
+                    edges[b].user_unigram_count,
+                ) + edges[b].pinyin_penalty;
                 sb.total_cmp(&sa)
             });
             idxs.truncate(cap);
@@ -1072,8 +1080,8 @@ fn collect_jianpin_shortcuts<F>(
                 }
             }
             if memory.zh_word_count() > 0 {
-                for (word, syls, boost) in memory.lookup_zh_initials(key) {
-                    emit(start, end, word, syls, -9.0, pen + 0.3, Some(boost), true, false);
+                for (word, syls, count) in memory.lookup_zh_initials(key) {
+                    emit(start, end, word, syls, -14.5, pen + 0.3, Some(count), true, false);
                 }
             }
         }
@@ -1175,15 +1183,15 @@ fn walk_user_zh_exact<F>(
         let next_pos = edge.end as usize;
         syl_stack.push(syl);
         if memory.has_zh_prefix(syl_stack) {
-            for (word, boost) in memory.lookup_zh_exact(syl_stack) {
+            for (word, count) in memory.lookup_zh_exact(syl_stack) {
                 emit(
                     word_start,
                     next_pos,
                     word,
                     syl_stack,
-                    -9.5,
+                    -14.5,
                     next_pen,
-                    Some(boost),
+                    Some(count),
                     true,
                     false,
                 );
@@ -1375,7 +1383,7 @@ fn eval_step_scores(
     cfg: &DecoderConfig,
 ) -> (StepScores, Option<u32>) {
     let mut next_bg_id: Option<u32> = None;
-    let (lm_score, reading_adj) = match (e.lang, lm) {
+    let (lm_score, static_uni_ln, reading_adj) = match (e.lang, lm) {
         (Lang::Zh, Some(lm)) => {
             let matched_bg = match (prev.lm_id, e.lm_id) {
                 (Some(p), Some(c)) => {
@@ -1398,22 +1406,24 @@ fn eval_step_scores(
 
             if let Some(tri_ln) = tri_hit {
                 let c = e.lm_id.expect("trigram hit implies e.lm_id is Some");
-                let down_diff = (e.static_unigram_ln - lm.unigram_ln(c)).min(0.0);
+                let lm_u = lm.unigram_ln(c);
+                let down_diff = (e.static_unigram_ln - lm_u).min(0.0);
                 let reading_adj = if e.lm_calibrated || e.char_count == 1 {
                     down_diff
                 } else {
                     0.35 * down_diff
                 };
-                (tri_ln, reading_adj)
+                (tri_ln, lm_u, reading_adj)
             } else if let Some((_, bg_ln)) = matched_bg {
                 let c = e.lm_id.expect("bigram hit implies e.lm_id is Some");
-                let down_diff = (e.static_unigram_ln - lm.unigram_ln(c)).min(0.0);
+                let lm_u = lm.unigram_ln(c);
+                let down_diff = (e.static_unigram_ln - lm_u).min(0.0);
                 let reading_adj = if e.lm_calibrated || e.char_count == 1 {
                     down_diff
                 } else {
                     0.35 * down_diff
                 };
-                (prev.bg_backoff + bg_ln, reading_adj)
+                (prev.bg_backoff + bg_ln, lm_u, reading_adj)
             } else {
                 // Probabilistic mixture `P_mix = 0.85 * P_lm + 0.15 * P_dict` in natural-log
                 // space (`logaddexp`), applied identically to `Some(c)` and `None` (`lm.unk_ln()`).
@@ -1427,7 +1437,7 @@ fn eval_step_scores(
                 let bo = prev.bg_backoff + prev.backoff;
                 if e.lm_id.is_some() && (e.char_count == 1 || e.lm_calibrated) {
                     let down_diff = (e.static_unigram_ln - lm_u).min(0.0);
-                    (bo + lm_u, down_diff)
+                    (bo + lm_u, lm_u, down_diff)
                 } else {
                     const LN_LM_WEIGHT: f32 = -0.162_518_93; // ln(0.85)
                     const LN_DICT_WEIGHT: f32 = -1.897_12;   // ln(0.15)
@@ -1438,7 +1448,7 @@ fn eval_step_scores(
                     } else {
                         0.0
                     };
-                    (bo + mix_u + oov_len_adj, 0.0)
+                    (bo + mix_u + oov_len_adj, mix_u, 0.0)
                 }
             }
         }
@@ -1450,9 +1460,9 @@ fn eval_step_scores(
                 }
                 _ => e.static_unigram_ln,
             };
-            (trans, 0.0)
+            (trans, e.static_unigram_ln, 0.0)
         }
-        (_, None) => (e.static_unigram_ln, 0.0),
+        (_, None) => (e.static_unigram_ln, e.static_unigram_ln, 0.0),
     };
 
     // Default IME state is Chinese (`Lang::Zh`), so entering an implicit lowercase English word
@@ -1470,17 +1480,15 @@ fn eval_step_scores(
         0.0
     };
 
-    let user_bigram = if has_user_bigrams && !prev.text.is_empty() {
-        memory.bigram_boost(prev.text, &e.text)
-    } else {
-        0.0
-    };
-
-    let prior_ln = match (e.lang, lm, e.lm_id) {
-        (Lang::Zh, Some(lm), Some(c)) => lm_score.max(lm.unigram_ln(c)),
-        _ => lm_score.max(e.static_unigram_ln),
-    };
-    let user_unigram = memory.adapt_unigram_boost(e.user_unigram_boost, prior_ln);
+    // Two-stage Hierarchical Dirichlet Cache LM adaptation (strictly normalized: sum P == 1).
+    let prev_word = if has_user_bigrams { prev.text } else { "" };
+    let (user_unigram, user_bigram) = memory.adapt_transition_ln(
+        lm_score,
+        static_uni_ln,
+        e.user_unigram_count,
+        prev_word,
+        &e.text,
+    );
 
     let total = lm_score
         + reading_adj
@@ -1847,9 +1855,9 @@ fn collect_exact_zh_edges(
                     precomputed_boost: Option<f32>,
                     from_user: bool,
                     lm_calibrated: bool| {
-        let user_boost = precomputed_boost.unwrap_or_else(|| {
+        let user_count = precomputed_boost.unwrap_or_else(|| {
             if memory.zh_word_count() > 0 {
-                memory.zh_unigram_boost(syllables, word)
+                memory.zh_unigram_count(syllables, word)
             } else {
                 0.0
             }
@@ -1862,7 +1870,7 @@ fn collect_exact_zh_edges(
             syllables,
             static_ln,
             0.0,
-            user_boost,
+            user_count,
             false,
             false,
             from_user,
@@ -1882,8 +1890,8 @@ fn collect_exact_zh_edges(
         }
     }
     if memory.zh_word_count() > 0 {
-        for (word, boost) in memory.lookup_zh_exact(syllables) {
-            emit(word, -9.5, Some(boost), true, false);
+        for (word, count) in memory.lookup_zh_exact(syllables) {
+            emit(word, -14.5, Some(count), true, false);
         }
     }
 

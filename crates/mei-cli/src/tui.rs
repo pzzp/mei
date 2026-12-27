@@ -826,11 +826,11 @@ mod tests {
         }
         app.handle_key(press(KeyCode::Enter), &mut engine);
         assert_eq!(app.document, "daachrse");
-        assert!(engine.memory.en_unigram_boost("daachrse") > 0.5);
+        assert!(engine.memory.en_unigram_count("daachrse") > 0.5);
 
         app.handle_key(press(KeyCode::Backspace), &mut engine);
         assert_eq!(app.document, "daachrs");
-        assert_eq!(engine.memory.en_unigram_boost("daachrse"), 0.0);
+        assert_eq!(engine.memory.en_unigram_count("daachrse"), 0.0);
         assert!(app.status_toast.contains("daachrse"));
 
         // Commit a good word followed by punctuation, then Backspace the punctuation:
@@ -841,10 +841,10 @@ mod tests {
         }
         assert_eq!(app.document, "你好。");
         let nihao_syls = parse_pinyin_sequence("ni hao").unwrap();
-        assert!(engine.memory.zh_unigram_boost(&nihao_syls, "你好") > 0.5);
+        assert!(engine.memory.zh_unigram_count(&nihao_syls, "你好") > 0.5);
 
         app.handle_key(press(KeyCode::Backspace), &mut engine);
         assert_eq!(app.document, "你好");
-        assert!(engine.memory.zh_unigram_boost(&nihao_syls, "你好") > 0.5);
+        assert!(engine.memory.zh_unigram_count(&nihao_syls, "你好") > 0.5);
     }
 }

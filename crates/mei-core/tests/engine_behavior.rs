@@ -541,8 +541,8 @@ fn wal_replay_forgets_prior_entries_and_rejects_corrupt_images() {
     }
     let reopened = UserMemory::open(&wal, MemoryConfig::default()).unwrap();
     assert!(reopened.is_tombstoned("梅数"));
-    assert_eq!(reopened.zh_unigram_boost(&syls, "梅数"), 0.0);
-    assert_eq!(reopened.bigram_boost("梅数", "引擎"), 0.0);
+    assert_eq!(reopened.zh_unigram_count(&syls, "梅数"), 0.0);
+    assert_eq!(reopened.bigram_count_for("梅数", "引擎"), 0.0);
     let _ = std::fs::remove_dir_all(&dir);
 
     // B4: Empty SyllableRange must not panic in `len()` or `find_children_range()`.
@@ -764,14 +764,14 @@ fn select_in_page_bounds_and_commit_raw_pinyin_guard() {
         session.commit_raw_without_learning(&mut engine).as_deref(),
         Some("tokio")
     );
-    assert_eq!(engine.memory.en_unigram_boost("tokio"), 0.0);
+    assert_eq!(engine.memory.en_unigram_count("tokio"), 0.0);
 
     // Real non-pinyin English words ("daachorse") and contractions ("don't") ARE learned.
     for c in "daachorse".chars() {
         session.push_char(c, &engine);
     }
     assert_eq!(session.commit_raw(&mut engine).as_deref(), Some("daachorse"));
-    assert!(engine.memory.en_unigram_boost("daachorse") > 0.5);
+    assert!(engine.memory.en_unigram_count("daachorse") > 0.5);
     assert_eq!(
         engine.decode_raw("yongdaachorse", None).candidates[0].text,
         "用 daachorse"
@@ -781,7 +781,7 @@ fn select_in_page_bounds_and_commit_raw_pinyin_guard() {
         session.push_char(c, &engine);
     }
     assert_eq!(session.commit_raw(&mut engine).as_deref(), Some("don't"));
-    assert!(engine.memory.en_unigram_boost("don't") > 0.5);
+    assert!(engine.memory.en_unigram_count("don't") > 0.5);
 }
 
 #[test]
@@ -826,7 +826,7 @@ fn wal_recovers_truncated_tail_and_replays_jianpin_tombstone_clear() {
     }
 
     let mut reopened = UserMemory::open(&wal, MemoryConfig::default()).unwrap();
-    assert!(reopened.zh_unigram_boost(&syls, "梅数") > 0.5);
+    assert!(reopened.zh_unigram_count(&syls, "梅数") > 0.5);
     assert!(!reopened.is_tombstoned("坏词"));
     assert_eq!(reopened.zh_word_count(), 1);
     assert_eq!(reopened.bigram_count(), 0);
@@ -1191,10 +1191,10 @@ fn backspace_after_commit_undoes_learning_and_aligns_context() {
         session.push_char(c, &engine);
     }
     assert_eq!(session.commit_raw(&mut engine).as_deref(), Some("daachrse"));
-    assert!(engine.memory.en_unigram_boost("daachrse") > 0.5);
+    assert!(engine.memory.en_unigram_count("daachrse") > 0.5);
 
     assert_eq!(engine.on_committed_backspace(1).as_deref(), Some("daachrse"));
-    assert_eq!(engine.memory.en_unigram_boost("daachrse"), 0.0);
+    assert_eq!(engine.memory.en_unigram_count("daachrse"), 0.0);
     // Subsequent backspaces through the same commit do not double-trigger undo.
     assert_eq!(engine.on_committed_backspace(7), None);
 
@@ -1209,20 +1209,20 @@ fn backspace_after_commit_undoes_learning_and_aligns_context() {
         session.push_char(c, &engine);
     }
     assert_eq!(session.select_highlighted(&mut engine).as_deref(), Some("隐形"));
-    assert!(engine.memory.bigram_boost("中国", "隐形") > 0.5);
+    assert!(engine.memory.bigram_count_for("中国", "隐形") > 0.5);
 
     // Delete "隐形" (2 chars): rolls back both unigram "隐形" and bigram "中国->隐形",
     // and restores "中国" as context for the next word.
     assert_eq!(engine.on_committed_backspace(1).as_deref(), Some("隐形"));
     assert_eq!(engine.on_committed_backspace(1), None);
-    assert_eq!(engine.memory.bigram_boost("中国", "隐形"), 0.0);
+    assert_eq!(engine.memory.bigram_count_for("中国", "隐形"), 0.0);
 
     for c in "yinhang".chars() {
         session.push_char(c, &engine);
     }
     assert_eq!(session.select_highlighted(&mut engine).as_deref(), Some("银行"));
     assert!(
-        engine.memory.bigram_boost("中国", "银行") > 0.5,
+        engine.memory.bigram_count_for("中国", "银行") > 0.5,
         "restored prior context must feed bigram '中国->银行'"
     );
 
@@ -1233,10 +1233,10 @@ fn backspace_after_commit_undoes_learning_and_aligns_context() {
         session.push_char(c, &engine);
     }
     assert_eq!(session.select_highlighted(&mut engine).as_deref(), Some("用 Rust 写"));
-    assert!(engine.memory.bigram_boost("Rust", "写") > 0.5);
+    assert!(engine.memory.bigram_count_for("Rust", "写") > 0.5);
 
     assert_eq!(engine.on_committed_backspace(1).as_deref(), Some("用 Rust 写"));
-    assert_eq!(engine.memory.bigram_boost("Rust", "写"), 0.0);
+    assert_eq!(engine.memory.bigram_count_for("Rust", "写"), 0.0);
     assert_eq!(engine.on_committed_backspace(1), None); // space after "Rust" deleted -> aligned to "Rust"
 
     for c in "shurufa".chars() {
@@ -1244,7 +1244,7 @@ fn backspace_after_commit_undoes_learning_and_aligns_context() {
     }
     assert_eq!(session.select_highlighted(&mut engine).as_deref(), Some("输入法"));
     assert!(
-        engine.memory.bigram_boost("Rust", "输入法") > 0.5,
+        engine.memory.bigram_count_for("Rust", "输入法") > 0.5,
         "partial delete aligned to segment boundary must preserve 'Rust' context"
     );
 
@@ -1252,7 +1252,7 @@ fn backspace_after_commit_undoes_learning_and_aligns_context() {
     //    deleting the punctuation does NOT undo the earlier word.
     engine.reset_context();
     assert_eq!(engine.on_committed_backspace(1), None);
-    assert!(engine.memory.bigram_boost("Rust", "输入法") > 0.5);
+    assert!(engine.memory.bigram_count_for("Rust", "输入法") > 0.5);
 }
 
 #[test]

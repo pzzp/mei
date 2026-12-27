@@ -15,13 +15,13 @@ use std::sync::atomic::{AtomicU64, Ordering};
 pub struct MemoryConfig {
     /// Decay half-life measured in committed words/sentences (logical clock).
     pub half_life_ticks: f32,
-    /// Unigram boost slope: `min(unigram_cap, unigram_alpha * ln(1 + eff))`.
-    pub unigram_alpha: f32,
-    pub unigram_cap: f32,
-    /// Bigram boost slope: `min(bigram_cap, bigram_alpha * ln(1 + eff))`.
-    pub bigram_alpha: f32,
-    pub bigram_cap: f32,
-    /// Minimum decayed score kept during compaction.
+    /// Dirichlet prior strength `M1` for normalized unigram/topic posterior:
+    /// `P_uni_post(w) = (M1 * P_static(w) + c(w)) / (M1 + N_total)`.
+    pub unigram_prior: f32,
+    /// Dirichlet prior strength `M2` for normalized conditional 2-gram posterior:
+    /// `P_final(w | prev, h) = (M2 * P_post(w | h) + c(prev, w)) / (M2 + c_out(prev))`.
+    pub bigram_prior: f32,
+    /// Minimum decayed count kept during compaction.
     pub prune_threshold: f32,
     /// Auto-compact WAL once it grows beyond this many appended lines.
     pub compact_after_ops: usize,
@@ -31,10 +31,8 @@ impl Default for MemoryConfig {
     fn default() -> Self {
         Self {
             half_life_ticks: 500.0,
-            unigram_alpha: 1.7,
-            unigram_cap: 4.5,
-            bigram_alpha: 1.9,
-            bigram_cap: 4.0,
+            unigram_prior: 2500.0,
+            bigram_prior: 15.0,
             prune_threshold: 0.05,
             compact_after_ops: 2000,
         }
@@ -74,9 +72,11 @@ pub struct LearnedSegment {
 /// bit-for-bit rollback on immediate Backspace without writing dirty WAL entries.
 struct PendingCommit {
     prev_tick: u64,
+    prev_total_mass: DecayEntry,
     zh_prev: Vec<(Vec<SyllableId>, String, Option<DecayEntry>)>,
     en_prev: Vec<(String, String, Option<DecayEntry>)>,
     bigram_prev: Vec<(String, String, Option<DecayEntry>)>,
+    bigram_out_prev: Vec<(u64, Option<DecayEntry>)>,
     restored_tombstones: Vec<String>,
     wal_lines: Vec<String>,
 }
@@ -84,6 +84,8 @@ struct PendingCommit {
 pub struct UserMemory {
     cfg: MemoryConfig,
     now_tick: u64,
+    /// Decayed total token mass `N_total = sum c(w)` across all zh/en unigrams.
+    total_unigram_mass: DecayEntry,
     /// Chinese user words keyed by exact `[SyllableId]`.
     zh_unigrams: BTreeMap<Vec<SyllableId>, Vec<UserWordEntry>>,
     /// Secondary index by packed initials so newly learned Chinese words are
@@ -93,6 +95,8 @@ pub struct UserMemory {
     en_unigrams: BTreeMap<String, Vec<UserWordEntry>>,
     /// User 2-gram context transitions keyed by `(hash_word(prev), hash_word(curr))`.
     bigrams: HashMap<(u64, u64), (String, String, DecayEntry)>,
+    /// Decayed outgoing bigram mass `c_out(prev) = sum_{w'} c(prev, w')` keyed by `hash_word(prev)`.
+    bigram_out: HashMap<u64, DecayEntry>,
     /// Deleted / demoted words keyed by `hash_word(word)`.
     tombstones: HashSet<u64>,
     tombstone_words: HashSet<String>,
@@ -114,13 +118,26 @@ impl UserMemory {
             cfg.half_life_ticks.is_finite() && cfg.half_life_ticks > 0.0,
             "MemoryConfig::half_life_ticks must be finite and positive"
         );
+        assert!(
+            cfg.unigram_prior.is_finite() && cfg.unigram_prior > 0.0,
+            "MemoryConfig::unigram_prior must be finite and positive"
+        );
+        assert!(
+            cfg.bigram_prior.is_finite() && cfg.bigram_prior > 0.0,
+            "MemoryConfig::bigram_prior must be finite and positive"
+        );
         Self {
             cfg,
             now_tick: 0,
+            total_unigram_mass: DecayEntry {
+                score: 0.0,
+                last_tick: 0,
+            },
             zh_unigrams: BTreeMap::new(),
             zh_initials: HashMap::new(),
             en_unigrams: BTreeMap::new(),
             bigrams: HashMap::new(),
+            bigram_out: HashMap::new(),
             tombstones: HashSet::new(),
             tombstone_words: HashSet::new(),
             pending_commit: None,
@@ -166,6 +183,11 @@ impl UserMemory {
     }
 
     #[inline]
+    pub fn total_unigram_mass(&self) -> f32 {
+        self.decayed(self.total_unigram_mass.score, self.total_unigram_mass.last_tick)
+    }
+
+    #[inline]
     fn decayed(&self, score: f32, last_tick: u64) -> f32 {
         let dt = self.now_tick.saturating_sub(last_tick) as f32;
         if dt <= 0.0 {
@@ -175,50 +197,63 @@ impl UserMemory {
         }
     }
 
-    #[inline]
-    fn unigram_boost_from_eff(&self, eff: f32) -> f32 {
-        if eff <= 0.0 {
-            0.0
-        } else {
-            (self.cfg.unigram_alpha * (1.0 + eff).ln()).min(self.cfg.unigram_cap)
-        }
-    }
-
-    /// Converts a raw `UserMemory` unigram boost into a Bayesian log-likelihood lift
-    /// relative to the word's static log-probability `prior_ln`:
-    /// `ln(P_0 + lambda * eff / N_eff) - ln(P_0)` (capped at `unigram_cap`).
+    /// Evaluates Stage 1 (strictly normalized unigram marginal Dirichlet posterior):
+    /// `r(w) = (M1 + c(w) / P_static(w)) / (M1 + N_total)`
+    /// `ln P_post(w | h) = min(0.0, lm_score + ln r(w))`.
     ///
-    /// Because ultra-frequent function chars (`的`, `是`, `了`, `一`, `个`) already have
-    /// large `P_0`, repeated occurrences yield near-zero excess lift and never distort
-    /// multi-char words (`记得`, `值得`, `使得`, `变得`) into `X+的` splits, whereas
-    /// low-prior personal/dialect/OOV words (`要得`, `时节`, `daachorse`) still promote
-    /// immediately on 1–2 commits.
+    /// Guarantees `sum_w P_uni_post(w) == 1.0`, exact identity at cold start (`N_total == 0`),
+    /// near-zero shift on already-frequent function chars (`的/是/了/一/个`), and immediate
+    /// promotion for low-prior personal/dialect/OOV words (`要得`, `daachorse`, `水杉输入法`).
     #[inline]
-    pub fn adapt_unigram_boost(&self, raw_boost: f32, prior_ln: f32) -> f32 {
-        if raw_boost <= 0.0 {
-            return 0.0;
+    pub fn adapt_unigram_ln(&self, lm_score: f32, static_unigram_ln: f32, unigram_count: f32) -> f32 {
+        let n_total = self.total_unigram_mass();
+        if n_total <= 0.0 {
+            return lm_score;
         }
-        let eff = (raw_boost / self.cfg.unigram_alpha).exp() - 1.0;
-        if eff <= 0.0 {
-            return 0.0;
-        }
-        // Closed-form effective window `N_eff = half_life / ln(2)` divided by mixture
-        // weight `lambda = 0.24` (`~6.0 * half_life_ticks`).
-        let denom = 6.0 * self.cfg.half_life_ticks;
-        let user_ln = (eff / denom).ln();
-        let hi = prior_ln.max(user_ln);
-        let lo = prior_ln.min(user_ln);
-        let adapted = hi + (lo - hi).exp().ln_1p();
-        (adapted - prior_ln).clamp(0.0, self.cfg.unigram_cap)
+        let m1 = self.cfg.unigram_prior;
+        let ln_r = if unigram_count > 0.0 {
+            log_add_exp(m1.ln() + static_unigram_ln, unigram_count.ln())
+                - static_unigram_ln
+                - (m1 + n_total).ln()
+        } else {
+            m1.ln() - (m1 + n_total).ln()
+        };
+        (lm_score + ln_r).min(0.0)
     }
 
+    /// Evaluates the full two-stage Hierarchical Dirichlet Cache LM transition:
+    /// 1. Unigram marginal adaptation: `ln P_post(w | h)`
+    /// 2. Conditional 2-gram posterior:
+    ///    `P_final(w | prev, h) = (M2 * P_post(w | h) + c(prev, w)) / (M2 + c_out(prev))`.
+    ///
+    /// Returns `(unigram_delta, bigram_delta)` such that
+    /// `lm_score + unigram_delta + bigram_delta == ln P_final(w | prev, h)`.
     #[inline]
-    fn bigram_boost_from_eff(&self, eff: f32) -> f32 {
-        if eff <= 0.0 {
-            0.0
-        } else {
-            (self.cfg.bigram_alpha * (1.0 + eff).ln()).min(self.cfg.bigram_cap)
+    pub fn adapt_transition_ln(
+        &self,
+        lm_score: f32,
+        static_unigram_ln: f32,
+        unigram_count: f32,
+        prev_word: &str,
+        curr_word: &str,
+    ) -> (f32, f32) {
+        let post_ln = self.adapt_unigram_ln(lm_score, static_unigram_ln, unigram_count);
+        let unigram_delta = post_ln - lm_score;
+
+        if prev_word.is_empty() || self.bigram_out.is_empty() {
+            return (unigram_delta, 0.0);
         }
+        let (c_bg, c_out) = self.bigram_count_and_out(prev_word, curr_word);
+        if c_out <= 0.0 {
+            return (unigram_delta, 0.0);
+        }
+        let m2 = self.cfg.bigram_prior;
+        let final_ln = if c_bg > 0.0 {
+            log_add_exp(m2.ln() + post_ln, c_bg.ln()) - (m2 + c_out).ln()
+        } else {
+            post_ln + m2.ln() - (m2 + c_out).ln()
+        };
+        (unigram_delta, final_ln - post_ln)
     }
 
     /// Returns `true` if any stored Chinese user word starts with `prefix` syllables.
@@ -233,7 +268,7 @@ impl UserMemory {
             .is_some_and(|(k, _)| k.starts_with(prefix))
     }
 
-    /// Returns `(word, boost)` for all Chinese user entries matching exact `syllables`.
+    /// Returns `(word, decayed_count)` for all Chinese user entries matching exact `syllables`.
     pub fn lookup_zh_exact(&self, syllables: &[SyllableId]) -> Vec<(&str, f32)> {
         let Some(entries) = self.zh_unigrams.get(syllables) else {
             return Vec::new();
@@ -241,18 +276,15 @@ impl UserMemory {
         let mut out: Vec<(&str, f32)> = entries
             .iter()
             .filter(|e| !self.is_tombstoned(&e.word))
-            .map(|e| {
-                let eff = self.decayed(e.score, e.last_tick);
-                (e.word.as_str(), self.unigram_boost_from_eff(eff))
-            })
-            .filter(|(_, b)| *b > 0.01)
+            .map(|e| (e.word.as_str(), self.decayed(e.score, e.last_tick)))
+            .filter(|(_, c)| *c > 0.01)
             .collect();
         out.sort_by(|a, b| b.1.total_cmp(&a.1));
         out
     }
 
-    /// Returns boost for a specific Chinese `(syllables, word)` pair.
-    pub fn zh_unigram_boost(&self, syllables: &[SyllableId], word: &str) -> f32 {
+    /// Returns decayed user count `c(syllables, word)` (or `0.0` if absent/tombstoned).
+    pub fn zh_unigram_count(&self, syllables: &[SyllableId], word: &str) -> f32 {
         if self.is_tombstoned(word) {
             return 0.0;
         }
@@ -261,8 +293,7 @@ impl UserMemory {
         };
         for e in entries {
             if e.word == word {
-                let eff = self.decayed(e.score, e.last_tick);
-                return self.unigram_boost_from_eff(eff);
+                return self.decayed(e.score, e.last_tick);
             }
         }
         0.0
@@ -275,16 +306,16 @@ impl UserMemory {
         };
         let mut out = Vec::new();
         for (syls, word) in refs {
-            let boost = self.zh_unigram_boost(syls, word);
-            if boost > 0.05 {
-                out.push((word.as_str(), syls.as_slice(), boost));
+            let count = self.zh_unigram_count(syls, word);
+            if count > 0.05 {
+                out.push((word.as_str(), syls.as_slice(), count));
             }
         }
         out.sort_by(|a, b| b.2.total_cmp(&a.2));
         out
     }
 
-    /// Exact English user lookup (case-insensitive key).
+    /// Exact English user lookup (case-insensitive key), returning `(word, decayed_count)`.
     pub fn lookup_en_exact(&self, ascii_lower: &str) -> Vec<(&str, f32)> {
         let Some(entries) = self.en_unigrams.get(ascii_lower) else {
             return Vec::new();
@@ -292,17 +323,14 @@ impl UserMemory {
         let mut out: Vec<(&str, f32)> = entries
             .iter()
             .filter(|e| !self.is_tombstoned(&e.word))
-            .map(|e| {
-                let eff = self.decayed(e.score, e.last_tick);
-                (e.word.as_str(), self.unigram_boost_from_eff(eff))
-            })
-            .filter(|(_, b)| *b > 0.01)
+            .map(|e| (e.word.as_str(), self.decayed(e.score, e.last_tick)))
+            .filter(|(_, c)| *c > 0.01)
             .collect();
         out.sort_by(|a, b| b.1.total_cmp(&a.1));
         out
     }
 
-    /// Prefix English user lookup (excluding exact matches).
+    /// Prefix English user lookup (excluding exact matches), returning `(word, decayed_count)`.
     pub fn lookup_en_prefix(&self, prefix_lower: &str, limit: usize) -> Vec<(&str, f32)> {
         let mut out = Vec::new();
         for (k, entries) in self
@@ -319,10 +347,9 @@ impl UserMemory {
                 if self.is_tombstoned(&e.word) {
                     continue;
                 }
-                let eff = self.decayed(e.score, e.last_tick);
-                let boost = self.unigram_boost_from_eff(eff);
-                if boost > 0.05 {
-                    out.push((e.word.as_str(), boost));
+                let count = self.decayed(e.score, e.last_tick);
+                if count > 0.05 {
+                    out.push((e.word.as_str(), count));
                 }
             }
         }
@@ -331,7 +358,8 @@ impl UserMemory {
         out
     }
 
-    pub fn en_unigram_boost(&self, word: &str) -> f32 {
+    /// Returns decayed user count `c(word)` for an English entry (or `0.0` if absent/tombstoned).
+    pub fn en_unigram_count(&self, word: &str) -> f32 {
         if self.is_tombstoned(word) {
             return 0.0;
         }
@@ -341,26 +369,36 @@ impl UserMemory {
         };
         for e in entries {
             if e.word == word {
-                let eff = self.decayed(e.score, e.last_tick);
-                return self.unigram_boost_from_eff(eff);
+                return self.decayed(e.score, e.last_tick);
             }
         }
         0.0
     }
 
+    /// Returns decayed `(c(prev, curr), c_out(prev))` for conditional 2-gram evaluation.
+    /// If `curr_word` is tombstoned, `c(prev, curr)` is `0.0` while `c_out(prev)` reflects
+    /// the surviving outgoing transitions of `prev_word`.
     #[inline]
-    pub fn bigram_boost(&self, prev_word: &str, curr_word: &str) -> f32 {
+    pub fn bigram_count_and_out(&self, prev_word: &str, curr_word: &str) -> (f32, f32) {
+        let prev_h = hash_word(prev_word);
+        let c_out = match self.bigram_out.get(&prev_h) {
+            Some(e) => self.decayed(e.score, e.last_tick),
+            None => return (0.0, 0.0),
+        };
         if self.is_tombstoned(curr_word) {
-            return 0.0;
+            return (0.0, c_out);
         }
-        let key = (hash_word(prev_word), hash_word(curr_word));
-        match self.bigrams.get(&key) {
-            Some((_, _, entry)) => {
-                let eff = self.decayed(entry.score, entry.last_tick);
-                self.bigram_boost_from_eff(eff)
-            }
+        let c_bg = match self.bigrams.get(&(prev_h, hash_word(curr_word))) {
+            Some((_, _, e)) => self.decayed(e.score, e.last_tick),
             None => 0.0,
-        }
+        };
+        (c_bg, c_out)
+    }
+
+    /// Returns decayed user 2-gram count `c(prev, curr)` (or `0.0` if absent/tombstoned).
+    #[inline]
+    pub fn bigram_count_for(&self, prev_word: &str, curr_word: &str) -> f32 {
+        self.bigram_count_and_out(prev_word, curr_word).0
     }
 
     /// Learns from a finalized commit consisting of one or more segments.
@@ -386,13 +424,16 @@ impl UserMemory {
         self.confirm_last_commit();
 
         let prev_tick = self.now_tick;
+        let prev_total_mass = self.total_unigram_mass;
         self.now_tick += 1;
         let tick = self.now_tick;
         let mut pending = PendingCommit {
             prev_tick,
+            prev_total_mass,
             zh_prev: Vec::new(),
             en_prev: Vec::new(),
             bigram_prev: Vec::new(),
+            bigram_out_prev: Vec::new(),
             restored_tombstones: Vec::new(),
             wal_lines: Vec::new(),
         };
@@ -436,6 +477,7 @@ impl UserMemory {
 
             if let Some(prev) = prev_text {
                 Self::record_bigram_prior(&self.bigrams, &mut pending.bigram_prev, prev, &seg.word);
+                Self::record_bigram_out_prior(&self.bigram_out, &mut pending.bigram_out_prev, prev);
                 self.bump_bigram(prev, &seg.word, 1.0, tick);
                 pending.wal_lines.push(format!(
                     "B\t{tick}\t{}\t{}\t1.0",
@@ -502,6 +544,7 @@ impl UserMemory {
             return false;
         };
         self.now_tick = pending.prev_tick;
+        self.total_unigram_mass = pending.prev_total_mass;
 
         for (syls, word, prior) in pending.zh_prev {
             match prior {
@@ -568,6 +611,17 @@ impl UserMemory {
             }
         }
 
+        for (prev_h, prior) in pending.bigram_out_prev {
+            match prior {
+                Some(prev_entry) => {
+                    self.bigram_out.insert(prev_h, prev_entry);
+                }
+                None => {
+                    self.bigram_out.remove(&prev_h);
+                }
+            }
+        }
+
         for word in pending.restored_tombstones {
             self.tombstones.insert(hash_word(&word));
             self.tombstone_words.insert(word);
@@ -628,6 +682,19 @@ impl UserMemory {
         bigram_prev.push((prev.to_owned(), curr.to_owned(), prior));
     }
 
+    fn record_bigram_out_prior(
+        bigram_out: &HashMap<u64, DecayEntry>,
+        bigram_out_prev: &mut Vec<(u64, Option<DecayEntry>)>,
+        prev: &str,
+    ) {
+        let prev_h = hash_word(prev);
+        if bigram_out_prev.iter().any(|(h, _)| *h == prev_h) {
+            return;
+        }
+        let prior = bigram_out.get(&prev_h).copied();
+        bigram_out_prev.push((prev_h, prior));
+    }
+
     /// Deletes a word from user memory and adds a tombstone so static-dict bad
     /// candidates are also demoted/hidden until the user explicitly chooses them again.
     pub fn forget_word(&mut self, word: &str) {
@@ -666,6 +733,48 @@ impl UserMemory {
             }
         }
         self.bigrams.retain(|&(h1, h2), _| h1 != h && h2 != h);
+        self.recompute_totals();
+    }
+
+    /// Recomputes `total_unigram_mass` and `bigram_out` from surviving entries at `now_tick`
+    /// so normalization invariants (`sum c(w) == N_total`, `sum c(p, w) == c_out(p)`) stay exact.
+    fn recompute_totals(&mut self) {
+        let now = self.now_tick;
+        let half_life = self.cfg.half_life_ticks;
+        let decay = |score: f32, last_tick: u64| -> f32 {
+            let dt = now.saturating_sub(last_tick) as f32;
+            if dt <= 0.0 {
+                score
+            } else {
+                score * 0.5f32.powf(dt / half_life)
+            }
+        };
+
+        let mut total_mass = 0.0f32;
+        for entries in self.zh_unigrams.values() {
+            for e in entries {
+                total_mass += decay(e.score, e.last_tick);
+            }
+        }
+        for entries in self.en_unigrams.values() {
+            for e in entries {
+                total_mass += decay(e.score, e.last_tick);
+            }
+        }
+        self.total_unigram_mass = DecayEntry {
+            score: total_mass,
+            last_tick: now,
+        };
+
+        self.bigram_out.clear();
+        for (&(prev_h, _), (_, _, e)) in &self.bigrams {
+            let eff = decay(e.score, e.last_tick);
+            let out = self.bigram_out.entry(prev_h).or_insert(DecayEntry {
+                score: 0.0,
+                last_tick: now,
+            });
+            out.score += eff;
+        }
     }
 
     fn clear_tombstone(&mut self, word: &str) -> bool {
@@ -678,11 +787,23 @@ impl UserMemory {
         }
     }
 
+    fn bump_decay_entry(&self, entry: &mut DecayEntry, delta: f32, tick: u64) {
+        let dt = tick.saturating_sub(entry.last_tick) as f32;
+        let eff = entry.score * 0.5f32.powf(dt / self.cfg.half_life_ticks);
+        entry.score = eff + delta;
+        entry.last_tick = tick;
+    }
+
     fn bump_zh(&mut self, syllables: &[SyllableId], word: &str, delta: f32, tick: u64) {
+        let half_life = self.cfg.half_life_ticks;
+        let mut total = self.total_unigram_mass;
+        self.bump_decay_entry(&mut total, delta, tick);
+        self.total_unigram_mass = total;
+
         let entries = self.zh_unigrams.entry(syllables.to_vec()).or_default();
         if let Some(existing) = entries.iter_mut().find(|e| e.word == word) {
             let dt = tick.saturating_sub(existing.last_tick) as f32;
-            let eff = existing.score * 0.5f32.powf(dt / self.cfg.half_life_ticks);
+            let eff = existing.score * 0.5f32.powf(dt / half_life);
             existing.score = eff + delta;
             existing.last_tick = tick;
             return;
@@ -703,11 +824,16 @@ impl UserMemory {
     }
 
     fn bump_en(&mut self, word: &str, delta: f32, tick: u64) {
+        let half_life = self.cfg.half_life_ticks;
+        let mut total = self.total_unigram_mass;
+        self.bump_decay_entry(&mut total, delta, tick);
+        self.total_unigram_mass = total;
+
         let lower = word.to_ascii_lowercase();
         let entries = self.en_unigrams.entry(lower).or_default();
         if let Some(existing) = entries.iter_mut().find(|e| e.word == word) {
             let dt = tick.saturating_sub(existing.last_tick) as f32;
-            let eff = existing.score * 0.5f32.powf(dt / self.cfg.half_life_ticks);
+            let eff = existing.score * 0.5f32.powf(dt / half_life);
             existing.score = eff + delta;
             existing.last_tick = tick;
             return;
@@ -720,10 +846,26 @@ impl UserMemory {
     }
 
     fn bump_bigram(&mut self, prev: &str, curr: &str, delta: f32, tick: u64) {
-        let key = (hash_word(prev), hash_word(curr));
+        let prev_h = hash_word(prev);
+        let key = (prev_h, hash_word(curr));
+        let half_life = self.cfg.half_life_ticks;
+        if let Some(out) = self.bigram_out.get_mut(&prev_h) {
+            let dt = tick.saturating_sub(out.last_tick) as f32;
+            out.score = out.score * 0.5f32.powf(dt / half_life) + delta;
+            out.last_tick = tick;
+        } else {
+            self.bigram_out.insert(
+                prev_h,
+                DecayEntry {
+                    score: delta,
+                    last_tick: tick,
+                },
+            );
+        }
+
         if let Some((_, _, entry)) = self.bigrams.get_mut(&key) {
             let dt = tick.saturating_sub(entry.last_tick) as f32;
-            let eff = entry.score * 0.5f32.powf(dt / self.cfg.half_life_ticks);
+            let eff = entry.score * 0.5f32.powf(dt / half_life);
             entry.score = eff + delta;
             entry.last_tick = tick;
             return;
@@ -819,6 +961,7 @@ impl UserMemory {
             e.last_tick = now;
             e.score >= threshold && !tombstones.contains(&h1) && !tombstones.contains(&h2)
         });
+        self.recompute_totals();
 
         let Some(ref path) = self.wal_path else {
             return Ok(());
@@ -1015,6 +1158,13 @@ fn replace_wal_file(tmp_path: &Path, target: &Path) -> io::Result<()> {
     Ok(())
 }
 
+#[inline]
+fn log_add_exp(a: f32, b: f32) -> f32 {
+    let hi = a.max(b);
+    let lo = a.min(b);
+    hi + (lo - hi).exp().ln_1p()
+}
+
 fn join_syllables(syls: &[SyllableId]) -> String {
     let mut s = String::with_capacity(syls.len() * 5);
     for (i, syl) in syls.iter().enumerate() {
@@ -1079,9 +1229,9 @@ mod tests {
         );
 
         let full_syls = parse_pinyin_sequence("shui shan shu ru fa").unwrap();
-        let b_initial = mem.zh_unigram_boost(&full_syls, "水杉输入法");
-        assert!(b_initial > 0.5, "auto-created compound must get boost");
-        assert!(mem.bigram_boost("水杉", "输入法") > 0.5);
+        let c_initial = mem.zh_unigram_count(&full_syls, "水杉输入法");
+        assert!(c_initial > 0.5, "auto-created compound must record count");
+        assert!(mem.bigram_count_for("水杉", "输入法") > 0.5);
 
         // Advance logical clock by 20 commits (2 half-lives) on unrelated words.
         let other = parse_pinyin_sequence("ce shi").unwrap();
@@ -1092,8 +1242,79 @@ mod tests {
                 false,
             );
         }
-        let b_later = mem.zh_unigram_boost(&full_syls, "水杉输入法");
-        assert!(b_later < b_initial * 0.5, "boost must decay over logical ticks");
+        let c_later = mem.zh_unigram_count(&full_syls, "水杉输入法");
+        assert!(c_later < c_initial * 0.5, "count must decay over logical ticks");
+    }
+
+    #[test]
+    fn dirichlet_posterior_is_strictly_normalized_and_conditional_on_prev() {
+        let mut mem = UserMemory::in_memory(MemoryConfig::default());
+        let s_de = parse_pinyin_sequence("de").unwrap();
+        let s_chengshi = parse_pinyin_sequence("cheng shi").unwrap();
+        let s_shurufa = parse_pinyin_sequence("shu ru fa").unwrap();
+
+        // Type `的` 50 times (once followed by `城市`, 49 times followed by other words),
+        // and `水杉 -> 输入法` once (1/1).
+        mem.learn_commit(
+            Some("的"),
+            &[LearnedSegment { word: "城市".into(), lang: Lang::Zh, syllables: s_chengshi.clone() }],
+            false,
+        );
+        for i in 0..49 {
+            let dummy = format!("词{i}");
+            mem.learn_commit(
+                Some("的"),
+                &[LearnedSegment { word: dummy, lang: Lang::Zh, syllables: s_de.clone() }],
+                false,
+            );
+        }
+        mem.learn_commit(
+            Some("水杉"),
+            &[LearnedSegment { word: "输入法".into(), lang: Lang::Zh, syllables: s_shurufa.clone() }],
+            false,
+        );
+
+        // Conditional bigram probability `P(输入法 | 水杉)` (1/1) must be strictly stronger
+        // than `P(城市 | 的)` (1/50) given identical static LM prior.
+        let (u1_ss, b1_ss) = mem.adapt_transition_ln(-11.0, -11.0, 1.0, "水杉", "输入法");
+        let (_, b1_de) = mem.adapt_transition_ln(-11.0, -11.0, 1.0, "的", "城市");
+        assert!(
+            b1_ss > b1_de + 1.0,
+            "1/1 conditional bigram ({b1_ss:.2}) must outweigh 1/50 ({b1_de:.2})"
+        );
+        assert!((-11.0 + u1_ss + b1_ss) <= 0.0);
+
+        // Exact probability normalization over a 3-word toy distribution: sum P_final == 1.0.
+        let mut m2 = UserMemory::in_memory(MemoryConfig {
+            unigram_prior: 100.0,
+            bigram_prior: 10.0,
+            ..Default::default()
+        });
+        let s_a = parse_pinyin_sequence("a").unwrap();
+        m2.learn_commit(
+            Some("前"),
+            &[LearnedSegment { word: "甲".into(), lang: Lang::Zh, syllables: s_a.clone() }],
+            false,
+        );
+        m2.learn_commit(
+            Some("前"),
+            &[LearnedSegment { word: "甲".into(), lang: Lang::Zh, syllables: s_a.clone() }],
+            false,
+        );
+        let priors = [("甲", 0.5f32), ("乙", 0.3f32), ("丙", 0.2f32)];
+        let sum_prob: f32 = priors
+            .iter()
+            .map(|&(w, p0)| {
+                let ln_p0 = p0.ln();
+                let cw = m2.zh_unigram_count(&s_a, w);
+                let (du, db) = m2.adapt_transition_ln(ln_p0, ln_p0, cw, "前", w);
+                (ln_p0 + du + db).exp()
+            })
+            .sum();
+        assert!(
+            (sum_prob - 1.0).abs() < 1e-4,
+            "hierarchical Dirichlet posterior must sum to 1.0, got {sum_prob}"
+        );
     }
 
     #[test]
@@ -1120,9 +1341,10 @@ mod tests {
         }
 
         let mem2 = UserMemory::open(&wal, MemoryConfig::default()).unwrap();
-        assert!(mem2.en_unigram_boost("Rust") > 0.5);
-        assert!(mem2.bigram_boost("用", "Rust") > 0.5);
-        assert!(mem2.zh_unigram_boost(&syls, "梅数") > 0.5);
+        assert!(mem2.en_unigram_count("Rust") > 0.5);
+        assert!(mem2.bigram_count_for("用", "Rust") > 0.5);
+        assert!(mem2.zh_unigram_count(&syls, "梅数") > 0.5);
+        assert!(mem2.total_unigram_mass() > 1.5);
         assert!(mem2.is_tombstoned("坏词"));
 
         let _ = std::fs::remove_dir_all(&dir);
@@ -1156,16 +1378,11 @@ mod tests {
             mem.forget_word("坏词");
 
             let tick_before = mem.now_tick();
-            let hao_before = mem.zh_unigram_boost(&s_hao, "好");
+            let mass_before = mem.total_unigram_mass();
+            let hao_before = mem.zh_unigram_count(&s_hao, "好");
             assert!(hao_before > 0.5);
             assert!(mem.is_tombstoned("坏词"));
 
-            // Accidental multi-segment commit with:
-            // - an existing word ("好") bumped again,
-            // - a repeated word ("我" twice),
-            // - a newly learned auto-compound ("好玩"),
-            // - a previously tombstoned word ("坏词"),
-            // - an OOV English typo ("daachrse").
             mem.learn_commit(
                 Some("前文"),
                 &[
@@ -1175,23 +1392,25 @@ mod tests {
                 true,
             );
             let full_haowan = parse_pinyin_sequence("hao wan").unwrap();
-            assert!(mem.zh_unigram_boost(&full_haowan, "好玩") > 0.5);
-            assert!(mem.zh_unigram_boost(&s_hao, "好") > hao_before);
-            assert!(mem.bigram_boost("前文", "好") > 0.5);
-            assert!(mem.bigram_boost("好", "玩") > 0.5);
+            assert!(mem.zh_unigram_count(&full_haowan, "好玩") > 0.5);
+            assert!(mem.zh_unigram_count(&s_hao, "好") > hao_before);
+            assert!(mem.bigram_count_for("前文", "好") > 0.5);
+            assert!(mem.bigram_count_for("好", "玩") > 0.5);
+            assert!(mem.total_unigram_mass() > mass_before);
 
-            // Undo must restore every single touched entry and tick bit-for-bit.
+            // Undo must restore every single touched entry, total mass, outgoing mass, and tick bit-for-bit.
             assert!(mem.undo_last_commit());
-            assert!(!mem.undo_last_commit()); // second undo is a no-op
+            assert!(!mem.undo_last_commit());
             assert_eq!(mem.now_tick(), tick_before);
-            assert!((mem.zh_unigram_boost(&s_hao, "好") - hao_before).abs() < 1e-6);
-            assert_eq!(mem.zh_unigram_boost(&s_wan, "玩"), 0.0);
-            assert_eq!(mem.zh_unigram_boost(&full_haowan, "好玩"), 0.0);
+            assert!((mem.total_unigram_mass() - mass_before).abs() < 1e-6);
+            assert!((mem.zh_unigram_count(&s_hao, "好") - hao_before).abs() < 1e-6);
+            assert_eq!(mem.zh_unigram_count(&s_wan, "玩"), 0.0);
+            assert_eq!(mem.zh_unigram_count(&full_haowan, "好玩"), 0.0);
             assert!(mem
                 .lookup_zh_initials(pack_syllable_initials(&full_haowan).unwrap())
                 .is_empty());
-            assert_eq!(mem.bigram_boost("前文", "好"), 0.0);
-            assert_eq!(mem.bigram_boost("好", "玩"), 0.0);
+            assert_eq!(mem.bigram_count_and_out("前文", "好"), (0.0, 0.0));
+            assert_eq!(mem.bigram_count_and_out("好", "玩"), (0.0, 0.0));
 
             // Repeated word in one commit + accidentally resurrecting a tombstoned word + EN typo.
             mem.learn_commit(
@@ -1206,25 +1425,26 @@ mod tests {
                 false,
             );
             assert!(!mem.is_tombstoned("坏词"));
-            assert!(mem.en_unigram_boost("daachrse") > 0.5);
+            assert!(mem.en_unigram_count("daachrse") > 0.5);
 
             assert!(mem.undo_last_commit());
             assert_eq!(mem.now_tick(), tick_before);
-            assert_eq!(mem.zh_unigram_boost(&s_wo, "我"), 0.0);
-            assert_eq!(mem.zh_unigram_boost(&s_ai, "爱"), 0.0);
-            assert_eq!(mem.zh_unigram_boost(&s_bad, "坏词"), 0.0);
-            assert_eq!(mem.en_unigram_boost("daachrse"), 0.0);
+            assert!((mem.total_unigram_mass() - mass_before).abs() < 1e-6);
+            assert_eq!(mem.zh_unigram_count(&s_wo, "我"), 0.0);
+            assert_eq!(mem.zh_unigram_count(&s_ai, "爱"), 0.0);
+            assert_eq!(mem.zh_unigram_count(&s_bad, "坏词"), 0.0);
+            assert_eq!(mem.en_unigram_count("daachrse"), 0.0);
             assert!(mem.is_tombstoned("坏词"));
         }
 
         // Reopen WAL from disk: none of the undone entries may have been written.
         let reopened = UserMemory::open(&wal, MemoryConfig::default()).unwrap();
-        assert!(reopened.zh_unigram_boost(&s_hao, "好") > 0.5);
+        assert!(reopened.zh_unigram_count(&s_hao, "好") > 0.5);
         assert!(reopened.is_tombstoned("坏词"));
-        assert_eq!(reopened.zh_unigram_boost(&s_wan, "玩"), 0.0);
-        assert_eq!(reopened.zh_unigram_boost(&s_wo, "我"), 0.0);
-        assert_eq!(reopened.en_unigram_boost("daachrse"), 0.0);
-        assert_eq!(reopened.bigram_boost("前文", "好"), 0.0);
+        assert_eq!(reopened.zh_unigram_count(&s_wan, "玩"), 0.0);
+        assert_eq!(reopened.zh_unigram_count(&s_wo, "我"), 0.0);
+        assert_eq!(reopened.en_unigram_count("daachrse"), 0.0);
+        assert_eq!(reopened.bigram_count_and_out("前文", "好"), (0.0, 0.0));
 
         let _ = std::fs::remove_dir_all(&dir);
     }
