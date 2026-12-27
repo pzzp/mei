@@ -1476,12 +1476,18 @@ fn eval_step_scores(
         0.0
     };
 
+    let prior_ln = match (e.lang, lm, e.lm_id) {
+        (Lang::Zh, Some(lm), Some(c)) => lm_score.max(lm.unigram_ln(c)),
+        _ => lm_score.max(e.static_unigram_ln),
+    };
+    let user_unigram = memory.adapt_unigram_boost(e.user_unigram_boost, prior_ln);
+
     let total = lm_score
         + reading_adj
         + e.pinyin_penalty
         + switch_penalty
         + cfg.word_insertion_penalty
-        + e.user_unigram_boost
+        + user_unigram
         + user_bigram;
 
     (
@@ -1491,7 +1497,7 @@ fn eval_step_scores(
             pinyin_penalty: e.pinyin_penalty,
             switch_penalty,
             word_penalty: cfg.word_insertion_penalty,
-            user_unigram: e.user_unigram_boost,
+            user_unigram,
             user_bigram,
             total,
         },

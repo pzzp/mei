@@ -110,6 +110,10 @@ enum Commands {
         input: String,
         #[arg(long, default_value = "data/compiled")]
         data_dir: PathBuf,
+        #[arg(long)]
+        wal: Option<PathBuf>,
+        #[arg(long)]
+        prev: Option<String>,
         #[arg(long = "ext")]
         ext_dicts: Vec<PathBuf>,
         #[arg(long, value_enum, default_value_t = FuzzyArg::None)]
@@ -158,14 +162,16 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         Commands::Trace {
             input,
             data_dir,
+            wal,
+            prev,
             ext_dicts,
             fuzzy,
             no_auto_space,
         } => {
-            let mut engine = load_engine(&data_dir, None, &ext_dicts)?;
+            let mut engine = load_engine(&data_dir, wal.as_deref(), &ext_dicts)?;
             engine.set_fuzzy(fuzzy.into());
             engine.set_auto_space(!no_auto_space);
-            eval::print_trace(&engine, &input);
+            eval::print_trace(&engine, &input, prev.as_deref());
             Ok(())
         }
     }

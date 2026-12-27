@@ -2,13 +2,24 @@
 //! propagation, pagination, live config toggles, and online learning).
 
 use crate::decoder::{
-    decode, format_segments_text, Candidate, DecodeResult, DecoderConfig, Lexicon, TraceStep,
+    decode, format_segments_text, needs_zh_en_space, Candidate, DecodeResult, DecoderConfig,
+    Lexicon, TraceStep,
 };
 use crate::dict::{EnDict, ZhDict};
 use crate::lm::StaticLm;
 use crate::memory::{Lang, LearnedSegment, MemoryConfig, UserMemory};
 use crate::syllable::{lookup_exact, FuzzyFlags};
 use std::path::Path;
+
+/// Tracks the single most recent learned commit so immediate Backspace deletions
+/// in the host editor roll back its memory impact and keep context aligned.
+struct RecentCommit {
+    committed_text: String,
+    remaining_chars: usize,
+    segment_ends: Vec<(usize, String, Lang)>,
+    prev_context: Option<(String, Lang)>,
+    undone: bool,
+}
 
 /// Holds loaded read-only dictionaries, static LM, user dynamic memory, and decoder config.
 pub struct Engine {
@@ -21,6 +32,8 @@ pub struct Engine {
     pub config: DecoderConfig,
     /// Last committed word across sessions for cross-sentence context.
     last_committed: Option<(String, Lang)>,
+    /// Most recent learned commit eligible for Backspace-triggered rollback.
+    recent_commit: Option<RecentCommit>,
 }
 
 impl Engine {
@@ -40,6 +53,7 @@ impl Engine {
             memory,
             config,
             last_committed: None,
+            recent_commit: None,
         }
     }
 
@@ -76,9 +90,105 @@ impl Engine {
         self.config.auto_space_zh_en = enabled;
     }
 
-    /// Resets cross-sentence context (call on punctuation, newline, or cursor jump).
+    /// Confirms any pending commit and resets cross-sentence context
+    /// (call on punctuation, newline, non-learned text insertion, or cursor jump).
     pub fn reset_context(&mut self) {
+        self.memory.confirm_last_commit();
+        self.recent_commit = None;
         self.last_committed = None;
+    }
+
+    /// Notifies the engine that the user deleted `deleted_chars` characters immediately
+    /// after committing (while not composing).
+    ///
+    /// If those characters belong to the immediately preceding learned commit, its memory
+    /// updates are rolled back bit-for-bit on the first deletion (preventing typos or
+    /// accidental selections from polluting `UserMemory` or the WAL), returning the rolled-back
+    /// committed text once. Subsequent backspaces through the same commit update cross-sentence
+    /// context to the remaining intact prefix segment (or restore prior context once fully deleted).
+    pub fn on_committed_backspace(&mut self, deleted_chars: usize) -> Option<String> {
+        if deleted_chars == 0 {
+            return None;
+        }
+        let Some(rc) = self.recent_commit.as_mut() else {
+            self.last_committed = None;
+            return None;
+        };
+
+        let mut undone_text = None;
+        if !rc.undone {
+            rc.undone = true;
+            if self.memory.undo_last_commit() {
+                undone_text = Some(rc.committed_text.clone());
+            }
+        }
+
+        if deleted_chars < rc.remaining_chars {
+            rc.remaining_chars -= deleted_chars;
+            self.last_committed = rc
+                .segment_ends
+                .iter()
+                .find(|(end, _, _)| *end == rc.remaining_chars)
+                .map(|(_, word, lang)| (word.clone(), *lang));
+        } else if deleted_chars == rc.remaining_chars {
+            let prev = rc.prev_context.take();
+            self.recent_commit = None;
+            self.last_committed = prev;
+        } else {
+            self.recent_commit = None;
+            self.last_committed = None;
+        }
+
+        undone_text
+    }
+
+    fn record_commit(
+        &mut self,
+        segments: &[LearnedSegment],
+        auto_create_compound: bool,
+    ) -> String {
+        let auto_space = self.config.auto_space_zh_en;
+        let mut committed_text = String::new();
+        let mut segment_ends: Vec<(usize, String, Lang)> = Vec::with_capacity(segments.len());
+        let mut prev_last: Option<char> = None;
+        let mut char_pos = 0usize;
+
+        for seg in segments {
+            if seg.word.is_empty() {
+                continue;
+            }
+            if auto_space
+                && let (Some(prev), Some(next)) = (prev_last, seg.word.chars().next())
+                && needs_zh_en_space(prev, next)
+            {
+                committed_text.push(' ');
+                char_pos += 1;
+            }
+            committed_text.push_str(&seg.word);
+            char_pos += seg.word.chars().count();
+            prev_last = seg.word.chars().last();
+            segment_ends.push((char_pos, seg.word.clone(), seg.lang));
+        }
+
+        let prev_context = self.last_committed.clone();
+        self.memory.learn_commit(
+            prev_context.as_ref().map(|(w, _)| w.as_str()),
+            segments,
+            auto_create_compound,
+        );
+
+        self.last_committed = segment_ends
+            .last()
+            .map(|(_, w, l)| (w.clone(), *l));
+        self.recent_commit = (char_pos > 0).then_some(RecentCommit {
+            committed_text: committed_text.clone(),
+            remaining_chars: char_pos,
+            segment_ends,
+            prev_context,
+            undone: false,
+        });
+
+        committed_text
     }
 
     pub fn open_memory<P: AsRef<Path>>(path: P, cfg: MemoryConfig) -> std::io::Result<UserMemory> {
@@ -382,9 +492,7 @@ impl Session {
             })
             && !is_pure_valid_pinyin(&raw)
         {
-            let prev = engine.last_committed.as_ref().map(|(w, _)| w.as_str());
-            engine.memory.learn_commit(
-                prev,
+            engine.record_commit(
                 &[LearnedSegment {
                     word: raw.clone(),
                     lang: Lang::En,
@@ -392,9 +500,8 @@ impl Session {
                 }],
                 false,
             );
-            engine.last_committed = Some((raw.clone(), Lang::En));
         } else {
-            engine.last_committed = None;
+            engine.reset_context();
         }
         self.clear();
         Some(raw)
@@ -407,7 +514,7 @@ impl Session {
             return None;
         }
         let raw = self.raw_input.clone();
-        engine.last_committed = None;
+        engine.reset_context();
         self.clear();
         Some(raw)
     }
@@ -422,6 +529,7 @@ impl Session {
             return None;
         }
         let raw_word = cand.segments[0].word.clone();
+        engine.recent_commit = None;
         engine.memory.forget_word(&raw_word);
         self.redecode(engine);
         Some(raw_word)
@@ -453,13 +561,6 @@ impl Session {
     }
 
     fn finalize_commit(&mut self, engine: &mut Engine) -> String {
-        let words: Vec<&str> = self
-            .locked_steps
-            .iter()
-            .flat_map(|(segs, _)| segs.iter().map(|s| s.word.as_str()))
-            .collect();
-        let committed_text = format_segments_text(&words, engine.config.auto_space_zh_en);
-
         let was_multi_step = self.locked_steps.len() >= 2;
         let segments: Vec<LearnedSegment> = self
             .locked_steps
@@ -467,13 +568,7 @@ impl Session {
             .flat_map(|(segs, _)| segs.iter().cloned())
             .collect();
 
-        let prev = engine.last_committed.as_ref().map(|(w, _)| w.as_str());
-        engine.memory.learn_commit(prev, &segments, was_multi_step);
-
-        if let Some(last_seg) = segments.last() {
-            engine.last_committed = Some((last_seg.word.clone(), last_seg.lang));
-        }
-
+        let committed_text = engine.record_commit(&segments, was_multi_step);
         self.clear();
         committed_text
     }

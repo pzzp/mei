@@ -217,8 +217,12 @@ pub fn run_eval(
     run_memory_scenarios(engine)
 }
 
-pub fn print_trace(engine: &Engine, input: &str) {
-    let res = engine.decode_raw(input, None);
+pub fn print_trace(engine: &Engine, input: &str, prev_word: Option<&str>) {
+    let prev_ctx = prev_word.map(|w| {
+        let lang = if w.is_ascii() { Lang::En } else { Lang::Zh };
+        (w, lang)
+    });
+    let res = engine.decode_raw(input, prev_ctx);
     println!(
         "Input: {:?} | {} µs | {} lattice edges",
         input, res.elapsed_us, res.lattice_edges
@@ -350,6 +354,25 @@ fn run_memory_scenarios(engine: &mut Engine) -> Result<(), Box<dyn std::error::E
         if ok_forget { "PASS" } else { "FAIL" },
         before,
         after
+    );
+
+    // 4. Backspace undo: accidental OOV commit immediately deleted must leave zero memory trace.
+    let mut sess4 = Session::new(7);
+    for c in "wrngtypo".chars() {
+        sess4.push_char(c, engine);
+    }
+    let _ = sess4.commit_raw(engine);
+    let boosted_before = engine.memory.en_unigram_boost("wrngtypo") > 0.5;
+    let undone = engine.on_committed_backspace(1).as_deref() == Some("wrngtypo");
+    let erased_after = engine.memory.en_unigram_boost("wrngtypo") == 0.0;
+    let ok_undo = boosted_before && undone && erased_after;
+    if !ok_undo {
+        failed += 1;
+    }
+    println!(
+        "  [{}] Backspace undo ('wrngtypo' erased={})",
+        if ok_undo { "PASS" } else { "FAIL" },
+        erased_after
     );
 
     engine.memory = orig_mem;

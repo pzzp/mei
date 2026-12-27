@@ -180,8 +180,11 @@ impl TuiApp {
                     engine.reset_context();
                 }
                 KeyCode::Backspace => {
-                    self.document.pop();
-                    engine.reset_context();
+                    if self.document.pop().is_some()
+                        && let Some(undone) = engine.on_committed_backspace(1)
+                    {
+                        self.status_toast = format!("已撤销上一轮记忆: 「{undone}」");
+                    }
                 }
                 KeyCode::Tab => {
                     self.document.push_str("    ");
@@ -279,8 +282,11 @@ impl TuiApp {
                     engine.reset_context();
                 }
                 KeyCode::Backspace => {
-                    self.document.pop();
-                    engine.reset_context();
+                    if self.document.pop().is_some()
+                        && let Some(undone) = engine.on_committed_backspace(1)
+                    {
+                        self.status_toast = format!("已撤销上一轮记忆: 「{undone}」");
+                    }
                 }
                 KeyCode::Tab => {
                     self.document.push_str("    ");
@@ -807,5 +813,38 @@ mod tests {
         let win = visible_candidate_window(&labels, 5, 60);
         assert!(win.contains(&5));
         assert!(win.len() < labels.len());
+    }
+
+    #[test]
+    fn tui_backspace_undoes_last_commit_memory_and_punctuation_confirms_it() {
+        let mut engine = test_engine();
+        let mut app = TuiApp::new(&engine);
+
+        // Commit OOV English typo, then press Backspace -> memory rolled back immediately.
+        for c in "daachrse".chars() {
+            app.handle_key(press(KeyCode::Char(c)), &mut engine);
+        }
+        app.handle_key(press(KeyCode::Enter), &mut engine);
+        assert_eq!(app.document, "daachrse");
+        assert!(engine.memory.en_unigram_boost("daachrse") > 0.5);
+
+        app.handle_key(press(KeyCode::Backspace), &mut engine);
+        assert_eq!(app.document, "daachrs");
+        assert_eq!(engine.memory.en_unigram_boost("daachrse"), 0.0);
+        assert!(app.status_toast.contains("daachrse"));
+
+        // Commit a good word followed by punctuation, then Backspace the punctuation:
+        // the word before punctuation must stay learned.
+        app.document.clear();
+        for c in "nihao.".chars() {
+            app.handle_key(press(KeyCode::Char(c)), &mut engine);
+        }
+        assert_eq!(app.document, "你好。");
+        let nihao_syls = parse_pinyin_sequence("ni hao").unwrap();
+        assert!(engine.memory.zh_unigram_boost(&nihao_syls, "你好") > 0.5);
+
+        app.handle_key(press(KeyCode::Backspace), &mut engine);
+        assert_eq!(app.document, "你好");
+        assert!(engine.memory.zh_unigram_boost(&nihao_syls, "你好") > 0.5);
     }
 }

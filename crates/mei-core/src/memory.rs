@@ -70,6 +70,17 @@ pub struct LearnedSegment {
     pub syllables: Vec<SyllableId>,
 }
 
+/// Exact pre-commit snapshot for the single most recent `learn_commit`, enabling
+/// bit-for-bit rollback on immediate Backspace without writing dirty WAL entries.
+struct PendingCommit {
+    prev_tick: u64,
+    zh_prev: Vec<(Vec<SyllableId>, String, Option<DecayEntry>)>,
+    en_prev: Vec<(String, String, Option<DecayEntry>)>,
+    bigram_prev: Vec<(String, String, Option<DecayEntry>)>,
+    restored_tombstones: Vec<String>,
+    wal_lines: Vec<String>,
+}
+
 pub struct UserMemory {
     cfg: MemoryConfig,
     now_tick: u64,
@@ -85,8 +96,16 @@ pub struct UserMemory {
     /// Deleted / demoted words keyed by `hash_word(word)`.
     tombstones: HashSet<u64>,
     tombstone_words: HashSet<String>,
+    /// Unconfirmed last commit held for 1-turn rollback and deferred WAL append.
+    pending_commit: Option<PendingCommit>,
     wal_path: Option<PathBuf>,
     wal_ops: usize,
+}
+
+impl Drop for UserMemory {
+    fn drop(&mut self) {
+        self.confirm_last_commit();
+    }
 }
 
 impl UserMemory {
@@ -104,6 +123,7 @@ impl UserMemory {
             bigrams: HashMap::new(),
             tombstones: HashSet::new(),
             tombstone_words: HashSet::new(),
+            pending_commit: None,
             wal_path: None,
             wal_ops: 0,
         }
@@ -162,6 +182,34 @@ impl UserMemory {
         } else {
             (self.cfg.unigram_alpha * (1.0 + eff).ln()).min(self.cfg.unigram_cap)
         }
+    }
+
+    /// Converts a raw `UserMemory` unigram boost into a Bayesian log-likelihood lift
+    /// relative to the word's static log-probability `prior_ln`:
+    /// `ln(P_0 + lambda * eff / N_eff) - ln(P_0)` (capped at `unigram_cap`).
+    ///
+    /// Because ultra-frequent function chars (`的`, `是`, `了`, `一`, `个`) already have
+    /// large `P_0`, repeated occurrences yield near-zero excess lift and never distort
+    /// multi-char words (`记得`, `值得`, `使得`, `变得`) into `X+的` splits, whereas
+    /// low-prior personal/dialect/OOV words (`要得`, `时节`, `daachorse`) still promote
+    /// immediately on 1–2 commits.
+    #[inline]
+    pub fn adapt_unigram_boost(&self, raw_boost: f32, prior_ln: f32) -> f32 {
+        if raw_boost <= 0.0 {
+            return 0.0;
+        }
+        let eff = (raw_boost / self.cfg.unigram_alpha).exp() - 1.0;
+        if eff <= 0.0 {
+            return 0.0;
+        }
+        // Closed-form effective window `N_eff = half_life / ln(2)` divided by mixture
+        // weight `lambda = 0.24` (`~6.0 * half_life_ticks`).
+        let denom = 6.0 * self.cfg.half_life_ticks;
+        let user_ln = (eff / denom).ln();
+        let hi = prior_ln.max(user_ln);
+        let lo = prior_ln.min(user_ln);
+        let adapted = hi + (lo - hi).exp().ln_1p();
+        (adapted - prior_ln).clamp(0.0, self.cfg.unigram_cap)
     }
 
     #[inline]
@@ -322,18 +370,32 @@ impl UserMemory {
     /// - If `auto_create_compound` is true and there are 2+ Chinese segments
     ///   whose combined length is `2..=8` chars, creates/reinforces the compound
     ///   word with a conservative weight (`0.7`) to avoid single-use pollution.
+    ///
+    /// In-memory tables update immediately so the next keystroke sees the learned word,
+    /// while the WAL write is deferred until `confirm_last_commit()` / next mutation / drop
+    /// so `undo_last_commit()` can roll back the turn bit-for-bit with zero WAL pollution.
     pub fn learn_commit(
         &mut self,
         prev_context: Option<&str>,
         segments: &[LearnedSegment],
         auto_create_compound: bool,
     ) {
-        if segments.is_empty() {
+        if !segments.iter().any(|s| !s.word.is_empty()) {
             return;
         }
+        self.confirm_last_commit();
+
+        let prev_tick = self.now_tick;
         self.now_tick += 1;
         let tick = self.now_tick;
-        let mut wal_lines: Vec<String> = Vec::new();
+        let mut pending = PendingCommit {
+            prev_tick,
+            zh_prev: Vec::new(),
+            en_prev: Vec::new(),
+            bigram_prev: Vec::new(),
+            restored_tombstones: Vec::new(),
+            wal_lines: Vec::new(),
+        };
 
         let mut prev_text: Option<&str> = prev_context;
         for seg in segments {
@@ -341,18 +403,23 @@ impl UserMemory {
                 continue;
             }
             let cleared_tombstone = self.clear_tombstone(&seg.word);
+            if cleared_tombstone && !pending.restored_tombstones.iter().any(|w| w == &seg.word) {
+                pending.restored_tombstones.push(seg.word.clone());
+            }
             match seg.lang {
                 Lang::Zh if !seg.syllables.is_empty() => {
+                    Self::record_zh_prior(&self.zh_unigrams, &mut pending.zh_prev, &seg.syllables, &seg.word);
                     self.bump_zh(&seg.syllables, &seg.word, 1.0, tick);
-                    wal_lines.push(format!(
+                    pending.wal_lines.push(format!(
                         "U\t{tick}\tZ\t{}\t{}\t1.0",
                         join_syllables(&seg.syllables),
                         escape_tsv(&seg.word)
                     ));
                 }
                 Lang::En => {
+                    Self::record_en_prior(&self.en_unigrams, &mut pending.en_prev, &seg.word);
                     self.bump_en(&seg.word, 1.0, tick);
-                    wal_lines.push(format!(
+                    pending.wal_lines.push(format!(
                         "U\t{tick}\tE\t{}\t{}\t1.0",
                         escape_tsv(&seg.word.to_ascii_lowercase()),
                         escape_tsv(&seg.word)
@@ -360,14 +427,17 @@ impl UserMemory {
                 }
                 Lang::Zh => {
                     if cleared_tombstone {
-                        wal_lines.push(format!("C\t{tick}\t{}", escape_tsv(&seg.word)));
+                        pending
+                            .wal_lines
+                            .push(format!("C\t{tick}\t{}", escape_tsv(&seg.word)));
                     }
                 }
             }
 
             if let Some(prev) = prev_text {
+                Self::record_bigram_prior(&self.bigrams, &mut pending.bigram_prev, prev, &seg.word);
                 self.bump_bigram(prev, &seg.word, 1.0, tick);
-                wal_lines.push(format!(
+                pending.wal_lines.push(format!(
                     "B\t{tick}\t{}\t{}\t1.0",
                     escape_tsv(prev),
                     escape_tsv(&seg.word)
@@ -392,9 +462,19 @@ impl UserMemory {
                     joined_syls.extend_from_slice(&s.syllables);
                 }
                 if joined_word.chars().count() == total_syls {
-                    self.clear_tombstone(&joined_word);
+                    if self.clear_tombstone(&joined_word)
+                        && !pending.restored_tombstones.iter().any(|w| w == &joined_word)
+                    {
+                        pending.restored_tombstones.push(joined_word.clone());
+                    }
+                    Self::record_zh_prior(
+                        &self.zh_unigrams,
+                        &mut pending.zh_prev,
+                        &joined_syls,
+                        &joined_word,
+                    );
                     self.bump_zh(&joined_syls, &joined_word, 0.7, tick);
-                    wal_lines.push(format!(
+                    pending.wal_lines.push(format!(
                         "U\t{tick}\tZ\t{}\t{}\t0.7",
                         join_syllables(&joined_syls),
                         escape_tsv(&joined_word)
@@ -403,7 +483,149 @@ impl UserMemory {
             }
         }
 
-        self.append_wal_lines(&wal_lines);
+        self.pending_commit = Some(pending);
+    }
+
+    /// Confirms the most recent `learn_commit`, flushing its deferred WAL lines to disk
+    /// and finalizing it so subsequent backspaces cannot roll it back.
+    pub fn confirm_last_commit(&mut self) {
+        if let Some(pending) = self.pending_commit.take() {
+            self.append_wal_lines(&pending.wal_lines);
+        }
+    }
+
+    /// Reverts the single most recent unconfirmed `learn_commit` bit-for-bit (unigrams,
+    /// bigrams, auto-compounds, cleared tombstones, and logical clock) and discards its
+    /// deferred WAL writes. Returns `true` if a pending commit was rolled back.
+    pub fn undo_last_commit(&mut self) -> bool {
+        let Some(pending) = self.pending_commit.take() else {
+            return false;
+        };
+        self.now_tick = pending.prev_tick;
+
+        for (syls, word, prior) in pending.zh_prev {
+            match prior {
+                Some(prev) => {
+                    if let Some(entries) = self.zh_unigrams.get_mut(&syls)
+                        && let Some(e) = entries.iter_mut().find(|e| e.word == word)
+                    {
+                        e.score = prev.score;
+                        e.last_tick = prev.last_tick;
+                    }
+                }
+                None => {
+                    if let Some(entries) = self.zh_unigrams.get_mut(&syls) {
+                        entries.retain(|e| e.word != word);
+                        if entries.is_empty() {
+                            self.zh_unigrams.remove(&syls);
+                        }
+                    }
+                    if (2..=8).contains(&syls.len())
+                        && let Some(init_key) = pack_syllable_initials(&syls)
+                        && let Some(refs) = self.zh_initials.get_mut(&init_key)
+                    {
+                        refs.retain(|(s, w)| !(s == &syls && w == &word));
+                        if refs.is_empty() {
+                            self.zh_initials.remove(&init_key);
+                        }
+                    }
+                }
+            }
+        }
+
+        for (lower, word, prior) in pending.en_prev {
+            match prior {
+                Some(prev) => {
+                    if let Some(entries) = self.en_unigrams.get_mut(&lower)
+                        && let Some(e) = entries.iter_mut().find(|e| e.word == word)
+                    {
+                        e.score = prev.score;
+                        e.last_tick = prev.last_tick;
+                    }
+                }
+                None => {
+                    if let Some(entries) = self.en_unigrams.get_mut(&lower) {
+                        entries.retain(|e| e.word != word);
+                        if entries.is_empty() {
+                            self.en_unigrams.remove(&lower);
+                        }
+                    }
+                }
+            }
+        }
+
+        for (prev, curr, prior) in pending.bigram_prev {
+            let key = (hash_word(&prev), hash_word(&curr));
+            match prior {
+                Some(prev_entry) => {
+                    if let Some((_, _, entry)) = self.bigrams.get_mut(&key) {
+                        *entry = prev_entry;
+                    }
+                }
+                None => {
+                    self.bigrams.remove(&key);
+                }
+            }
+        }
+
+        for word in pending.restored_tombstones {
+            self.tombstones.insert(hash_word(&word));
+            self.tombstone_words.insert(word);
+        }
+
+        true
+    }
+
+    fn record_zh_prior(
+        zh_unigrams: &BTreeMap<Vec<SyllableId>, Vec<UserWordEntry>>,
+        zh_prev: &mut Vec<(Vec<SyllableId>, String, Option<DecayEntry>)>,
+        syllables: &[SyllableId],
+        word: &str,
+    ) {
+        if zh_prev.iter().any(|(s, w, _)| s.as_slice() == syllables && w == word) {
+            return;
+        }
+        let prior = zh_unigrams
+            .get(syllables)
+            .and_then(|es| es.iter().find(|e| e.word == word))
+            .map(|e| DecayEntry {
+                score: e.score,
+                last_tick: e.last_tick,
+            });
+        zh_prev.push((syllables.to_vec(), word.to_owned(), prior));
+    }
+
+    fn record_en_prior(
+        en_unigrams: &BTreeMap<String, Vec<UserWordEntry>>,
+        en_prev: &mut Vec<(String, String, Option<DecayEntry>)>,
+        word: &str,
+    ) {
+        let lower = word.to_ascii_lowercase();
+        if en_prev.iter().any(|(l, w, _)| l == &lower && w == word) {
+            return;
+        }
+        let prior = en_unigrams
+            .get(&lower)
+            .and_then(|es| es.iter().find(|e| e.word == word))
+            .map(|e| DecayEntry {
+                score: e.score,
+                last_tick: e.last_tick,
+            });
+        en_prev.push((lower, word.to_owned(), prior));
+    }
+
+    fn record_bigram_prior(
+        bigrams: &HashMap<(u64, u64), (String, String, DecayEntry)>,
+        bigram_prev: &mut Vec<(String, String, Option<DecayEntry>)>,
+        prev: &str,
+        curr: &str,
+    ) {
+        if bigram_prev.iter().any(|(p, c, _)| p == prev && c == curr) {
+            return;
+        }
+        let key = (hash_word(prev), hash_word(curr));
+        let prior = bigrams.get(&key).map(|(_, _, e)| *e);
+        bigram_prev.push((prev.to_owned(), curr.to_owned(), prior));
     }
 
     /// Deletes a word from user memory and adds a tombstone so static-dict bad
@@ -412,6 +634,7 @@ impl UserMemory {
         if word.is_empty() {
             return;
         }
+        self.confirm_last_commit();
         self.now_tick += 1;
         let tick = self.now_tick;
         self.apply_forget(word);
@@ -548,6 +771,8 @@ impl UserMemory {
 
     /// Prunes decayed entries from memory and rewrites the WAL as a compact snapshot atomically.
     pub fn compact(&mut self) -> io::Result<()> {
+        // Any pending commit is already reflected in memory and will be written in the snapshot.
+        self.pending_commit = None;
         let now = self.now_tick;
         let threshold = self.cfg.prune_threshold;
         let half_life = self.cfg.half_life_ticks;
@@ -899,6 +1124,107 @@ mod tests {
         assert!(mem2.bigram_boost("用", "Rust") > 0.5);
         assert!(mem2.zh_unigram_boost(&syls, "梅数") > 0.5);
         assert!(mem2.is_tombstoned("坏词"));
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn undo_last_commit_restores_exact_scores_tombstones_duplicates_and_writes_zero_wal() {
+        let dir = std::env::temp_dir().join(format!("mei_undo_test_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let wal = dir.join("user.wal");
+
+        let s_hao = parse_pinyin_sequence("hao").unwrap();
+        let s_wan = parse_pinyin_sequence("wan").unwrap();
+        let s_wo = parse_pinyin_sequence("wo").unwrap();
+        let s_ai = parse_pinyin_sequence("ai").unwrap();
+        let s_bad = parse_pinyin_sequence("huai ci").unwrap();
+
+        {
+            let mut mem = UserMemory::open(&wal, MemoryConfig::default()).unwrap();
+
+            // Prior committed word + tombstoned word (confirmed by subsequent forget).
+            mem.learn_commit(
+                None,
+                &[LearnedSegment {
+                    word: "好".into(),
+                    lang: Lang::Zh,
+                    syllables: s_hao.clone(),
+                }],
+                false,
+            );
+            mem.forget_word("坏词");
+
+            let tick_before = mem.now_tick();
+            let hao_before = mem.zh_unigram_boost(&s_hao, "好");
+            assert!(hao_before > 0.5);
+            assert!(mem.is_tombstoned("坏词"));
+
+            // Accidental multi-segment commit with:
+            // - an existing word ("好") bumped again,
+            // - a repeated word ("我" twice),
+            // - a newly learned auto-compound ("好玩"),
+            // - a previously tombstoned word ("坏词"),
+            // - an OOV English typo ("daachrse").
+            mem.learn_commit(
+                Some("前文"),
+                &[
+                    LearnedSegment { word: "好".into(), lang: Lang::Zh, syllables: s_hao.clone() },
+                    LearnedSegment { word: "玩".into(), lang: Lang::Zh, syllables: s_wan.clone() },
+                ],
+                true,
+            );
+            let full_haowan = parse_pinyin_sequence("hao wan").unwrap();
+            assert!(mem.zh_unigram_boost(&full_haowan, "好玩") > 0.5);
+            assert!(mem.zh_unigram_boost(&s_hao, "好") > hao_before);
+            assert!(mem.bigram_boost("前文", "好") > 0.5);
+            assert!(mem.bigram_boost("好", "玩") > 0.5);
+
+            // Undo must restore every single touched entry and tick bit-for-bit.
+            assert!(mem.undo_last_commit());
+            assert!(!mem.undo_last_commit()); // second undo is a no-op
+            assert_eq!(mem.now_tick(), tick_before);
+            assert!((mem.zh_unigram_boost(&s_hao, "好") - hao_before).abs() < 1e-6);
+            assert_eq!(mem.zh_unigram_boost(&s_wan, "玩"), 0.0);
+            assert_eq!(mem.zh_unigram_boost(&full_haowan, "好玩"), 0.0);
+            assert!(mem
+                .lookup_zh_initials(pack_syllable_initials(&full_haowan).unwrap())
+                .is_empty());
+            assert_eq!(mem.bigram_boost("前文", "好"), 0.0);
+            assert_eq!(mem.bigram_boost("好", "玩"), 0.0);
+
+            // Repeated word in one commit + accidentally resurrecting a tombstoned word + EN typo.
+            mem.learn_commit(
+                None,
+                &[
+                    LearnedSegment { word: "我".into(), lang: Lang::Zh, syllables: s_wo.clone() },
+                    LearnedSegment { word: "爱".into(), lang: Lang::Zh, syllables: s_ai.clone() },
+                    LearnedSegment { word: "我".into(), lang: Lang::Zh, syllables: s_wo.clone() },
+                    LearnedSegment { word: "坏词".into(), lang: Lang::Zh, syllables: s_bad.clone() },
+                    LearnedSegment { word: "daachrse".into(), lang: Lang::En, syllables: vec![] },
+                ],
+                false,
+            );
+            assert!(!mem.is_tombstoned("坏词"));
+            assert!(mem.en_unigram_boost("daachrse") > 0.5);
+
+            assert!(mem.undo_last_commit());
+            assert_eq!(mem.now_tick(), tick_before);
+            assert_eq!(mem.zh_unigram_boost(&s_wo, "我"), 0.0);
+            assert_eq!(mem.zh_unigram_boost(&s_ai, "爱"), 0.0);
+            assert_eq!(mem.zh_unigram_boost(&s_bad, "坏词"), 0.0);
+            assert_eq!(mem.en_unigram_boost("daachrse"), 0.0);
+            assert!(mem.is_tombstoned("坏词"));
+        }
+
+        // Reopen WAL from disk: none of the undone entries may have been written.
+        let reopened = UserMemory::open(&wal, MemoryConfig::default()).unwrap();
+        assert!(reopened.zh_unigram_boost(&s_hao, "好") > 0.5);
+        assert!(reopened.is_tombstoned("坏词"));
+        assert_eq!(reopened.zh_unigram_boost(&s_wan, "玩"), 0.0);
+        assert_eq!(reopened.zh_unigram_boost(&s_wo, "我"), 0.0);
+        assert_eq!(reopened.en_unigram_boost("daachrse"), 0.0);
+        assert_eq!(reopened.bigram_boost("前文", "好"), 0.0);
 
         let _ = std::fs::remove_dir_all(&dir);
     }

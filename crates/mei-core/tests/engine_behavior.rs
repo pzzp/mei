@@ -1179,3 +1179,144 @@ fn mid_sentence_jianpin_single_char_and_trigram_disambiguate_context() {
     let trace_sum2: f32 = r2.top_trace.iter().map(|s| s.step_total).sum();
     assert!((trace_sum2 - r2.candidates[0].score).abs() < 1e-3);
 }
+
+#[test]
+fn backspace_after_commit_undoes_learning_and_aligns_context() {
+    let mut engine = make_fixture_engine();
+    let mut session = Session::new(7);
+
+    // 1. Accidental commit of OOV English typo ("daachrse"), immediately backspaced:
+    //    must undo learning on the first backspace so the typo does not stick.
+    for c in "daachrse".chars() {
+        session.push_char(c, &engine);
+    }
+    assert_eq!(session.commit_raw(&mut engine).as_deref(), Some("daachrse"));
+    assert!(engine.memory.en_unigram_boost("daachrse") > 0.5);
+
+    assert_eq!(engine.on_committed_backspace(1).as_deref(), Some("daachrse"));
+    assert_eq!(engine.memory.en_unigram_boost("daachrse"), 0.0);
+    // Subsequent backspaces through the same commit do not double-trigger undo.
+    assert_eq!(engine.on_committed_backspace(7), None);
+
+    // 2. Accidental Chinese selection ("隐形") immediately deleted: its boost vanishes
+    //    and prior context before the mistake is restored.
+    for c in "zhongguo".chars() {
+        session.push_char(c, &engine);
+    }
+    assert_eq!(session.select_highlighted(&mut engine).as_deref(), Some("中国"));
+
+    for c in "yinxing".chars() {
+        session.push_char(c, &engine);
+    }
+    assert_eq!(session.select_highlighted(&mut engine).as_deref(), Some("隐形"));
+    assert!(engine.memory.bigram_boost("中国", "隐形") > 0.5);
+
+    // Delete "隐形" (2 chars): rolls back both unigram "隐形" and bigram "中国->隐形",
+    // and restores "中国" as context for the next word.
+    assert_eq!(engine.on_committed_backspace(1).as_deref(), Some("隐形"));
+    assert_eq!(engine.on_committed_backspace(1), None);
+    assert_eq!(engine.memory.bigram_boost("中国", "隐形"), 0.0);
+
+    for c in "yinhang".chars() {
+        session.push_char(c, &engine);
+    }
+    assert_eq!(session.select_highlighted(&mut engine).as_deref(), Some("银行"));
+    assert!(
+        engine.memory.bigram_boost("中国", "银行") > 0.5,
+        "restored prior context must feed bigram '中国->银行'"
+    );
+
+    // 3. Partial deletion of a multi-segment commit ("用 Rust 写", 8 chars):
+    //    deleting "写" + space (2 chars) rolls back the commit AND keeps "Rust" as context.
+    engine.reset_context();
+    for c in "yongrustxie".chars() {
+        session.push_char(c, &engine);
+    }
+    assert_eq!(session.select_highlighted(&mut engine).as_deref(), Some("用 Rust 写"));
+    assert!(engine.memory.bigram_boost("Rust", "写") > 0.5);
+
+    assert_eq!(engine.on_committed_backspace(1).as_deref(), Some("用 Rust 写"));
+    assert_eq!(engine.memory.bigram_boost("Rust", "写"), 0.0);
+    assert_eq!(engine.on_committed_backspace(1), None); // space after "Rust" deleted -> aligned to "Rust"
+
+    for c in "shurufa".chars() {
+        session.push_char(c, &engine);
+    }
+    assert_eq!(session.select_highlighted(&mut engine).as_deref(), Some("输入法"));
+    assert!(
+        engine.memory.bigram_boost("Rust", "输入法") > 0.5,
+        "partial delete aligned to segment boundary must preserve 'Rust' context"
+    );
+
+    // 4. Context reset (e.g. punctuation/newline) confirms the commit so a later Backspace
+    //    deleting the punctuation does NOT undo the earlier word.
+    engine.reset_context();
+    assert_eq!(engine.on_committed_backspace(1), None);
+    assert!(engine.memory.bigram_boost("Rust", "输入法") > 0.5);
+}
+
+#[test]
+fn frequent_function_char_memory_does_not_hijack_multichar_words() {
+    // Models typing `的` many times in normal sentences, then typing `jide` (`记得` vs `级+的`)
+    // and `yaode` (`要得` picked once vs `要+的`).
+    let zh = build_test_zh_dict_with_flags(
+        &[
+            ("的", "de", -3.11),
+            ("级", "ji", -8.17),
+            ("记得", "ji de", -9.50),
+            ("要", "yao", -5.99),
+            ("要得", "yao de", -14.13),
+        ],
+        FLAG_LM_CALIBRATED,
+    );
+    let lm = build_test_lm(
+        &[
+            ("<unk>", -14.44, 0.0),
+            ("的", -3.11, -1.45),
+            ("级", -8.17, -0.50),
+            ("记得", -9.50, -0.40),
+            ("要", -5.99, -1.24),
+            ("要得", -14.13, 0.0),
+        ],
+        &[("级", "的", -3.88), ("要", "的", -5.52)],
+    );
+    let mut engine = Engine::new(
+        zh,
+        None,
+        Some(lm),
+        UserMemory::in_memory(MemoryConfig::default()),
+        DecoderConfig::default(),
+    );
+
+    // Commit `的` 10 times across separate sentences.
+    let de_syls = parse_pinyin_sequence("de").unwrap();
+    for _ in 0..10 {
+        engine.memory.learn_commit(
+            None,
+            &[LearnedSegment {
+                word: "的".into(),
+                lang: Lang::Zh,
+                syllables: de_syls.clone(),
+            }],
+            false,
+        );
+    }
+
+    // `记得` must remain Rank 1 (never hijacked by `级+的`).
+    let jide = engine.decode_raw("jide", None);
+    assert_eq!(jide.candidates[0].text, "记得");
+
+    // Meanwhile choosing low-prior dialect word `要得` once must still promote it to Rank 1.
+    let yaode_syls = parse_pinyin_sequence("yao de").unwrap();
+    engine.memory.learn_commit(
+        None,
+        &[LearnedSegment {
+            word: "要得".into(),
+            lang: Lang::Zh,
+            syllables: yaode_syls,
+        }],
+        false,
+    );
+    let yaode = engine.decode_raw("yaode", None);
+    assert_eq!(yaode.candidates[0].text, "要得");
+}
