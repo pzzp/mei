@@ -43,7 +43,7 @@ impl Default for DecoderConfig {
         Self {
             dag: DagConfig::default(),
             beam_width: 12,
-            nbest_sentences: 6,
+            nbest_sentences: 2,
             code_switch_penalty: -2.2,
             short_en_penalty: -3.8,
             en_prefix_penalty: -0.9,
@@ -1981,21 +1981,17 @@ fn mix_candidates(
 
         let best_sentence_score = nbest.first().map(|p| p.score).unwrap_or(f32::NEG_INFINITY);
 
-        // 1 & 2. Rank top A* sentences together with full-span single edges and exact
-        //        multi-syllable (1..=4) homophone supplements in the same unified score space.
-        //        This lets context-boosted supplemental homophones past `node_posting_limit`
-        //        compete directly with lattice paths while keeping Viterbi order intact otherwise.
+        // 1 & 2. Keep at most `nbest_sentences` (default 2) high-confidence full-span A*
+        //        paths (dropping clearly inferior alternatives > 2.2 ln worse than top-1 so
+        //        they never crowd out word/prefix candidates), and rank them together with
+        //        full-span single edges and exact multi-syllable (1..=4) homophone supplements
+        //        in the same unified score space.
         let mut top_full: Vec<Candidate> = Vec::with_capacity(32);
-        let mut emitted_nbest = 0usize;
         for (rank, path) in nbest.iter().enumerate() {
             if rank > 0 && best_sentence_score - path.score > 2.2 {
                 break;
             }
-            if rank >= 3 {
-                break;
-            }
             top_full.push(build_path_candidate(path));
-            emitted_nbest = rank + 1;
         }
 
         for e in edges.iter().filter(|e| e.start == 0 && e.end == eff_len) {
@@ -2042,24 +2038,7 @@ fn mix_candidates(
                 .then_with(|| a.segments.len().cmp(&b.segments.len()))
         });
 
-        let mut full_iter = top_full.into_iter();
-        let mut emitted_full = 0usize;
-        for c in full_iter.by_ref() {
-            if push_cand(c) {
-                emitted_full += 1;
-                if emitted_full >= 16 {
-                    break;
-                }
-            }
-        }
-
-        // 3. Remaining A* sentences for diversity.
-        for path in nbest.iter().skip(emitted_nbest) {
-            push_cand(build_path_candidate(path));
-        }
-
-        // Remaining full-span exact homophones for deep paging past #16.
-        for c in full_iter {
+        for c in top_full {
             push_cand(c);
         }
 
