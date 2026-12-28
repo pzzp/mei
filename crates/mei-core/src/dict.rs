@@ -176,10 +176,20 @@ impl ZhDict {
         let node = &nodes[node_idx as usize];
         let base = node.children_off as usize;
         let children = &nodes[base..base + node.children_len as usize];
-        children
-            .binary_search_by_key(&syl.0, |c| c.syllable_id)
-            .ok()
-            .map(|rel| (base + rel) as u32)
+        if children.len() <= 12 {
+            let target = syl.0;
+            for (rel, c) in children.iter().enumerate() {
+                if c.syllable_id >= target {
+                    return (c.syllable_id == target).then_some((base + rel) as u32);
+                }
+            }
+            None
+        } else {
+            children
+                .binary_search_by_key(&syl.0, |c| c.syllable_id)
+                .ok()
+                .map(|rel| (base + rel) as u32)
+        }
     }
 
     /// Returns `(first_child_node_idx, count)` for all children whose `syllable_id`

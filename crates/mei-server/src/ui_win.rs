@@ -40,7 +40,7 @@ use windows::Win32::Graphics::DirectWrite::{
     DWRITE_FONT_WEIGHT_NORMAL, DWRITE_FONT_WEIGHT_SEMI_BOLD, DWRITE_MEASURING_MODE_NATURAL,
     DWRITE_PARAGRAPH_ALIGNMENT_CENTER, DWRITE_TEXT_ALIGNMENT_CENTER, DWRITE_TEXT_METRICS,
     DWRITE_WORD_WRAPPING_NO_WRAP, DWriteCreateFactory, IDWriteFactory, IDWriteFontCollection,
-    IDWriteTextFormat,
+    IDWriteTextFormat, IDWriteTextLayout,
 };
 use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_B8G8R8A8_UNORM;
 use windows::Win32::Graphics::Gdi::{
@@ -73,6 +73,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
     WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
 };
 use windows_core::{BOOL, PCWSTR};
+use windows_numerics::Vector2;
 
 const WM_MEI_UPDATE_UI: u32 = WM_APP + 1;
 const WM_MEI_MENU_CMD: u32 = WM_APP + 3;
@@ -463,16 +464,16 @@ struct CandidateLayoutItem {
     rect: D2D_RECT_F,
     num_u16: [u16; 1],
     num_rect: D2D_RECT_F,
-    text_u16: Vec<u16>,
-    text_rect: D2D_RECT_F,
+    text_origin: Vector2,
+    text_layout: Option<IDWriteTextLayout>,
     highlighted: bool,
 }
 
 struct PopupLayout {
     width_dip: f32,
     height_dip: f32,
-    page_u16: Vec<u16>,
-    page_rect: D2D_RECT_F,
+    page_origin: Vector2,
+    page_layout: Option<IDWriteTextLayout>,
     items: Vec<CandidateLayoutItem>,
 }
 
@@ -602,21 +603,31 @@ fn create_text_format(
     Ok(fmt)
 }
 
-fn measure_text(dwrite: &IDWriteFactory, fmt: &IDWriteTextFormat, utf16: &[u16]) -> (f32, f32) {
+fn create_measured_layout(
+    dwrite: &IDWriteFactory,
+    fmt: &IDWriteTextFormat,
+    utf16: &[u16],
+) -> (Option<IDWriteTextLayout>, f32, f32) {
     if utf16.is_empty() {
-        return (0.0, 0.0);
+        return (None, 0.0, 0.0);
     }
     let Ok(layout) = (unsafe { dwrite.CreateTextLayout(utf16, fmt, 4096.0, 512.0) }) else {
-        return (0.0, 0.0);
+        return (None, 0.0, 0.0);
     };
     let mut metrics = DWRITE_TEXT_METRICS::default();
     if unsafe { layout.GetMetrics(&mut metrics) }.is_err() {
-        return (0.0, 0.0);
+        return (None, 0.0, 0.0);
     }
     (
+        Some(layout),
         metrics.widthIncludingTrailingWhitespace.ceil(),
         metrics.height.ceil(),
     )
+}
+
+fn measure_text(dwrite: &IDWriteFactory, fmt: &IDWriteTextFormat, utf16: &[u16]) -> (f32, f32) {
+    let (_, w, h) = create_measured_layout(dwrite, fmt, utf16);
+    (w, h)
 }
 
 impl RenderState {
@@ -628,7 +639,8 @@ impl RenderState {
             let num_u16 = [u16::from(b'1') + i as u16];
             let (num_w, num_h) = self.digit_metrics[i];
             let text_u16: Vec<u16> = item.text.encode_utf16().collect();
-            let (text_w, text_h) = measure_text(&self.dwrite, &self.cand_fmt, &text_u16);
+            let (text_layout, text_w, text_h) =
+                create_measured_layout(&self.dwrite, &self.cand_fmt, &text_u16);
             let item_w = ITEM_PAD_X + num_w + NUM_TEXT_GAP + text_w + ITEM_PAD_X;
             let item_h = num_h.max(text_h) + ITEM_PAD_Y * 2.0;
             if i > 0 {
@@ -639,21 +651,21 @@ impl RenderState {
             measured_items.push((
                 num_u16,
                 num_w,
-                text_u16,
+                text_layout,
                 text_w,
                 item_w,
                 i == state.highlighted as usize,
             ));
         }
 
-        let page_u16: Vec<u16> = if state.page_count > 1 {
-            format!("{}/{}", state.page + 1, state.page_count)
+        let (page_layout, page_w, page_h) = if state.page_count > 1 {
+            let page_u16: Vec<u16> = format!("{}/{}", state.page + 1, state.page_count)
                 .encode_utf16()
-                .collect()
+                .collect();
+            create_measured_layout(&self.dwrite, &self.meta_fmt, &page_u16)
         } else {
-            Vec::new()
+            (None, 0.0, 0.0)
         };
-        let (page_w, page_h) = measure_text(&self.dwrite, &self.meta_fmt, &page_u16);
 
         let row_h = cand_row_h.max(page_h).max(24.0);
         let pager_extra = if page_w > 0.0 {
@@ -666,7 +678,7 @@ impl RenderState {
 
         let mut items = Vec::with_capacity(measured_items.len());
         let mut x = PAD_X;
-        for (num_u16, num_w, text_u16, text_w, item_w, highlighted) in measured_items {
+        for (num_u16, num_w, text_layout, text_w, item_w, highlighted) in measured_items {
             let rect = D2D_RECT_F {
                 left: x,
                 top: PAD_Y,
@@ -681,35 +693,42 @@ impl RenderState {
                 bottom: PAD_Y + row_h,
             };
             let text_left = num_left + num_w + NUM_TEXT_GAP;
-            let text_rect = D2D_RECT_F {
-                left: text_left,
-                top: PAD_Y,
-                right: text_left + text_w + 2.0,
-                bottom: PAD_Y + row_h,
-            };
+            if let Some(ref tl) = text_layout {
+                unsafe {
+                    let _ = tl.SetMaxWidth(text_w + 2.0);
+                    let _ = tl.SetMaxHeight(row_h);
+                }
+            }
             items.push(CandidateLayoutItem {
                 rect,
                 num_u16,
                 num_rect,
-                text_u16,
-                text_rect,
+                text_origin: Vector2 {
+                    X: text_left,
+                    Y: PAD_Y,
+                },
+                text_layout,
                 highlighted,
             });
             x += item_w + ITEM_GAP;
         }
 
-        let page_rect = D2D_RECT_F {
-            left: width_dip - PAD_X - page_w,
-            top: PAD_Y,
-            right: width_dip - PAD_X + 1.0,
-            bottom: PAD_Y + row_h,
+        if let Some(ref pl) = page_layout {
+            unsafe {
+                let _ = pl.SetMaxWidth(page_w + 1.0);
+                let _ = pl.SetMaxHeight(row_h);
+            }
+        }
+        let page_origin = Vector2 {
+            X: width_dip - PAD_X - page_w,
+            Y: PAD_Y,
         };
 
         PopupLayout {
             width_dip,
             height_dip,
-            page_u16,
-            page_rect,
+            page_origin,
+            page_layout,
             items,
         }
     }
@@ -812,24 +831,22 @@ impl RenderState {
                     D2D1_DRAW_TEXT_OPTIONS_NONE,
                     DWRITE_MEASURING_MODE_NATURAL,
                 );
-                target.DrawText(
-                    &item.text_u16,
-                    &self.cand_fmt,
-                    &item.text_rect,
-                    &res.text,
-                    D2D1_DRAW_TEXT_OPTIONS_ENABLE_COLOR_FONT,
-                    DWRITE_MEASURING_MODE_NATURAL,
-                );
+                if let Some(ref tl) = item.text_layout {
+                    target.DrawTextLayout(
+                        item.text_origin,
+                        tl,
+                        &res.text,
+                        D2D1_DRAW_TEXT_OPTIONS_ENABLE_COLOR_FONT,
+                    );
+                }
             }
 
-            if !layout.page_u16.is_empty() {
-                target.DrawText(
-                    &layout.page_u16,
-                    &self.meta_fmt,
-                    &layout.page_rect,
+            if let Some(ref pl) = layout.page_layout {
+                target.DrawTextLayout(
+                    layout.page_origin,
+                    pl,
                     &res.muted,
                     D2D1_DRAW_TEXT_OPTIONS_NONE,
-                    DWRITE_MEASURING_MODE_NATURAL,
                 );
             }
         }

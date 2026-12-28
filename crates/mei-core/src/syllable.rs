@@ -184,34 +184,76 @@ pub fn normalize_alias(s: &str) -> &str {
     }
 }
 
+/// Compile-time first-byte bucket offsets into `SYLLABLES` (`[a..=z]`),
+/// narrowing `lookup_exact` / `lookup_prefix_range` from 414 items to `<= 34` items in O(1).
+const FIRST_BYTE_BUCKETS: [u16; 27] = {
+    let mut buckets = [0u16; 27];
+    let mut i = 0usize;
+    let mut b = 0usize;
+    while b < 26 {
+        let target = b'a' + b as u8;
+        while i < SYLLABLE_COUNT && SYLLABLES[i].as_bytes()[0] < target {
+            i += 1;
+        }
+        buckets[b] = i as u16;
+        b += 1;
+    }
+    buckets[26] = SYLLABLE_COUNT as u16;
+    buckets
+};
+
 /// Exact lookup of a lowercase full-pinyin syllable (including common `u`/`v` aliases).
 #[inline]
 pub fn lookup_exact(s: &str) -> Option<SyllableId> {
     let norm = normalize_alias(s);
-    SYLLABLES
+    let b0 = *norm.as_bytes().first()?;
+    if !b0.is_ascii_lowercase() {
+        return None;
+    }
+    let idx = (b0 - b'a') as usize;
+    let lo = FIRST_BYTE_BUCKETS[idx] as usize;
+    let hi = FIRST_BYTE_BUCKETS[idx + 1] as usize;
+    if lo == hi {
+        return None;
+    }
+    SYLLABLES[lo..hi]
         .binary_search(&norm)
         .ok()
-        .map(|idx| SyllableId((idx + 1) as u16))
+        .map(|rel| SyllableId((lo + rel + 1) as u16))
 }
 
 /// Finds the contiguous `SyllableRange` of all canonical syllables starting with `prefix`.
 #[inline]
 pub fn lookup_prefix_range(prefix: &str) -> Option<SyllableRange> {
-    if prefix.is_empty() {
-        return None;
-    }
     let norm = normalize_alias(prefix);
-    let lo = SYLLABLES.partition_point(|&syl| syl < norm);
-    if lo >= SYLLABLES.len() || !SYLLABLES[lo].starts_with(norm) {
+    let b0 = *norm.as_bytes().first()?;
+    if !b0.is_ascii_lowercase() {
         return None;
     }
-    let mut hi = lo;
-    while hi + 1 < SYLLABLES.len() && SYLLABLES[hi + 1].starts_with(norm) {
-        hi += 1;
+    let idx = (b0 - b'a') as usize;
+    let b_lo = FIRST_BYTE_BUCKETS[idx] as usize;
+    let b_hi = FIRST_BYTE_BUCKETS[idx + 1] as usize;
+    if b_lo == b_hi {
+        return None;
+    }
+    if norm.len() == 1 {
+        return Some(SyllableRange {
+            lo: SyllableId((b_lo + 1) as u16),
+            hi: SyllableId(b_hi as u16),
+        });
+    }
+    let bucket = &SYLLABLES[b_lo..b_hi];
+    let rel_lo = bucket.partition_point(|&syl| syl < norm);
+    if rel_lo >= bucket.len() || !bucket[rel_lo].starts_with(norm) {
+        return None;
+    }
+    let mut rel_hi = rel_lo;
+    while rel_hi + 1 < bucket.len() && bucket[rel_hi + 1].starts_with(norm) {
+        rel_hi += 1;
     }
     Some(SyllableRange {
-        lo: SyllableId((lo + 1) as u16),
-        hi: SyllableId((hi + 1) as u16),
+        lo: SyllableId((b_lo + rel_lo + 1) as u16),
+        hi: SyllableId((b_lo + rel_hi + 1) as u16),
     })
 }
 

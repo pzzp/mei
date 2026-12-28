@@ -532,28 +532,43 @@ fn load_engine(
     ext_paths: &[PathBuf],
 ) -> Result<Engine, Box<dyn std::error::Error>> {
     let t0 = Instant::now();
-    let sys_zh = ZhDict::open(data_dir.join("zh_sys.meidict"))?;
+    let zh_path = data_dir.join("zh_sys.meidict");
     let en_path = data_dir.join("en_sys.meidict");
-    let en = if en_path.exists() {
-        Some(EnDict::open(&en_path)?)
-    } else {
-        None
-    };
     let lm_path = data_dir.join("zh_lm.meilm");
-    let lm = if lm_path.exists() {
-        Some(StaticLm::open(&lm_path)?)
-    } else {
-        None
-    };
-    let memory = match wal_path {
-        Some(p) => UserMemory::open(p, MemoryConfig::default())?,
-        None => UserMemory::in_memory(MemoryConfig::default()),
-    };
-
-    let mut engine = Engine::new(sys_zh, en, lm, memory, DecoderConfig::default());
     let sym_path = data_dir.join("symbols.meisym");
-    if sym_path.exists() {
-        engine.set_symbols(Some(SymbolTable::open(&sym_path)?));
+
+    let (sys_zh_res, en_res, lm_res, sym_res, mem_res) = std::thread::scope(|s| {
+        let h_zh = s.spawn(|| ZhDict::open(&zh_path));
+        let h_en = s.spawn(|| en_path.exists().then(|| EnDict::open(&en_path)).transpose());
+        let h_lm = s.spawn(|| lm_path.exists().then(|| StaticLm::open(&lm_path)).transpose());
+        let h_sym = s.spawn(|| {
+            sym_path
+                .exists()
+                .then(|| SymbolTable::open(&sym_path))
+                .transpose()
+        });
+        let mem_res = match wal_path {
+            Some(p) => UserMemory::open(p, MemoryConfig::default()),
+            None => Ok(UserMemory::in_memory(MemoryConfig::default())),
+        };
+        (
+            h_zh.join().expect("zh dict loader panicked"),
+            h_en.join().expect("en dict loader panicked"),
+            h_lm.join().expect("lm loader panicked"),
+            h_sym.join().expect("symbols loader panicked"),
+            mem_res,
+        )
+    });
+
+    let mut engine = Engine::new(
+        sys_zh_res?,
+        en_res?,
+        lm_res?,
+        mem_res?,
+        DecoderConfig::default(),
+    );
+    if let Some(sym) = sym_res? {
+        engine.set_symbols(Some(sym));
     }
     let mut seen_ext: HashSet<PathBuf> = HashSet::with_capacity(ext_paths.len());
     for p in ext_paths {

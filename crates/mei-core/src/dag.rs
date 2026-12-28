@@ -62,12 +62,28 @@ pub struct SyllableDag {
 
 impl SyllableDag {
     pub fn build(input: &str, cfg: &DagConfig) -> Self {
+        let mut dag = Self {
+            len: 0,
+            edges_from: Vec::new(),
+        };
+        dag.rebuild(input, cfg);
+        dag
+    }
+
+    /// Rebuilds the DAG in place, reusing existing `Vec` allocations across keystrokes.
+    pub fn rebuild(&mut self, input: &str, cfg: &DagConfig) {
         let len = input.floor_char_boundary(MAX_INPUT_LEN);
         let bytes = &input.as_bytes()[..len];
-        let mut edges_from: Vec<Vec<SyllableEdge>> = vec![Vec::new(); len + 1];
+        self.len = len;
+        if self.edges_from.len() < len + 1 {
+            self.edges_from.resize_with(len + 1, Vec::new);
+        }
+        for slot in &mut self.edges_from[..=len] {
+            slot.clear();
+        }
         // Marks the final `'g'` offset of any exact `-ng` syllable so Step 3 never
         // slices that coda `'g'` into a bogus jianpin (e.g. `cangmang` -> `can+g`).
-        let mut ng_coda_positions = vec![false; len];
+        let mut ng_coda_positions = [false; MAX_INPUT_LEN];
 
         for start in 0..len {
             let b0 = bytes[start];
@@ -82,7 +98,7 @@ impl SyllableDag {
                 run_end += 1;
             }
             let max_span = run_end - start;
-            let out = &mut edges_from[start];
+            let out = &mut self.edges_from[start];
 
             // 1. Exact full-pinyin syllables (lengths 1..=6) + Fuzzy equivalents.
             let mut exact_flags = [false; 8];
@@ -247,8 +263,6 @@ impl SyllableDag {
                 }
             }
         }
-
-        Self { len, edges_from }
     }
 }
 

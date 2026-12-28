@@ -192,6 +192,7 @@ pub fn serve_forever(
         let stop = Arc::clone(&shutdown);
         let _ = std::thread::Builder::new()
             .name("mei-pipe-client".into())
+            .stack_size(256 * 1024)
             .spawn(move || handle_client(pipe, disp, ui_clone, stop));
     }
 }
@@ -227,6 +228,9 @@ fn handle_client(
         if let Response::SessionCreated { session_id, .. } = resp {
             owned_sessions.push(session_id);
         }
+        // Reply to the host TSF client before waking the Direct2D UI thread so
+        // inline preedit / committed text lands with minimal critical-path latency.
+        let write_ok = mei_ipc::write_response(&mut pipe, &resp).is_ok();
         if let Some(state) = ui_state {
             ui.post_state(state);
         }
@@ -240,7 +244,7 @@ fn handle_client(
                 ui.post_open_menu(x, y);
             }
         }
-        if mei_ipc::write_response(&mut pipe, &resp).is_err() {
+        if !write_ok {
             break;
         }
     }

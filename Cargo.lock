@@ -407,6 +407,7 @@ dependencies = [
  "mei-ipc",
  "windows",
  "windows-core",
+ "windows-numerics",
 ]
 
 [[package]]

@@ -8,6 +8,7 @@ use crate::lm::StaticLm;
 use crate::memory::{Lang, LearnedSegment, MemoryEvalCache, UserMemory};
 use crate::syllable::{pack_initial_bytes, SyllableId};
 use crate::symbols::SymbolTable;
+use std::cell::RefCell;
 use std::cmp::Ordering;
 use std::collections::{BinaryHeap, HashMap, HashSet};
 use std::hash::{BuildHasherDefault, Hasher};
@@ -38,6 +39,11 @@ impl Hasher for FastHasher {
     }
 
     #[inline]
+    fn write_u32(&mut self, i: u32) {
+        self.0 = self.0.wrapping_mul(0x517c_c1b7_2722_0a95) ^ (i as u64);
+    }
+
+    #[inline]
     fn write_u16(&mut self, i: u16) {
         self.0 = self.0.wrapping_mul(0x517c_c1b7_2722_0a95) ^ (i as u64);
     }
@@ -50,6 +56,51 @@ impl Hasher for FastHasher {
 
 type FastHashMap<K, V> = HashMap<K, V, BuildHasherDefault<FastHasher>>;
 type FastHashSet<K> = HashSet<K, BuildHasherDefault<FastHasher>>;
+type DedupMap = FastHashMap<(u16, u16, u8, u64), (usize, bool)>;
+
+/// Reusable per-thread scratch storage eliminating steady-state `Vec`/`HashMap`
+/// heap churn across keystrokes while keeping `decode()` 100% stateless and safe.
+struct DecodeWorkspace {
+    dag: SyllableDag,
+    dedup: DedupMap,
+    syl_stack: Vec<SyllableId>,
+    prune_order: Vec<(u32, usize)>,
+    prune_keep: Vec<bool>,
+    edges_by_start: Vec<Vec<usize>>,
+    layers: Vec<Vec<DpState>>,
+    arc_arena: Vec<(IncomingArc, u32)>,
+    state_index: FastHashMap<(u64, u32, u32), u32>,
+    cur_states: Vec<LayerStateSnap>,
+    heap: BinaryHeap<AStarNode>,
+    astar_arena: Vec<(u32, u32)>,
+    sorted_arcs: Vec<IncomingArc>,
+    suffix_h: Vec<f32>,
+}
+
+impl Default for DecodeWorkspace {
+    fn default() -> Self {
+        Self {
+            dag: SyllableDag::build("", &DagConfig::default()),
+            dedup: FastHashMap::default(),
+            syl_stack: Vec::with_capacity(8),
+            prune_order: Vec::new(),
+            prune_keep: Vec::new(),
+            edges_by_start: Vec::new(),
+            layers: Vec::new(),
+            arc_arena: Vec::new(),
+            state_index: FastHashMap::default(),
+            cur_states: Vec::new(),
+            heap: BinaryHeap::new(),
+            astar_arena: Vec::new(),
+            sorted_arcs: Vec::new(),
+            suffix_h: Vec::new(),
+        }
+    }
+}
+
+thread_local! {
+    static DECODE_WS: RefCell<DecodeWorkspace> = RefCell::new(DecodeWorkspace::default());
+}
 
 /// Stack-inlined syllable list (max 8 syllables, matching `walk_zh_dict` depth cap)
 /// eliminating per-edge `Vec<SyllableId>` heap allocations during lattice construction.
@@ -266,25 +317,14 @@ pub fn decode(
     }
 
     let mem_cache = memory.eval_cache();
-    let dag = SyllableDag::build(eff_input, &cfg.dag);
-    let edges = build_word_lattice(eff_input, &dag, lex, memory, &mem_cache, cfg);
-    let lattice_edges = edges.len();
-
-    let (nbest_paths, suffix_h) =
-        solve_nbest(eff_input, prev_context, &edges, lex, memory, &mem_cache, cfg);
-    let (mut candidates, top_trace) = mix_candidates(
-        raw_input,
-        eff_input,
-        &dag,
-        prev_context,
-        &edges,
-        &nbest_paths,
-        &suffix_h,
-        lex,
-        memory,
-        &mem_cache,
-        cfg,
-    );
+    let (mut candidates, lattice_edges, top_trace) = DECODE_WS.with(|cell| {
+        if let Ok(mut ws) = cell.try_borrow_mut() {
+            decode_with_workspace(raw_input, eff_input, prev_context, lex, memory, &mem_cache, cfg, &mut ws)
+        } else {
+            let mut ws = DecodeWorkspace::default();
+            decode_with_workspace(raw_input, eff_input, prev_context, lex, memory, &mem_cache, cfg, &mut ws)
+        }
+    });
 
     if eff_input.len() < raw_len {
         for c in &mut candidates {
@@ -300,6 +340,50 @@ pub fn decode(
         lattice_edges,
         top_trace,
     }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn decode_with_workspace(
+    raw_input: &str,
+    eff_input: &str,
+    prev_context: Option<(&str, Lang)>,
+    lex: &Lexicon<'_>,
+    memory: &UserMemory,
+    mem_cache: &MemoryEvalCache,
+    cfg: &DecoderConfig,
+    ws: &mut DecodeWorkspace,
+) -> (Vec<Candidate>, usize, Vec<TraceStep>) {
+    ws.dag.rebuild(eff_input, &cfg.dag);
+    let edges = build_word_lattice(
+        eff_input,
+        &ws.dag,
+        lex,
+        memory,
+        mem_cache,
+        cfg,
+        &mut ws.dedup,
+        &mut ws.syl_stack,
+        &mut ws.prune_order,
+        &mut ws.prune_keep,
+    );
+    let lattice_edges = edges.len();
+
+    let nbest_paths = solve_nbest(eff_input, prev_context, &edges, lex, memory, mem_cache, cfg, ws);
+    let (candidates, top_trace) = mix_candidates(
+        raw_input,
+        eff_input,
+        &ws.dag,
+        prev_context,
+        &edges,
+        &nbest_paths,
+        &ws.suffix_h,
+        lex,
+        memory,
+        mem_cache,
+        &mut ws.dedup,
+        cfg,
+    );
+    (candidates, lattice_edges, top_trace)
 }
 
 /// Applies the authoritative tombstone rule: multi-char words are hidden;
@@ -320,17 +404,21 @@ fn apply_tombstone(text: &str, text_hash: u64, memory: &UserMemory) -> Option<(u
     Some((char_count.min(255) as u8, tomb_penalty))
 }
 
-struct LatticeBuilder<'a> {
+struct LatticeBuilder<'a, 'd> {
     edges: Vec<WordEdge<'a>>,
     /// Maps `(start, end, lang, text_hash)` -> `(edge_index, has_static_dict_source)`.
-    dedup: FastHashMap<(u16, u16, u8, u64), (usize, bool)>,
+    dedup: &'d mut DedupMap,
 }
 
-impl<'a> LatticeBuilder<'a> {
-    fn with_capacity(cap: usize) -> Self {
+impl<'a, 'd> LatticeBuilder<'a, 'd> {
+    fn with_dedup(cap: usize, dedup: &'d mut DedupMap) -> Self {
+        dedup.clear();
+        if dedup.capacity() < cap {
+            dedup.reserve(cap - dedup.len());
+        }
         Self {
             edges: Vec::with_capacity(cap),
-            dedup: FastHashMap::with_capacity_and_hasher(cap, Default::default()),
+            dedup,
         }
     }
 
@@ -460,6 +548,7 @@ fn finalize_edges(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn build_word_lattice<'a>(
     input: &'a str,
     dag: &SyllableDag,
@@ -467,15 +556,19 @@ fn build_word_lattice<'a>(
     memory: &'a UserMemory,
     mem_cache: &MemoryEvalCache,
     cfg: &DecoderConfig,
+    dedup: &mut DedupMap,
+    syl_stack: &mut Vec<SyllableId>,
+    prune_order: &mut Vec<(u32, usize)>,
+    prune_keep: &mut Vec<bool>,
 ) -> Vec<WordEdge<'a>> {
     let len = input.len();
-    let mut lattice = LatticeBuilder::with_capacity(len * 12);
+    let mut lattice = LatticeBuilder::with_dedup(len * 12, dedup);
 
-    collect_zh_edges(input.as_bytes(), dag, lex, memory, cfg, &mut lattice);
+    collect_zh_edges(input.as_bytes(), dag, lex, memory, cfg, syl_stack, &mut lattice);
     collect_en_edges(input, lex, memory, cfg, &mut lattice);
 
     finalize_edges(&mut lattice.edges, lex.lm, memory, mem_cache, cfg);
-    prune_lattice_edges(lattice.edges, len)
+    prune_lattice_edges(lattice.edges, len, prune_order, prune_keep)
 }
 
 /// Collects Chinese `WordEdge`s from `sys_zh`, `ext_zhs`, jianpin shortcuts, and `UserMemory`.
@@ -485,11 +578,12 @@ fn collect_zh_edges<'a>(
     lex: &Lexicon<'a>,
     memory: &'a UserMemory,
     cfg: &DecoderConfig,
-    lattice: &mut LatticeBuilder<'a>,
+    syl_stack: &mut Vec<SyllableId>,
+    lattice: &mut LatticeBuilder<'a, '_>,
 ) {
     let len = bytes.len();
     let has_user_zh = memory.has_zh_words();
-    let mut syl_stack: Vec<SyllableId> = Vec::with_capacity(8);
+    syl_stack.clear();
     let mut emit_zh = |start: usize,
                        end: usize,
                        word: &'a str,
@@ -537,7 +631,7 @@ fn collect_zh_edges<'a>(
             lex.sys_zh.root(),
             0.0,
             true,
-            &mut syl_stack,
+            syl_stack,
             cfg.node_posting_limit,
             &mut emit_zh,
         );
@@ -552,7 +646,7 @@ fn collect_zh_edges<'a>(
                 ext.root(),
                 0.0,
                 true,
-                &mut syl_stack,
+                syl_stack,
                 cfg.node_posting_limit.min(6),
                 &mut emit_zh,
             );
@@ -561,7 +655,7 @@ fn collect_zh_edges<'a>(
         collect_jianpin_shortcuts(bytes, start, lex, memory, cfg, &mut emit_zh);
 
         if has_user_zh {
-            walk_user_zh_exact(bytes, dag, start, start, 0.0, &mut syl_stack, memory, &mut emit_zh);
+            walk_user_zh_exact(bytes, dag, start, start, 0.0, syl_stack, memory, &mut emit_zh);
         }
     }
 }
@@ -587,7 +681,7 @@ fn collect_en_edges<'a>(
     lex: &Lexicon<'a>,
     memory: &'a UserMemory,
     cfg: &DecoderConfig,
-    lattice: &mut LatticeBuilder<'a>,
+    lattice: &mut LatticeBuilder<'a, '_>,
 ) {
     let bytes = input.as_bytes();
     let len = bytes.len();
@@ -927,9 +1021,15 @@ fn collect_en_edges<'a>(
 
 /// Prunes redundant low-scoring edges per `(start, end, lang)` span using the precomputed
 /// `WordEdge::unigram_score` in a single flat sort (zero per-span `HashMap`/`Vec` churn).
-fn prune_lattice_edges<'a>(edges: Vec<WordEdge<'a>>, len: usize) -> Vec<WordEdge<'a>> {
+fn prune_lattice_edges<'a>(
+    edges: Vec<WordEdge<'a>>,
+    len: usize,
+    order: &mut Vec<(u32, usize)>,
+    keep: &mut Vec<bool>,
+) -> Vec<WordEdge<'a>> {
     let n = edges.len();
-    let mut order: Vec<(u32, usize)> = Vec::with_capacity(n);
+    order.clear();
+    order.reserve(n.saturating_sub(order.capacity()));
     for (idx, e) in edges.iter().enumerate() {
         let span_key = ((e.start as u32) << 16) | ((e.end as u32) << 2) | (e.lang as u32);
         order.push((span_key, idx));
@@ -940,7 +1040,8 @@ fn prune_lattice_edges<'a>(edges: Vec<WordEdge<'a>>, len: usize) -> Vec<WordEdge
             .then_with(|| ia.cmp(&ib))
     });
 
-    let mut keep = vec![false; n];
+    keep.clear();
+    keep.resize(n, false);
     let mut i = 0usize;
     while i < n {
         let span_key = order[i].0;
@@ -963,7 +1064,7 @@ fn prune_lattice_edges<'a>(edges: Vec<WordEdge<'a>>, len: usize) -> Vec<WordEdge
     }
 
     let mut kept_edges = Vec::with_capacity(n);
-    for (e, k) in edges.into_iter().zip(keep) {
+    for (e, &k) in edges.into_iter().zip(keep.iter()) {
         if k {
             kept_edges.push(e);
         }
@@ -1681,6 +1782,7 @@ fn eval_step_scores(
     )
 }
 
+#[allow(clippy::too_many_arguments)]
 fn solve_nbest(
     input: &str,
     prev_context: Option<(&str, Lang)>,
@@ -1689,20 +1791,31 @@ fn solve_nbest(
     memory: &UserMemory,
     mem_cache: &MemoryEvalCache,
     cfg: &DecoderConfig,
-) -> (Vec<DecodedPath>, Vec<f32>) {
+    ws: &mut DecodeWorkspace,
+) -> Vec<DecodedPath> {
     let bytes = input.as_bytes();
     let len = bytes.len();
 
-    let mut edges_by_start: Vec<Vec<usize>> = vec![Vec::new(); len + 1];
+    if ws.edges_by_start.len() < len + 1 {
+        ws.edges_by_start.resize_with(len + 1, Vec::new);
+    }
+    for slot in &mut ws.edges_by_start[..=len] {
+        slot.clear();
+    }
     for (idx, e) in edges.iter().enumerate() {
         if e.start <= len {
-            edges_by_start[e.start].push(idx);
+            ws.edges_by_start[e.start].push(idx);
         }
     }
 
-    let mut layers: Vec<Vec<DpState>> = vec![Vec::new(); len + 1];
+    if ws.layers.len() < len + 1 {
+        ws.layers.resize_with(len + 1, Vec::new);
+    }
+    for slot in &mut ws.layers[..=len] {
+        slot.clear();
+    }
     let init_ctx = PrevContext::from_opt(prev_context, lex.lm);
-    layers[0].push(DpState {
+    ws.layers[0].push(DpState {
         word_hash: init_ctx.word_hash,
         lm_id: init_ctx.lm_id,
         bg_id: None,
@@ -1718,10 +1831,13 @@ fn solve_nbest(
     // Flat arena storing all incoming arcs as per-state intrusive linked lists (zero
     // per-DpState Vec allocations), paired with an O(1) `(word_hash, bg_id, end+flags)`
     // lookup table (safe because `layers[e.end]` is append-only until outer loop reaches `e.end`).
-    let mut arc_arena: Vec<(IncomingArc, u32)> = Vec::with_capacity(edges.len() * 4);
-    let mut state_index: FastHashMap<(u64, u32, u32), u32> =
-        FastHashMap::with_capacity_and_hasher(len * 24, Default::default());
-    let mut cur_states: Vec<LayerStateSnap> = Vec::with_capacity(cfg.beam_width);
+    ws.arc_arena.clear();
+    ws.state_index.clear();
+    let edges_by_start = &ws.edges_by_start;
+    let layers = &mut ws.layers;
+    let arc_arena = &mut ws.arc_arena;
+    let state_index = &mut ws.state_index;
+    let cur_states = &mut ws.cur_states;
 
     for pos in 0..len {
         if layers[pos].is_empty() {
@@ -1820,14 +1936,16 @@ fn solve_nbest(
         .find(|&p| p > 0 && !layers[p].is_empty())
         .unwrap_or(0);
     if target_pos == 0 {
-        return (Vec::new(), Vec::new());
+        ws.suffix_h.clear();
+        return Vec::new();
     }
     if layers[target_pos].len() > cfg.beam_width {
         layers[target_pos].sort_unstable_by(|a, b| b.best_g.total_cmp(&a.best_g));
         layers[target_pos].truncate(cfg.beam_width);
     }
 
-    let mut heap = BinaryHeap::new();
+    let heap = &mut ws.heap;
+    heap.clear();
     for (s_idx, state) in layers[target_pos].iter().enumerate() {
         heap.push(AStarNode {
             f_score: state.best_g,
@@ -1840,8 +1958,10 @@ fn solve_nbest(
 
     // Flat arenas: `arena` stores `(edge_idx, parent_arena_idx)` for A* paths;
     // `sorted_arcs` lazily stores top-6 sorted incoming arcs for visited DP states.
-    let mut arena: Vec<(u32, u32)> = Vec::with_capacity(64);
-    let mut sorted_arcs: Vec<IncomingArc> = Vec::with_capacity(64);
+    let arena = &mut ws.astar_arena;
+    let sorted_arcs = &mut ws.sorted_arcs;
+    arena.clear();
+    sorted_arcs.clear();
     let mut paths: Vec<DecodedPath> = Vec::new();
     let mut seen_texts: FastHashSet<String> = FastHashSet::default();
     let mut expansions = 0usize;
@@ -1919,7 +2039,9 @@ fn solve_nbest(
 
     // Compute unigram-level backward suffix best scores `suffix_h[pos]` to `target_pos`
     // reusing `edges_by_start` and the precomputed `WordEdge::unigram_score`.
-    let mut suffix_h = vec![f32::NEG_INFINITY; target_pos + 1];
+    let suffix_h = &mut ws.suffix_h;
+    suffix_h.clear();
+    suffix_h.resize(target_pos + 1, f32::NEG_INFINITY);
     suffix_h[target_pos] = 0.0;
     for pos in (0..target_pos).rev() {
         if bytes[pos] == b'\'' {
@@ -1942,7 +2064,7 @@ fn solve_nbest(
         suffix_h[pos] = best;
     }
 
-    (paths, suffix_h)
+    paths
 }
 
 #[inline]
@@ -2075,6 +2197,7 @@ fn collect_exact_full_segmentations(
 /// Collects supplemental exact-match Chinese `WordEdge`s for `syllables` covering
 /// `[start..end]` across `sys_zh`, `ext_zhs`, and `UserMemory` using the exact same
 /// tombstone and dedup rules as `build_word_lattice`, ready for `eval_step_scores`.
+#[allow(clippy::too_many_arguments)]
 fn collect_exact_zh_edges<'a>(
     start: usize,
     end: usize,
@@ -2082,10 +2205,11 @@ fn collect_exact_zh_edges<'a>(
     lex: &Lexicon<'a>,
     memory: &'a UserMemory,
     mem_cache: &MemoryEvalCache,
+    dedup: &mut DedupMap,
     cfg: &DecoderConfig,
 ) -> Vec<WordEdge<'a>> {
     let has_user_zh = memory.has_zh_words();
-    let mut builder = LatticeBuilder::with_capacity(16);
+    let mut builder = LatticeBuilder::with_dedup(16, dedup);
     let mut emit = |word: &'a str,
                     static_ln: f32,
                     precomputed_count: Option<f32>,
@@ -2158,6 +2282,7 @@ fn mix_candidates<'a>(
     lex: &Lexicon<'a>,
     memory: &'a UserMemory,
     mem_cache: &MemoryEvalCache,
+    dedup: &mut DedupMap,
     cfg: &DecoderConfig,
 ) -> (Vec<Candidate>, Vec<TraceStep>) {
     let eff_len = eff_input.len();
@@ -2304,7 +2429,7 @@ fn mix_candidates<'a>(
         }
 
         for syls in collect_exact_full_segmentations(eff_input.as_bytes(), dag, 4) {
-            for e in collect_exact_zh_edges(0, eff_len, &syls, lex, memory, mem_cache, cfg) {
+            for e in collect_exact_zh_edges(0, eff_len, &syls, lex, memory, mem_cache, dedup, cfg) {
                 let score = score_single_edge(&e);
                 best_exact_full_score = best_exact_full_score.max(score);
                 let cand = candidate_from_edge(&e, true, score);
@@ -2362,7 +2487,7 @@ fn mix_candidates<'a>(
                 if span < eff_len && span <= target_pos && suffix_h[span].is_finite() {
                     let tail = suffix_h[span];
                     let syls = [first_edge.range.lo];
-                    for e in collect_exact_zh_edges(0, span, &syls, lex, memory, mem_cache, cfg) {
+                    for e in collect_exact_zh_edges(0, span, &syls, lex, memory, mem_cache, dedup, cfg) {
                         let score = score_single_edge(&e);
                         prefixes.push((score + tail, candidate_from_edge(&e, false, score)));
                     }
@@ -2831,7 +2956,8 @@ mod tests {
             false,
         );
 
-        let mut builder = LatticeBuilder::with_capacity(8);
+        let mut dedup = DedupMap::default();
+        let mut builder = LatticeBuilder::with_dedup(8, &mut dedup);
         // Simulate sys_zh jianpin shortcut (`from_user_dict = false`, `lm_calibrated = true`,
         // `user_unigram_count = 0.0`, `syllables = []`) followed by `memory.lookup_zh_initials`
         // (`from_user_dict = true`, placeholder `-14.5`, `count = 1.0`, `syllables = [shui, shan]`).
@@ -2847,7 +2973,8 @@ mod tests {
         assert_eq!(merged.syllables.as_slice(), syls.as_slice());
 
         // Reverse insertion order produces the exact same merged static source.
-        let mut rev = LatticeBuilder::with_capacity(8);
+        let mut rev_dedup = DedupMap::default();
+        let mut rev = LatticeBuilder::with_dedup(8, &mut rev_dedup);
         rev.insert(0, 2, "水杉", Lang::Zh, &syls, -14.5, -2.5, 1.0, false, false, true, false, &mem);
         rev.insert(0, 2, "水杉", Lang::Zh, &[], -9.5, -2.8, 0.0, false, false, false, true, &mem);
         let merged_rev = &rev.edges[0];
@@ -2886,6 +3013,7 @@ mod tests {
         let dag = SyllableDag::build("shishi", &cfg.dag);
         let empty_mem = UserMemory::in_memory(MemoryConfig::default());
         let empty_cache = empty_mem.eval_cache();
+        let mut ws = DecodeWorkspace::default();
         let kept = build_word_lattice(
             "shishi",
             &dag,
@@ -2893,6 +3021,10 @@ mod tests {
             &empty_mem,
             &empty_cache,
             &cfg,
+            &mut ws.dedup,
+            &mut ws.syl_stack,
+            &mut ws.prune_order,
+            &mut ws.prune_keep,
         );
         assert!(
             kept.iter().any(|e| e.text == "史诗"),
