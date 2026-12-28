@@ -13,7 +13,8 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use mei_ipc::{
-    CandidatePageWire, CaretRect, InputModeWire, KeyModifiers, KeyResponse, Request, Response,
+    CandidatePageWire, CaretRect, InputModeWire, KeyModifiers, KeyResponse, MenuStateWire,
+    Request, Response,
 };
 use windows::Win32::Foundation::{
     CloseHandle, GENERIC_READ, GENERIC_WRITE, HANDLE, HLOCAL, LocalFree,
@@ -128,6 +129,35 @@ impl IpcClient {
         } else {
             false
         }
+    }
+
+    pub fn get_menu_state(&mut self) -> Option<MenuStateWire> {
+        match self.roundtrip(|session_id| Request::GetMenuState { session_id }) {
+            Some(Response::MenuState(st)) => {
+                self.last_input_mode = st.input_mode;
+                Some(st)
+            }
+            _ => None,
+        }
+    }
+
+    pub fn execute_menu_command(&mut self, cmd: u32) -> bool {
+        let ok = self
+            .roundtrip(|session_id| Request::ExecuteMenuCommand { session_id, cmd })
+            .is_some();
+        if ok {
+            match cmd {
+                mei_ipc::menu_cmd::MODE_ZH => self.last_input_mode = InputModeWire::Zh,
+                mei_ipc::menu_cmd::MODE_EN => self.last_input_mode = InputModeWire::En,
+                _ => {}
+            }
+        }
+        ok
+    }
+
+    pub fn open_menu(&mut self, x: i32, y: i32) -> bool {
+        self.roundtrip(|session_id| Request::OpenMenu { session_id, x, y })
+            .is_some()
     }
 
     pub fn update_caret_rect(&mut self, rect: CaretRect) {

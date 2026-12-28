@@ -185,6 +185,15 @@ pub fn register_server() -> Result<()> {
         // (0 for standard visible profile); passing `TF_IPP_CAPS_*` causes `E_INVALIDARG`.
         // Immersive, systray, UIElement, and display-attribute capabilities are registered
         // below via `ITfCategoryMgr::RegisterCategory`.
+        // Unregister any prior profile first so Windows 11 refreshes the cached profile icon.
+        let _ = unsafe {
+            profile_mgr.UnregisterProfile(
+                &CLSID_MEI_TEXT_SERVICE,
+                LANGID_ZH_CN,
+                &GUID_MEI_PROFILE_ZH_CN,
+                0,
+            )
+        };
         unsafe {
             profile_mgr.RegisterProfile(
                 &CLSID_MEI_TEXT_SERVICE,

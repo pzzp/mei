@@ -212,6 +212,11 @@ fn handle_client(
             Request::DestroySession { session_id } => Some(session_id),
             _ => None,
         };
+        let menu_action = match req {
+            Request::ExecuteMenuCommand { cmd, .. } => Some((Some(cmd), None)),
+            Request::OpenMenu { x, y, .. } => Some((None, Some((x, y)))),
+            _ => None,
+        };
         let (resp, ui_state) = {
             let mut d = dispatcher.lock().unwrap_or_else(|e| e.into_inner());
             d.handle(req)
@@ -224,6 +229,16 @@ fn handle_client(
         }
         if let Some(state) = ui_state {
             ui.post_state(state);
+        }
+        if matches!(resp, Response::Ack)
+            && let Some((cmd_opt, open_opt)) = menu_action
+        {
+            if let Some(cmd) = cmd_opt {
+                ui.post_menu_command(cmd);
+            }
+            if let Some((x, y)) = open_opt {
+                ui.post_open_menu(x, y);
+            }
         }
         if mei_ipc::write_response(&mut pipe, &resp).is_err() {
             break;

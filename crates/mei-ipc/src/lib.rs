@@ -13,6 +13,50 @@ pub const MAX_CANDIDATES_PER_PAGE: usize = 9;
 /// candidate selection click, so `mei-tsf` treats it identically to a normal digit key.
 pub const SYNTHETIC_CLICK_EXTRA_INFO: usize = 0x4D45_4931; // "MEI1"
 
+/// Shared command IDs for the Windows taskbar `中`/`英` right-click menu.
+pub mod menu_cmd {
+    pub const MODE_ZH: u32 = 1998;
+    pub const MODE_EN: u32 = 1999;
+    pub const OPEN_EMOJI: u32 = 2000;
+    pub const PAGE_COMMA_PERIOD: u32 = 2001;
+    pub const PAGE_MINUS_EQUAL: u32 = 2002;
+    pub const PAGE_BOTH: u32 = 2003;
+    pub const SIZE_5: u32 = 2011;
+    pub const SIZE_7: u32 = 2012;
+    pub const SIZE_9: u32 = 2013;
+    pub const FUZZY_NONE: u32 = 2021;
+    pub const FUZZY_COMMON: u32 = 2022;
+    pub const FUZZY_ALL: u32 = 2023;
+    pub const FULL_PUNCT: u32 = 2032;
+    pub const OPEN_CONFIG_DIR: u32 = 2041;
+    pub const EXIT: u32 = 2099;
+}
+
+/// Snapshot of live settings used to populate checkmarks in the taskbar `中`/`英` right-click menu.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct MenuStateWire {
+    pub input_mode: InputModeWire,
+    /// `0` = `,/.`, `1` = `-/=`, `2` = both.
+    pub page_keys: u8,
+    /// Candidates per page (`5..=9`).
+    pub page_size: u8,
+    /// `0` = none, `1` = common, `2` = all.
+    pub fuzzy: u8,
+    pub full_width_punct: bool,
+}
+
+impl Default for MenuStateWire {
+    fn default() -> Self {
+        Self {
+            input_mode: InputModeWire::Zh,
+            page_keys: 0,
+            page_size: 7,
+            fuzzy: 0,
+            full_width_punct: true,
+        }
+    }
+}
+
 /// Canonical per-user Windows Named Pipe path shared by server and TSF client.
 pub fn pipe_name_for_sid(sid: &str) -> String {
     format!(r"\\.\pipe\mei-ime-{sid}")
@@ -167,6 +211,21 @@ pub enum Request {
     GetCandidates {
         session_id: u64,
     },
+    /// Fetches live input mode & config state for populating the taskbar LangBar right-click menu.
+    GetMenuState {
+        session_id: u64,
+    },
+    /// Executes a `menu_cmd::*` command selected from the taskbar LangBar right-click menu.
+    ExecuteMenuCommand {
+        session_id: u64,
+        cmd: u32,
+    },
+    /// Opens the server-side popup menu at screen coordinates `(x, y)` (fallback for `TF_LBI_CLK_RIGHT`).
+    OpenMenu {
+        session_id: u64,
+        x: i32,
+        y: i32,
+    },
 }
 
 /// Compact active candidate page returned to TSF UI-less clients (`ITfCandidateListUIElement`).
@@ -189,6 +248,7 @@ pub enum Response {
     Ack,
     Error(String),
     Candidates(CandidatePageWire),
+    MenuState(MenuStateWire),
 }
 
 /// Single candidate entry displayed in the server-side floating candidate bar.
@@ -527,6 +587,24 @@ pub fn encode_request(req: &Request) -> io::Result<Vec<u8>> {
             e.u64(*session_id);
             e.finish()
         }
+        Request::GetMenuState { session_id } => {
+            let mut e = Encoder::new(12);
+            e.u64(*session_id);
+            e.finish()
+        }
+        Request::ExecuteMenuCommand { session_id, cmd } => {
+            let mut e = Encoder::new(13);
+            e.u64(*session_id);
+            e.u32(*cmd);
+            e.finish()
+        }
+        Request::OpenMenu { session_id, x, y } => {
+            let mut e = Encoder::new(14);
+            e.u64(*session_id);
+            e.i32(*x);
+            e.i32(*y);
+            e.finish()
+        }
     }
 }
 
@@ -596,6 +674,18 @@ pub fn decode_request(buf: &[u8]) -> io::Result<Request> {
         11 => Request::GetCandidates {
             session_id: d.u64()?,
         },
+        12 => Request::GetMenuState {
+            session_id: d.u64()?,
+        },
+        13 => Request::ExecuteMenuCommand {
+            session_id: d.u64()?,
+            cmd: d.u32()?,
+        },
+        14 => Request::OpenMenu {
+            session_id: d.u64()?,
+            x: d.i32()?,
+            y: d.i32()?,
+        },
         _ => return Err(invalid_data("unknown Request tag")),
     };
     d.expect_eof()?;
@@ -654,6 +744,15 @@ pub fn encode_response(resp: &Response) -> io::Result<Vec<u8>> {
             for item in &c.items {
                 e.str(item)?;
             }
+            e.finish()
+        }
+        Response::MenuState(m) => {
+            let mut e = Encoder::new(6);
+            e.u8(m.input_mode as u8);
+            e.u8(m.page_keys);
+            e.u8(m.page_size);
+            e.u8(m.fuzzy);
+            e.bool(m.full_width_punct);
             e.finish()
         }
     }
@@ -717,6 +816,13 @@ pub fn decode_response(buf: &[u8]) -> io::Result<Response> {
                 items,
             })
         }
+        6 => Response::MenuState(MenuStateWire {
+            input_mode: InputModeWire::from_u8(d.u8()?)?,
+            page_keys: d.u8()?,
+            page_size: d.u8()?,
+            fuzzy: d.u8()?,
+            full_width_punct: d.bool()?,
+        }),
         _ => return Err(invalid_data("unknown Response tag")),
     };
     d.expect_eof()?;
@@ -781,6 +887,16 @@ mod tests {
                 ui_less: true,
             },
             Request::GetCandidates { session_id: 7 },
+            Request::GetMenuState { session_id: 7 },
+            Request::ExecuteMenuCommand {
+                session_id: 7,
+                cmd: menu_cmd::OPEN_EMOJI,
+            },
+            Request::OpenMenu {
+                session_id: 7,
+                x: 1800,
+                y: 1040,
+            },
         ];
 
         for req in requests {
@@ -820,6 +936,13 @@ mod tests {
                 page_count: 2,
                 highlighted: 1,
                 items: vec!["你好".into(), "拟好".into()],
+            }),
+            Response::MenuState(MenuStateWire {
+                input_mode: InputModeWire::En,
+                page_keys: 2,
+                page_size: 9,
+                fuzzy: 1,
+                full_width_punct: false,
             }),
         ];
 

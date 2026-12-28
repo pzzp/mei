@@ -4,12 +4,13 @@
 //! and a map of per-client/per-window `Session`s. Runs and tests natively on both Linux
 //! and Windows.
 
-use crate::config::ServerConfig;
+use crate::config::{PageKeys, ServerConfig};
 use mei_core::memory::Lang;
 use mei_core::session::{Engine, InputMode, Session};
+use mei_core::syllable::FuzzyFlags;
 use mei_ipc::{
     CandidateItem, CandidatePageWire, CandidateWindowState, CaretRect, InputModeWire,
-    KeyModifiers, KeyResponse, PreeditPayload, Request, Response,
+    KeyModifiers, KeyResponse, MenuStateWire, PreeditPayload, Request, Response,
 };
 use std::collections::HashMap;
 
@@ -127,6 +128,28 @@ impl ServerDispatcher {
 
     pub fn input_mode(&self) -> InputMode {
         self.input_mode
+    }
+
+    pub fn menu_state(&self) -> MenuStateWire {
+        let page_keys = match self.config.page_keys {
+            PageKeys::CommaPeriod => 0,
+            PageKeys::MinusEqual => 1,
+            PageKeys::Both => 2,
+        };
+        let fuzzy = if self.config.fuzzy == FuzzyFlags::ALL {
+            2
+        } else if self.config.fuzzy == FuzzyFlags::COMMON {
+            1
+        } else {
+            0
+        };
+        MenuStateWire {
+            input_mode: mode_to_wire(self.input_mode),
+            page_keys,
+            page_size: self.config.page_size as u8,
+            fuzzy,
+            full_width_punct: self.config.full_width_punct,
+        }
     }
 
     /// Updates global input mode across all active sessions and returns a UI snapshot
@@ -386,6 +409,19 @@ impl ServerDispatcher {
                     None,
                 )
             }
+            Request::GetMenuState { session_id } => {
+                if !self.sessions.contains_key(&session_id) {
+                    return (Response::Error("unknown session".into()), None);
+                }
+                (Response::MenuState(self.menu_state()), None)
+            }
+            Request::ExecuteMenuCommand { session_id, .. }
+            | Request::OpenMenu { session_id, .. } => {
+                if !self.sessions.contains_key(&session_id) {
+                    return (Response::Error("unknown session".into()), None);
+                }
+                (Response::Ack, None)
+            }
             Request::KeyEvent {
                 session_id,
                 vk,
@@ -418,8 +454,9 @@ impl ServerDispatcher {
             if !is_key_up {
                 // Never eat Shift down so apps keep Shift+Click / Shift+Key semantics.
                 // Ignore keyboard auto-repeat so holding Shift after `Shift+Key` never
-                // falsely re-arms the bare-Shift toggle.
-                if test_only && !modifiers.key_repeat() {
+                // falsely re-arms the bare-Shift toggle. Arm regardless of `test_only`
+                // so hosts that invoke `OnKeyDown` without `OnTestKeyDown` still work.
+                if !modifiers.key_repeat() {
                     cs.bare_shift_pending = !modifiers.has_shortcut_mod();
                 }
                 return (
