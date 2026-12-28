@@ -50,6 +50,9 @@ impl KeyModifiers {
     pub const ALT: u8 = 1 << 2;
     pub const WIN: u8 = 1 << 3;
     pub const CAPS_LOCK: u8 = 1 << 4;
+    /// Set on `WM_KEYDOWN` when bit 30 of `lParam` indicates a keyboard auto-repeat
+    /// (key was already down prior to this message).
+    pub const KEY_REPEAT: u8 = 1 << 5;
 
     #[inline]
     pub const fn shift(self) -> bool {
@@ -74,6 +77,11 @@ impl KeyModifiers {
     #[inline]
     pub const fn caps_lock(self) -> bool {
         (self.0 & Self::CAPS_LOCK) != 0
+    }
+
+    #[inline]
+    pub const fn key_repeat(self) -> bool {
+        (self.0 & Self::KEY_REPEAT) != 0
     }
 
     #[inline]
@@ -201,6 +209,9 @@ pub struct CandidateWindowState {
     pub page_count: u16,
     pub highlighted: u8,
     pub input_mode: InputModeWire,
+    /// `true` only when `input_mode` was explicitly toggled (e.g. via `Shift`, tray menu,
+    /// or taskbar indicator), signaling the UI to show the brief `中`/`英` mode toast.
+    pub mode_changed: bool,
     pub preedit_text: String,
     pub items: Vec<CandidateItem>,
     pub caret: CaretRect,
@@ -214,6 +225,7 @@ impl Default for CandidateWindowState {
             page_count: 0,
             highlighted: 0,
             input_mode: InputModeWire::Zh,
+            mode_changed: false,
             preedit_text: String::new(),
             items: Vec::new(),
             caret: CaretRect::default(),

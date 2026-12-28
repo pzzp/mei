@@ -5,11 +5,12 @@
 //! Inline preedit text and underlines are rendered directly inside the host application
 //! via TSF `ITfComposition`, so the floating popup shows only a clean single-row candidate list.
 
-use crate::config::{PageKeys, ServerConfig};
+use crate::config::PageKeys;
 use crate::dispatcher::ServerDispatcher;
 use crate::emoji_win::{EmojiPicker, record_target_foreground};
+use mei_core::session::InputMode;
 use mei_core::syllable::FuzzyFlags;
-use mei_ipc::{CandidateItem, CandidateWindowState, MAX_CANDIDATES_PER_PAGE};
+use mei_ipc::{CandidateItem, CandidateWindowState, InputModeWire, MAX_CANDIDATES_PER_PAGE};
 use std::cell::{Cell, RefCell};
 use std::ffi::c_void;
 use std::io;
@@ -58,21 +59,21 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
     TME_LEAVE, TRACKMOUSEEVENT, TrackMouseEvent, VIRTUAL_KEY,
 };
 use windows::Win32::UI::Shell::{
-    NIF_ICON, NIF_MESSAGE, NIF_TIP, NIM_ADD, NIM_DELETE, NOTIFYICONDATAW,
+    NIF_ICON, NIF_MESSAGE, NIF_TIP, NIM_ADD, NIM_DELETE, NIM_MODIFY, NOTIFYICONDATAW,
     QUNS_RUNNING_D3D_FULL_SCREEN, SHQueryUserNotificationState, Shell_NotifyIconW, ShellExecuteW,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     AppendMenuW, CS_DROPSHADOW, CreateIconIndirect, CreatePopupMenu, CreateWindowExW,
     DefWindowProcW, DestroyIcon, DestroyMenu, DestroyWindow, DispatchMessageW, GWLP_USERDATA,
     GetCursorPos, GetMessageW, GetWindowLongPtrW, HICON, HMENU, HWND_TOPMOST, ICONINFO, IDC_ARROW,
-    IDI_APPLICATION, LoadCursorW, LoadIconW, MA_NOACTIVATE, MF_CHECKED, MF_POPUP, MF_SEPARATOR,
-    MF_STRING, MF_UNCHECKED, MSG, PostMessageW, PostQuitMessage, RegisterClassExW,
+    IDI_APPLICATION, KillTimer, LoadCursorW, LoadIconW, MA_NOACTIVATE, MF_CHECKED, MF_POPUP,
+    MF_SEPARATOR, MF_STRING, MF_UNCHECKED, MSG, PostMessageW, PostQuitMessage, RegisterClassExW,
     RegisterWindowMessageW, SW_HIDE, SW_SHOWNORMAL, SWP_NOACTIVATE, SWP_NOOWNERZORDER,
-    SWP_SHOWWINDOW, SetForegroundWindow, SetWindowLongPtrW, SetWindowPos, ShowWindow, TPM_NONOTIFY,
-    TPM_RETURNCMD, TPM_RIGHTBUTTON, TrackPopupMenuEx, TranslateMessage, WM_APP, WM_CLOSE,
-    WM_CONTEXTMENU, WM_DESTROY, WM_DPICHANGED, WM_ENDSESSION, WM_ERASEBKGND, WM_LBUTTONDOWN,
-    WM_LBUTTONUP, WM_MOUSEACTIVATE, WM_MOUSEMOVE, WM_NCDESTROY, WM_NULL, WM_PAINT,
-    WM_QUERYENDSESSION, WM_RBUTTONUP, WNDCLASSEXW, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW,
+    SWP_SHOWWINDOW, SetForegroundWindow, SetTimer, SetWindowLongPtrW, SetWindowPos, ShowWindow,
+    TPM_NONOTIFY, TPM_RETURNCMD, TPM_RIGHTBUTTON, TrackPopupMenuEx, TranslateMessage, WM_APP,
+    WM_CLOSE, WM_CONTEXTMENU, WM_DESTROY, WM_DPICHANGED, WM_ENDSESSION, WM_ERASEBKGND,
+    WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEACTIVATE, WM_MOUSEMOVE, WM_NCDESTROY, WM_NULL, WM_PAINT,
+    WM_QUERYENDSESSION, WM_RBUTTONUP, WM_TIMER, WNDCLASSEXW, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW,
     WS_EX_TOPMOST, WS_POPUP,
 };
 use windows_core::{BOOL, PCWSTR};
@@ -81,9 +82,14 @@ const WM_MEI_UPDATE_UI: u32 = WM_APP + 1;
 const WM_MEI_TRAY: u32 = WM_APP + 2;
 const WM_MOUSELEAVE: u32 = 0x02A3;
 const TRAY_ICON_ID: u32 = 1;
+const TIMER_TOAST_HIDE: usize = 1;
+const TOAST_DURATION_MS: u32 = 800;
+const TOAST_SIZE_DIP: f32 = 34.0;
 
 // Tray menu command IDs.
 const IDM_OPEN_EMOJI: usize = 2000;
+const IDM_MODE_ZH: usize = 1998;
+const IDM_MODE_EN: usize = 1999;
 const IDM_PAGE_COMMA_PERIOD: usize = 2001;
 const IDM_PAGE_MINUS_EQUAL: usize = 2002;
 const IDM_PAGE_BOTH: usize = 2003;
@@ -123,6 +129,8 @@ const COLOR_ACCENT: D2D1_COLOR_F = rgb(0x005FB8);
 const COLOR_HIGHLIGHT_BG: D2D1_COLOR_F = rgb(0xE3F0FC);
 const COLOR_HIGHLIGHT_BORDER: D2D1_COLOR_F = rgb(0xA6CCF0);
 const COLOR_DANGER: D2D1_COLOR_F = rgb(0xC42B1C);
+const COLOR_EN_BADGE_BG: D2D1_COLOR_F = rgb(0x4B5563);
+const COLOR_WHITE: D2D1_COLOR_F = rgb(0xFFFFFF);
 const MENU_PAD_X: f32 = 12.0;
 const MENU_PAD_Y: f32 = 7.0;
 
@@ -138,8 +146,12 @@ pub struct UiHandle {
 }
 
 impl UiHandle {
-    pub fn post_state(&self, state: CandidateWindowState) {
-        *self.state.lock().unwrap_or_else(|e| e.into_inner()) = state;
+    pub fn post_state(&self, mut state: CandidateWindowState) {
+        {
+            let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            state.mode_changed |= guard.mode_changed;
+            *guard = state;
+        }
         let raw = self.hwnd.load(Ordering::Acquire);
         if raw != 0 {
             unsafe {
@@ -187,8 +199,11 @@ impl CandidateWindow {
                 create_text_format(&dwrite, font_family, 15.0, DWRITE_FONT_WEIGHT_NORMAL)?;
             let meta_fmt =
                 create_text_format(&dwrite, font_family, 11.5, DWRITE_FONT_WEIGHT_SEMI_BOLD)?;
+            let toast_fmt =
+                create_text_format(&dwrite, font_family, 16.0, DWRITE_FONT_WEIGHT_SEMI_BOLD)?;
             unsafe {
                 let _ = meta_fmt.SetTextAlignment(DWRITE_TEXT_ALIGNMENT_CENTER);
+                let _ = toast_fmt.SetTextAlignment(DWRITE_TEXT_ALIGNMENT_CENTER);
             }
 
             let hmodule = unsafe { GetModuleHandleW(PCWSTR::null()) }.map_err(io::Error::other)?;
@@ -270,6 +285,47 @@ impl CandidateWindow {
                 }
             };
 
+            let toast_class = to_wide("MeiModeToast");
+            let toast_wc = WNDCLASSEXW {
+                cbSize: std::mem::size_of::<WNDCLASSEXW>() as u32,
+                style: CS_DROPSHADOW,
+                lpfnWndProc: Some(toast_wnd_proc),
+                hInstance: hinstance,
+                hCursor: cursor,
+                lpszClassName: PCWSTR(toast_class.as_ptr()),
+                ..Default::default()
+            };
+            if unsafe { RegisterClassExW(&toast_wc) } == 0
+                && unsafe { GetLastError() } != ERROR_CLASS_ALREADY_EXISTS
+            {
+                let _ = unsafe { DestroyWindow(menu_hwnd) };
+                let _ = unsafe { DestroyWindow(hwnd) };
+                return Err(io::Error::last_os_error());
+            }
+            let toast_hwnd = match unsafe {
+                CreateWindowExW(
+                    WS_EX_TOPMOST | WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW,
+                    PCWSTR(toast_class.as_ptr()),
+                    PCWSTR(title.as_ptr()),
+                    WS_POPUP,
+                    0,
+                    0,
+                    1,
+                    1,
+                    None,
+                    None,
+                    Some(hinstance),
+                    None,
+                )
+            } {
+                Ok(h) => h,
+                Err(e) => {
+                    let _ = unsafe { DestroyWindow(menu_hwnd) };
+                    let _ = unsafe { DestroyWindow(hwnd) };
+                    return Err(io::Error::other(e));
+                }
+            };
+
             let hwnd_atomic = Arc::new(AtomicIsize::new(hwnd.0 as isize));
             let shared_state = Arc::new(Mutex::new(CandidateWindowState::default()));
             let handle = UiHandle {
@@ -281,10 +337,11 @@ impl CandidateWindow {
                 if d >= 96 { d } else { 96 }
             };
 
-            let tray_icon = create_tray_icon()
-                .or_else(|| unsafe { LoadIconW(None, IDI_APPLICATION) }.ok());
-            if let Some(icon) = tray_icon {
-                add_tray_icon(hwnd, icon);
+            let fallback_icon = unsafe { LoadIconW(None, IDI_APPLICATION) }.ok();
+            let tray_icon_zh = create_tray_icon(InputModeWire::Zh).or(fallback_icon);
+            let tray_icon_en = create_tray_icon(InputModeWire::En).or(tray_icon_zh);
+            if let Some(icon) = tray_icon_zh {
+                add_tray_icon(hwnd, icon, InputModeWire::Zh);
             }
             let taskbar_msg_w = to_wide("TaskbarCreated");
             let taskbar_created_msg =
@@ -304,13 +361,16 @@ impl CandidateWindow {
             let state = Box::new(WindowState {
                 hwnd_atomic,
                 menu_hwnd,
+                toast_hwnd,
                 emoji_picker,
                 last_target_hwnd,
                 shared_state,
                 dispatcher,
                 shutdown,
                 config_path,
-                tray_icon,
+                tray_icon_zh,
+                tray_icon_en,
+                tray_mode: Cell::new(InputModeWire::Zh),
                 taskbar_created_msg,
                 tray_menu_open: Cell::new(false),
                 inner: RefCell::new(RenderState {
@@ -318,14 +378,17 @@ impl CandidateWindow {
                     dwrite,
                     cand_fmt,
                     meta_fmt,
+                    toast_fmt,
                     render: None,
                     menu_render: None,
+                    toast_render: None,
                     dpi: initial_dpi,
                     phys_size: (1, 1),
                     current: CandidateWindowState::default(),
                     layout: None,
                     hit_rects: Vec::new(),
                     cand_menu: None,
+                    toast_state: None,
                     popup_shown: false,
                 }),
             });
@@ -333,6 +396,7 @@ impl CandidateWindow {
             unsafe {
                 SetWindowLongPtrW(hwnd, GWLP_USERDATA, state_ptr);
                 SetWindowLongPtrW(menu_hwnd, GWLP_USERDATA, state_ptr);
+                SetWindowLongPtrW(toast_hwnd, GWLP_USERDATA, state_ptr);
             }
             Ok((hwnd, handle))
         })();
@@ -430,32 +494,52 @@ struct CandidateMenuAction {
     hovered: bool,
 }
 
+struct ToastRenderResources {
+    target: ID2D1HwndRenderTarget,
+    size: (u32, u32),
+    zh_bg: ID2D1SolidColorBrush,
+    en_bg: ID2D1SolidColorBrush,
+    white: ID2D1SolidColorBrush,
+}
+
+struct ModeToastState {
+    mode: InputModeWire,
+    phys_size: (u32, u32),
+    dpi: u32,
+}
+
 struct RenderState {
     d2d: ID2D1Factory,
     dwrite: IDWriteFactory,
     cand_fmt: IDWriteTextFormat,
     meta_fmt: IDWriteTextFormat,
+    toast_fmt: IDWriteTextFormat,
     render: Option<RenderResources>,
     menu_render: Option<MenuRenderResources>,
+    toast_render: Option<ToastRenderResources>,
     dpi: u32,
     phys_size: (u32, u32),
     current: CandidateWindowState,
     layout: Option<PopupLayout>,
     hit_rects: Vec<D2D_RECT_F>,
     cand_menu: Option<CandidateMenuAction>,
+    toast_state: Option<ModeToastState>,
     popup_shown: bool,
 }
 
 struct WindowState {
     hwnd_atomic: Arc<AtomicIsize>,
     menu_hwnd: HWND,
+    toast_hwnd: HWND,
     emoji_picker: Option<EmojiPicker>,
     last_target_hwnd: Arc<AtomicIsize>,
     shared_state: Arc<Mutex<CandidateWindowState>>,
     dispatcher: Arc<Mutex<ServerDispatcher>>,
     shutdown: Arc<AtomicBool>,
     config_path: PathBuf,
-    tray_icon: Option<HICON>,
+    tray_icon_zh: Option<HICON>,
+    tray_icon_en: Option<HICON>,
+    tray_mode: Cell<InputModeWire>,
     taskbar_created_msg: u32,
     tray_menu_open: Cell<bool>,
     inner: RefCell<RenderState>,
@@ -880,12 +964,115 @@ impl RenderState {
             }
         }
     }
+
+    fn ensure_toast_resources(
+        &mut self,
+        toast_hwnd: HWND,
+        phys_size: (u32, u32),
+        dpi: u32,
+    ) -> windows_core::Result<()> {
+        if let Some(res) = &mut self.toast_render {
+            if res.size != phys_size {
+                let sz = D2D_SIZE_U {
+                    width: phys_size.0,
+                    height: phys_size.1,
+                };
+                unsafe { res.target.Resize(&sz) }?;
+                res.size = phys_size;
+            }
+            return Ok(());
+        }
+
+        let rt_props = D2D1_RENDER_TARGET_PROPERTIES {
+            r#type: D2D1_RENDER_TARGET_TYPE_DEFAULT,
+            pixelFormat: D2D1_PIXEL_FORMAT {
+                format: DXGI_FORMAT_B8G8R8A8_UNORM,
+                alphaMode: D2D1_ALPHA_MODE_IGNORE,
+            },
+            dpiX: dpi as f32,
+            dpiY: dpi as f32,
+            usage: D2D1_RENDER_TARGET_USAGE_NONE,
+            minLevel: D2D1_FEATURE_LEVEL_DEFAULT,
+        };
+        let hwnd_props = D2D1_HWND_RENDER_TARGET_PROPERTIES {
+            hwnd: toast_hwnd,
+            pixelSize: D2D_SIZE_U {
+                width: phys_size.0,
+                height: phys_size.1,
+            },
+            presentOptions: D2D1_PRESENT_OPTIONS_NONE,
+        };
+        let target = unsafe { self.d2d.CreateHwndRenderTarget(&rt_props, &hwnd_props) }?;
+        let brush = |c: D2D1_COLOR_F| unsafe { target.CreateSolidColorBrush(&c, None) };
+        self.toast_render = Some(ToastRenderResources {
+            zh_bg: brush(COLOR_ACCENT)?,
+            en_bg: brush(COLOR_EN_BADGE_BG)?,
+            white: brush(COLOR_WHITE)?,
+            target,
+            size: phys_size,
+        });
+        Ok(())
+    }
+
+    fn paint_toast(&mut self, toast_hwnd: HWND) {
+        let Some((mode, phys_size, dpi)) = self
+            .toast_state
+            .as_ref()
+            .map(|t| (t.mode, t.phys_size, t.dpi))
+        else {
+            return;
+        };
+        if self.ensure_toast_resources(toast_hwnd, phys_size, dpi).is_err() {
+            return;
+        }
+        let Some(res) = &self.toast_render else {
+            return;
+        };
+        let (bg_color, bg_brush, label) = match mode {
+            InputModeWire::Zh => (&COLOR_ACCENT, &res.zh_bg, "中"),
+            InputModeWire::En => (&COLOR_EN_BADGE_BG, &res.en_bg, "英"),
+        };
+        let label_u16: Vec<u16> = label.encode_utf16().collect();
+        let rect = D2D_RECT_F {
+            left: 0.0,
+            top: 0.0,
+            right: TOAST_SIZE_DIP,
+            bottom: TOAST_SIZE_DIP,
+        };
+        let target = &res.target;
+        unsafe {
+            target.SetDpi(dpi as f32, dpi as f32);
+            target.BeginDraw();
+            target.Clear(Some(bg_color));
+            target.FillRectangle(&rect, bg_brush);
+            target.DrawText(
+                &label_u16,
+                &self.toast_fmt,
+                &rect,
+                &res.white,
+                D2D1_DRAW_TEXT_OPTIONS_NONE,
+                DWRITE_MEASURING_MODE_NATURAL,
+            );
+        }
+        if let Err(e) = unsafe { target.EndDraw(None, None) }
+            && e.code() == D2DERR_RECREATE_TARGET
+        {
+            self.toast_render = None;
+            unsafe {
+                let _ = InvalidateRect(Some(toast_hwnd), None, false);
+            }
+        }
+    }
 }
 
-/// Renders a crisp 32x32 Win11-style blue rounded tile with white `"mei"` into a Win32 `HICON`.
-fn create_tray_icon() -> Option<HICON> {
+/// Renders a crisp 32x32 Win11-style rounded tile with white `"中"` (blue) or `"英"` (slate).
+fn create_tray_icon(mode: InputModeWire) -> Option<HICON> {
     const SIZE: i32 = 32;
     const RADIUS: i32 = 6;
+    let (bg_b, bg_g, bg_r, label_str) = match mode {
+        InputModeWire::Zh => (0xB8u8, 0x5Fu8, 0x00u8, "中"),
+        InputModeWire::En => (0x63u8, 0x55u8, 0x4Bu8, "英"),
+    };
     let bmi = BITMAPINFO {
         bmiHeader: BITMAPINFOHEADER {
             biSize: std::mem::size_of::<BITMAPINFOHEADER>() as u32,
@@ -926,15 +1113,14 @@ fn create_tray_icon() -> Option<HICON> {
             dx * dx + dy * dy <= RADIUS * RADIUS
         };
 
-        // Pre-fill background `#005FB8` inside the rounded square, transparent outside.
         for y in 0..SIZE {
             for x in 0..SIZE {
                 let off = ((y * SIZE + x) * 4) as usize;
                 if inside_rounded(x, y) {
-                    pixels[off] = 0xB8; // B
-                    pixels[off + 1] = 0x5F; // G
-                    pixels[off + 2] = 0x00; // R
-                    pixels[off + 3] = 0xFF; // A
+                    pixels[off] = bg_b;
+                    pixels[off + 1] = bg_g;
+                    pixels[off + 2] = bg_r;
+                    pixels[off + 3] = 0xFF;
                 } else {
                     pixels[off..off + 4].fill(0);
                 }
@@ -944,9 +1130,9 @@ fn create_tray_icon() -> Option<HICON> {
         let hdc = CreateCompatibleDC(None);
         if !hdc.is_invalid() {
             let old_bmp = SelectObject(hdc, HGDIOBJ(hbm_color.0));
-            let font_name = to_wide("Segoe UI");
+            let font_name = to_wide("Microsoft YaHei UI");
             let hfont = CreateFontW(
-                -15,
+                -20,
                 0,
                 0,
                 0,
@@ -968,7 +1154,7 @@ fn create_tray_icon() -> Option<HICON> {
             };
             let _ = SetBkMode(hdc, TRANSPARENT);
             let _ = SetTextColor(hdc, COLORREF(0x00FFFFFF));
-            let mut label: Vec<u16> = "mei".encode_utf16().collect();
+            let mut label: Vec<u16> = label_str.encode_utf16().collect();
             let mut rc = RECT {
                 left: 0,
                 top: 0,
@@ -1019,7 +1205,14 @@ fn create_tray_icon() -> Option<HICON> {
     }
 }
 
-fn add_tray_icon(hwnd: HWND, icon: HICON) {
+fn tray_tip_for_mode(mode: InputModeWire) -> &'static str {
+    match mode {
+        InputModeWire::Zh => "mei 输入法 — 中文拼音 (Shift 切换英文直出 / 左键 Emoji / 右键菜单)",
+        InputModeWire::En => "mei 输入法 — 英文直接输入 (Shift 切换中文 / 左键 Emoji / 右键菜单)",
+    }
+}
+
+fn add_tray_icon(hwnd: HWND, icon: HICON, mode: InputModeWire) {
     let mut nid = NOTIFYICONDATAW {
         cbSize: std::mem::size_of::<NOTIFYICONDATAW>() as u32,
         hWnd: hwnd,
@@ -1029,12 +1222,39 @@ fn add_tray_icon(hwnd: HWND, icon: HICON) {
         hIcon: icon,
         ..Default::default()
     };
-    let tip = "mei 输入法（左键 Emoji / 右键配置）";
-    for (dst, src) in nid.szTip.iter_mut().zip(tip.encode_utf16()) {
+    for (dst, src) in nid.szTip.iter_mut().zip(tray_tip_for_mode(mode).encode_utf16()) {
         *dst = src;
     }
     unsafe {
         let _ = Shell_NotifyIconW(NIM_ADD, &nid);
+    }
+}
+
+fn update_tray_icon(state: &WindowState, hwnd: HWND, mode: InputModeWire) {
+    if state.tray_mode.get() == mode {
+        return;
+    }
+    state.tray_mode.set(mode);
+    let icon = match mode {
+        InputModeWire::Zh => state.tray_icon_zh,
+        InputModeWire::En => state.tray_icon_en,
+    };
+    let Some(icon) = icon else {
+        return;
+    };
+    let mut nid = NOTIFYICONDATAW {
+        cbSize: std::mem::size_of::<NOTIFYICONDATAW>() as u32,
+        hWnd: hwnd,
+        uID: TRAY_ICON_ID,
+        uFlags: NIF_ICON | NIF_TIP,
+        hIcon: icon,
+        ..Default::default()
+    };
+    for (dst, src) in nid.szTip.iter_mut().zip(tray_tip_for_mode(mode).encode_utf16()) {
+        *dst = src;
+    }
+    unsafe {
+        let _ = Shell_NotifyIconW(NIM_MODIFY, &nid);
     }
 }
 
@@ -1170,16 +1390,27 @@ fn show_tray_menu(state: &WindowState, hwnd: HWND) {
     if state.tray_menu_open.get() {
         return;
     }
-    let mut cfg: ServerConfig = state
-        .dispatcher
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .config()
-        .clone();
+    let (mut cfg, cur_mode) = {
+        let d = state.dispatcher.lock().unwrap_or_else(|e| e.into_inner());
+        (d.config().clone(), d.input_mode())
+    };
 
     let Ok(root) = (unsafe { CreatePopupMenu() }) else {
         return;
     };
+    append_menu_item(
+        root,
+        IDM_MODE_ZH,
+        "中文拼音模式  (Shift)",
+        cur_mode == InputMode::Zh,
+    );
+    append_menu_item(
+        root,
+        IDM_MODE_EN,
+        "英文直接输入模式  (Shift)",
+        cur_mode == InputMode::En,
+    );
+    append_separator(root);
     append_menu_item(root, IDM_OPEN_EMOJI, "😀 Emoji / 符号面板", false);
     append_separator(root);
     if let Ok(sub_page) = unsafe { CreatePopupMenu() } {
@@ -1265,6 +1496,24 @@ fn show_tray_menu(state: &WindowState, hwnd: HWND) {
 
     let mut changed = true;
     match cmd {
+        IDM_MODE_ZH => {
+            changed = false;
+            let next_ui = state
+                .dispatcher
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .set_global_input_mode(InputMode::Zh);
+            apply_ui_state(state, hwnd, next_ui);
+        }
+        IDM_MODE_EN => {
+            changed = false;
+            let next_ui = state
+                .dispatcher
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .set_global_input_mode(InputMode::En);
+            apply_ui_state(state, hwnd, next_ui);
+        }
         IDM_OPEN_EMOJI => {
             changed = false;
             if let Some(ref picker) = state.emoji_picker {
@@ -1339,14 +1588,110 @@ fn resolve_monitor_dpi(hmon: HMONITOR, hwnd: HWND, caret_dpi: u32) -> u32 {
     if win_dpi >= 96 { win_dpi } else { 96 }
 }
 
+fn hide_mode_toast(state: &WindowState) {
+    if let Ok(mut inner) = state.inner.try_borrow_mut() {
+        inner.toast_state = None;
+    }
+    unsafe {
+        let _ = KillTimer(Some(state.toast_hwnd), TIMER_TOAST_HIDE);
+        let _ = ShowWindow(state.toast_hwnd, SW_HIDE);
+    }
+}
+
+fn show_mode_toast(state: &WindowState, mode: InputModeWire, caret: mei_ipc::CaretRect) {
+    let anchor = if caret.left == 0 && caret.top == 0 && caret.right == 0 && caret.bottom == 0 {
+        let mut pt = POINT::default();
+        let _ = unsafe { GetCursorPos(&mut pt) };
+        RECT {
+            left: pt.x,
+            top: pt.y,
+            right: pt.x + 1,
+            bottom: pt.y + 1,
+        }
+    } else {
+        RECT {
+            left: caret.left,
+            top: caret.top,
+            right: caret.right.max(caret.left + 1),
+            bottom: caret.bottom.max(caret.top + 1),
+        }
+    };
+
+    let hmon = unsafe { MonitorFromRect(&anchor, MONITOR_DEFAULTTONEAREST) };
+    let mut mi = MONITORINFO {
+        cbSize: std::mem::size_of::<MONITORINFO>() as u32,
+        ..Default::default()
+    };
+    let work = if unsafe { GetMonitorInfoW(hmon, &mut mi) }.as_bool() {
+        mi.rcWork
+    } else {
+        RECT {
+            left: 0,
+            top: 0,
+            right: 1920,
+            bottom: 1080,
+        }
+    };
+
+    let placement = {
+        let Ok(mut inner) = state.inner.try_borrow_mut() else {
+            return;
+        };
+        let dpi = resolve_monitor_dpi(hmon, state.toast_hwnd, caret.dpi);
+        let scale = dpi as f32 / 96.0;
+        let phys = (TOAST_SIZE_DIP * scale).ceil().max(1.0) as i32;
+        let mut y = anchor.bottom + CARET_GAP_PX;
+        if y + phys > work.bottom {
+            y = (anchor.top - phys - CARET_GAP_PX).max(work.top);
+        }
+        let max_x = (work.right - phys).max(work.left);
+        let x = anchor.left.clamp(work.left, max_x);
+
+        inner.toast_state = Some(ModeToastState {
+            mode,
+            phys_size: (phys as u32, phys as u32),
+            dpi,
+        });
+        (x, y, phys)
+    };
+
+    let (x, y, phys) = placement;
+    unsafe {
+        let _ = SetWindowPos(
+            state.toast_hwnd,
+            Some(HWND_TOPMOST),
+            x,
+            y,
+            phys,
+            phys,
+            SWP_NOACTIVATE | SWP_NOOWNERZORDER | SWP_SHOWWINDOW,
+        );
+        let _ = InvalidateRect(Some(state.toast_hwnd), None, false);
+        let _ = SetTimer(Some(state.toast_hwnd), TIMER_TOAST_HIDE, TOAST_DURATION_MS, None);
+    }
+}
+
 /// Computes popup screen rect, updates layout/hit rects, then moves or hides `hwnd`
 /// without holding a `RefCell` borrow across re-entrant Win32 calls.
 ///
 /// Suppresses showing the Win32 popup whenever a Direct3D exclusive fullscreen app
 /// (`QUNS_RUNNING_D3D_FULL_SCREEN`) owns the display, preventing DXGI occlusion / game Alt-Tab.
 fn apply_ui_state(state: &WindowState, hwnd: HWND, next: CandidateWindowState) {
+    let mode_changed = next.mode_changed;
+    let next_mode = next.input_mode;
+    let next_caret = next.caret;
+    let show_candidates = next.visible && !next.items.is_empty();
+
+    update_tray_icon(state, hwnd, next_mode);
+
     let d3d_exclusive_fullscreen = unsafe { SHQueryUserNotificationState() }
         .is_ok_and(|s| s == QUNS_RUNNING_D3D_FULL_SCREEN);
+
+    if show_candidates || d3d_exclusive_fullscreen {
+        hide_mode_toast(state);
+    } else if mode_changed {
+        show_mode_toast(state, next_mode, next_caret);
+    }
 
     let (placement, should_hide) = {
         let Ok(mut inner) = state.inner.try_borrow_mut() else {
@@ -1500,8 +1845,13 @@ unsafe extern "system" fn wnd_proc(
     let taskbar_msg = unsafe { (*ptr).taskbar_created_msg };
     if taskbar_msg != 0 && msg == taskbar_msg {
         let state = unsafe { &*ptr };
-        if let Some(icon) = state.tray_icon {
-            add_tray_icon(hwnd, icon);
+        let mode = state.tray_mode.get();
+        let icon = match mode {
+            InputModeWire::Zh => state.tray_icon_zh,
+            InputModeWire::En => state.tray_icon_en,
+        };
+        if let Some(icon) = icon {
+            add_tray_icon(hwnd, icon, mode);
         }
         return LRESULT(0);
     }
@@ -1512,6 +1862,7 @@ unsafe extern "system" fn wnd_proc(
             let own = [
                 hwnd,
                 state.menu_hwnd,
+                state.toast_hwnd,
                 state
                     .emoji_picker
                     .as_ref()
@@ -1519,11 +1870,15 @@ unsafe extern "system" fn wnd_proc(
             ];
             record_target_foreground(&state.last_target_hwnd, &own);
             hide_candidate_menu(state);
-            let next = state
-                .shared_state
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .clone();
+            let next = {
+                let mut guard = state
+                    .shared_state
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner());
+                let snap = guard.clone();
+                guard.mode_changed = false;
+                snap
+            };
             apply_ui_state(state, hwnd, next);
             LRESULT(0)
         }
@@ -1533,6 +1888,7 @@ unsafe extern "system" fn wnd_proc(
             let own = [
                 hwnd,
                 state.menu_hwnd,
+                state.toast_hwnd,
                 state
                     .emoji_picker
                     .as_ref()
@@ -1628,12 +1984,16 @@ unsafe extern "system" fn wnd_proc(
             remove_tray_icon(hwnd);
             let state = unsafe { &*ptr };
             let menu_hwnd = state.menu_hwnd;
+            let toast_hwnd = state.toast_hwnd;
             if let Some(ref picker) = state.emoji_picker {
                 picker.destroy();
             }
             unsafe {
+                let _ = KillTimer(Some(toast_hwnd), TIMER_TOAST_HIDE);
                 SetWindowLongPtrW(menu_hwnd, GWLP_USERDATA, 0);
                 let _ = DestroyWindow(menu_hwnd);
+                SetWindowLongPtrW(toast_hwnd, GWLP_USERDATA, 0);
+                let _ = DestroyWindow(toast_hwnd);
                 state.hwnd_atomic.store(0, Ordering::Release);
                 PostQuitMessage(0);
             }
@@ -1643,7 +2003,12 @@ unsafe extern "system" fn wnd_proc(
             SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0);
             let boxed = Box::from_raw(ptr);
             boxed.hwnd_atomic.store(0, Ordering::Release);
-            if let Some(icon) = boxed.tray_icon {
+            if let Some(icon) = boxed.tray_icon_zh {
+                let _ = DestroyIcon(icon);
+            }
+            if let Some(icon) = boxed.tray_icon_en
+                && Some(icon) != boxed.tray_icon_zh
+            {
                 let _ = DestroyIcon(icon);
             }
             drop(boxed);
@@ -1759,5 +2124,44 @@ unsafe extern "system" fn menu_wnd_proc(
             LRESULT(0)
         }
         _ => unsafe { DefWindowProcW(menu_hwnd, msg, wparam, lparam) },
+    }
+}
+
+unsafe extern "system" fn toast_wnd_proc(
+    toast_hwnd: HWND,
+    msg: u32,
+    wparam: WPARAM,
+    lparam: LPARAM,
+) -> LRESULT {
+    let ptr = unsafe { GetWindowLongPtrW(toast_hwnd, GWLP_USERDATA) } as *mut WindowState;
+    if ptr.is_null() {
+        return unsafe { DefWindowProcW(toast_hwnd, msg, wparam, lparam) };
+    }
+
+    match msg {
+        WM_PAINT => {
+            let state = unsafe { &*ptr };
+            let mut ps = PAINTSTRUCT::default();
+            unsafe {
+                let _ = BeginPaint(toast_hwnd, &mut ps);
+            }
+            if let Ok(mut inner) = state.inner.try_borrow_mut() {
+                inner.paint_toast(toast_hwnd);
+            }
+            unsafe {
+                let _ = EndPaint(toast_hwnd, &ps);
+            }
+            LRESULT(0)
+        }
+        WM_TIMER => {
+            if wparam.0 == TIMER_TOAST_HIDE {
+                let state = unsafe { &*ptr };
+                hide_mode_toast(state);
+            }
+            LRESULT(0)
+        }
+        WM_ERASEBKGND => LRESULT(1),
+        WM_MOUSEACTIVATE => LRESULT(MA_NOACTIVATE as isize),
+        _ => unsafe { DefWindowProcW(toast_hwnd, msg, wparam, lparam) },
     }
 }

@@ -13,8 +13,8 @@ use windows::Win32::UI::HiDpi::GetDpiForWindow;
 use windows::Win32::UI::TextServices::{
     GUID_PROP_ATTRIBUTE, INSERT_TEXT_AT_SELECTION_FLAGS, ITfComposition, ITfCompositionSink,
     ITfContext, ITfContextComposition, ITfEditSession, ITfEditSession_Impl, ITfInsertAtSelection,
-    ITfRange, TF_AE_NONE, TF_ANCHOR_END, TF_ANCHOR_START, TF_IAS_QUERYONLY, TF_SELECTION,
-    TF_SELECTIONSTYLE,
+    ITfRange, TF_AE_NONE, TF_ANCHOR_END, TF_ANCHOR_START, TF_DEFAULT_SELECTION, TF_IAS_QUERYONLY,
+    TF_SELECTION, TF_SELECTIONSTYLE,
 };
 use windows_core::{BOOL, Interface, Result, implement};
 
@@ -182,6 +182,53 @@ impl Drop for ApplyKeyEditSession {
 impl ITfEditSession_Impl for ApplyKeyEditSession_Impl {
     fn DoEditSession(&self, ec: u32) -> Result<()> {
         catch_unwind_res(|| self.run(ec))
+    }
+}
+
+/// Lightweight read-only edit session that queries the host caret bounding rect
+/// when idle (used to anchor the floating `中` / `英` mode toast at the cursor).
+#[implement(ITfEditSession)]
+pub struct QueryCaretEditSession {
+    context: ITfContext,
+    caret_out: Arc<Mutex<Option<CaretRect>>>,
+}
+
+impl QueryCaretEditSession {
+    pub fn new(context: ITfContext, caret_out: Arc<Mutex<Option<CaretRect>>>) -> Self {
+        dll_add_ref();
+        Self { context, caret_out }
+    }
+}
+
+impl Drop for QueryCaretEditSession {
+    fn drop(&mut self) {
+        dll_release();
+    }
+}
+
+impl ITfEditSession_Impl for QueryCaretEditSession_Impl {
+    fn DoEditSession(&self, ec: u32) -> Result<()> {
+        catch_unwind_res(|| {
+            let mut sel = [TF_SELECTION {
+                range: ManuallyDrop::new(None),
+                style: TF_SELECTIONSTYLE {
+                    ase: TF_AE_NONE,
+                    fInterimChar: FALSE,
+                },
+            }];
+            let mut fetched = 0u32;
+            let res =
+                unsafe { self.context.GetSelection(ec, TF_DEFAULT_SELECTION, &mut sel, &mut fetched) };
+            let range_opt = unsafe { ManuallyDrop::take(&mut sel[0].range) };
+            if res.is_ok()
+                && fetched > 0
+                && let Some(range) = range_opt
+                && let Some(rect) = query_caret_rect(&self.context, ec, &range, &range)
+            {
+                *lock_or_recover(&self.caret_out) = Some(rect);
+            }
+            Ok(())
+        })
     }
 }
 

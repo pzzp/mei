@@ -9,6 +9,8 @@ mod guids;
 #[cfg(windows)]
 mod ipc_client;
 #[cfg(windows)]
+mod lang_bar;
+#[cfg(windows)]
 mod register;
 #[cfg(windows)]
 mod text_service;

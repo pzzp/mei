@@ -12,7 +12,9 @@ use std::path::PathBuf;
 use std::thread;
 use std::time::{Duration, Instant};
 
-use mei_ipc::{CandidatePageWire, CaretRect, KeyModifiers, KeyResponse, Request, Response};
+use mei_ipc::{
+    CandidatePageWire, CaretRect, InputModeWire, KeyModifiers, KeyResponse, Request, Response,
+};
 use windows::Win32::Foundation::{
     CloseHandle, GENERIC_READ, GENERIC_WRITE, HANDLE, HLOCAL, LocalFree,
 };
@@ -37,13 +39,26 @@ const POST_SPAWN_RETRIES: usize = 3;
 const POST_SPAWN_RETRY_DELAY: Duration = Duration::from_millis(50);
 
 /// Persistent per-TSF-instance IPC client for `mei-server.exe`.
-#[derive(Default)]
 pub struct IpcClient {
     pipe_name_wide: Option<Vec<u16>>,
     pipe: Option<File>,
     session_id: Option<u64>,
     last_spawn_attempt: Option<Instant>,
     ui_less: bool,
+    last_input_mode: InputModeWire,
+}
+
+impl Default for IpcClient {
+    fn default() -> Self {
+        Self {
+            pipe_name_wide: None,
+            pipe: None,
+            session_id: None,
+            last_spawn_attempt: None,
+            ui_less: false,
+            last_input_mode: InputModeWire::Zh,
+        }
+    }
 }
 
 impl IpcClient {
@@ -91,8 +106,27 @@ impl IpcClient {
             is_key_up,
             test_only,
         }) {
-            Some(Response::Key(kr)) => Some(kr),
+            Some(Response::Key(kr)) => {
+                self.last_input_mode = kr.input_mode;
+                Some(kr)
+            }
             _ => None,
+        }
+    }
+
+    pub fn last_input_mode(&self) -> InputModeWire {
+        self.last_input_mode
+    }
+
+    pub fn set_input_mode(&mut self, mode: InputModeWire) -> bool {
+        if self
+            .roundtrip(|session_id| Request::SetInputMode { session_id, mode })
+            .is_some()
+        {
+            self.last_input_mode = mode;
+            true
+        } else {
+            false
         }
     }
 
@@ -189,8 +223,12 @@ impl IpcClient {
             return None;
         }
         match mei_ipc::read_response(pipe) {
-            Ok(Response::SessionCreated { session_id, .. }) => {
+            Ok(Response::SessionCreated {
+                session_id,
+                input_mode,
+            }) => {
                 self.session_id = Some(session_id);
+                self.last_input_mode = input_mode;
                 if self.ui_less {
                     let ui_req = Request::SetUiLess {
                         session_id,

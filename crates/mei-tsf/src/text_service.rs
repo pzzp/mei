@@ -6,35 +6,57 @@
 use std::rc::Rc;
 use std::sync::{Arc, Mutex};
 
-use mei_ipc::{KeyModifiers, KeyResponse};
+use mei_ipc::{InputModeWire, KeyModifiers, KeyResponse};
 use windows::Win32::Foundation::{E_INVALIDARG, FALSE, LPARAM, TRUE, WPARAM};
 use windows::Win32::System::Com::{CLSCTX_INPROC_SERVER, CoCreateInstance};
-use windows::Win32::System::Variant::VT_I4;
+use windows::Win32::System::Variant::{VARIANT, VT_I4};
 use windows::Win32::UI::Input::KeyboardAndMouse::{
-    GetKeyState, GetKeyboardState, ToUnicode, VK_BACK, VK_CAPITAL, VK_CONTROL, VK_LCONTROL,
-    VK_LMENU, VK_LWIN, VK_MENU, VK_RCONTROL, VK_RMENU, VK_RWIN, VK_SHIFT,
+    GetKeyState, GetKeyboardState, ToUnicode, VK_BACK, VK_CAPITAL, VK_CONTROL, VK_LBUTTON,
+    VK_LCONTROL, VK_LMENU, VK_LSHIFT, VK_LWIN, VK_MBUTTON, VK_MENU, VK_RBUTTON, VK_RCONTROL,
+    VK_RMENU, VK_RSHIFT, VK_RWIN, VK_SHIFT,
 };
 use windows::Win32::UI::TextServices::{
-    CLSID_TF_CategoryMgr, GUID_COMPARTMENT_EMPTYCONTEXT, GUID_COMPARTMENT_KEYBOARD_DISABLED,
+    CLSID_TF_CategoryMgr, GUID_COMPARTMENT_EMPTYCONTEXT,
+    GUID_COMPARTMENT_KEYBOARD_DISABLED, GUID_COMPARTMENT_KEYBOARD_INPUTMODE_CONVERSION,
     IEnumTfDisplayAttributeInfo, ITfCategoryMgr, ITfCompartmentMgr, ITfComposition,
     ITfCompositionSink, ITfCompositionSink_Impl, ITfContext, ITfDisplayAttributeInfo,
     ITfDisplayAttributeProvider, ITfDisplayAttributeProvider_Impl, ITfDocumentMgr, ITfEditSession,
-    ITfKeyEventSink, ITfKeyEventSink_Impl, ITfKeystrokeMgr, ITfSource, ITfTextInputProcessor_Impl,
-    ITfTextInputProcessorEx, ITfTextInputProcessorEx_Impl, ITfThreadMgr, ITfThreadMgrEventSink,
-    ITfThreadMgrEventSink_Impl, ITfUIElement, ITfUIElementMgr, TF_ES_READWRITE, TF_ES_SYNC,
-    TF_INVALID_COOKIE, TF_TMAE_UIELEMENTENABLEDONLY,
+    ITfKeyEventSink, ITfKeyEventSink_Impl, ITfKeystrokeMgr, ITfLangBarItemButton,
+    ITfLangBarItemMgr, ITfSource, ITfTextInputProcessor_Impl, ITfTextInputProcessorEx,
+    ITfTextInputProcessorEx_Impl, ITfThreadMgr, ITfThreadMgrEventSink, ITfThreadMgrEventSink_Impl,
+    ITfUIElement, ITfUIElementMgr, TF_CONVERSIONMODE_ALPHANUMERIC, TF_CONVERSIONMODE_NATIVE,
+    TF_ES_ASYNCDONTCARE, TF_ES_READ, TF_ES_READWRITE, TF_ES_SYNC, TF_INVALID_COOKIE,
+    TF_TMAE_UIELEMENTENABLEDONLY,
 };
 use windows_core::{BOOL, Error, GUID, IUnknown, IUnknownImpl, Interface, Ref, Result, implement};
 
 use crate::display_attr::{MeiDisplayAttributeInfo, MeiEnumDisplayAttributeInfo};
-use crate::edit_session::{ApplyKeyEditSession, TF_INVALID_GUIDATOM};
+use crate::edit_session::{ApplyKeyEditSession, QueryCaretEditSession, TF_INVALID_GUIDATOM};
 use crate::guids::{GUID_MEI_DISPLAY_ATTR_INPUT, GUID_MEI_DISPLAY_ATTR_LOCKED};
 use crate::ipc_client::IpcClient;
+use crate::lang_bar::{LangBarState, MeiLangBarButton, notify_lang_bar_sink};
 use crate::ui_element::{CandidateSnapshot, MeiCandidateListUIElement};
 use crate::{catch_unwind_bool, catch_unwind_res, dll_add_ref, dll_release, lock_or_recover};
 
+#[inline]
+fn is_shift_vk(vk: u16) -> bool {
+    vk == VK_SHIFT.0 || vk == VK_LSHIFT.0 || vk == VK_RSHIFT.0
+}
+
+#[inline]
+fn is_any_mouse_button_down() -> bool {
+    unsafe {
+        GetKeyState(VK_LBUTTON.0 as i32) < 0
+            || GetKeyState(VK_RBUTTON.0 as i32) < 0
+            || GetKeyState(VK_MBUTTON.0 as i32) < 0
+    }
+}
+
 struct ServiceState {
     thread_mgr: Option<ITfThreadMgr>,
+    lang_bar_mgr: Option<ITfLangBarItemMgr>,
+    lang_bar_btn: Option<ITfLangBarItemButton>,
+    lang_bar_state: Option<Rc<Mutex<LangBarState>>>,
     ui_element_mgr: Option<ITfUIElementMgr>,
     ui_element: Option<ITfUIElement>,
     ui_element_id: Option<u32>,
@@ -50,6 +72,9 @@ impl Default for ServiceState {
     fn default() -> Self {
         Self {
             thread_mgr: None,
+            lang_bar_mgr: None,
+            lang_bar_btn: None,
+            lang_bar_state: None,
             ui_element_mgr: None,
             ui_element: None,
             ui_element_id: None,
@@ -71,7 +96,7 @@ impl Default for ServiceState {
     ITfDisplayAttributeProvider
 )]
 pub struct MeiTextService {
-    state: Mutex<ServiceState>,
+    state: Rc<Mutex<ServiceState>>,
     composition: Rc<Mutex<Option<ITfComposition>>>,
     ui_snapshot: Rc<Mutex<CandidateSnapshot>>,
 }
@@ -80,7 +105,7 @@ impl MeiTextService {
     pub fn new() -> Self {
         dll_add_ref();
         Self {
-            state: Mutex::new(ServiceState::default()),
+            state: Rc::new(Mutex::new(ServiceState::default())),
             composition: Rc::new(Mutex::new(None)),
             ui_snapshot: Rc::new(Mutex::new(CandidateSnapshot::default())),
         }
@@ -94,7 +119,48 @@ impl Drop for MeiTextService {
 }
 
 impl MeiTextService_Impl {
+    /// Updates the TSF conversion-mode compartment (`中`/`英`) and taskbar LangBar button
+    /// without holding `self.state` across any COM callbacks.
+    fn sync_input_mode_ui(&self, mode: InputModeWire) {
+        let (thread_mgr, client_id, lb_state) = {
+            let st = lock_or_recover(&self.state);
+            (
+                st.thread_mgr.clone(),
+                st.client_id,
+                st.lang_bar_state.clone(),
+            )
+        };
+        if let Some(tm) = thread_mgr {
+            update_conversion_compartment(&tm, client_id, mode);
+        }
+        if let Some(lb) = lb_state {
+            let sink = lock_or_recover(&lb).set_mode_for_notify(mode);
+            notify_lang_bar_sink(sink);
+        }
+    }
+
+    /// Queries the active selection's screen-space caret rect via a lightweight read-only
+    /// edit session and forwards it to `mei-server` (for anchoring the `中`/`英` mode toast).
+    fn refresh_idle_caret(&self, context: &ITfContext) {
+        let (client_id, ui_less) = {
+            let st = lock_or_recover(&self.state);
+            (st.client_id, st.ui_less)
+        };
+        if ui_less {
+            return;
+        }
+        let caret_out = Arc::new(Mutex::new(None));
+        let edit_session: ITfEditSession =
+            QueryCaretEditSession::new(context.clone(), Arc::clone(&caret_out)).into();
+        let _ =
+            unsafe { context.RequestEditSession(client_id, &edit_session, TF_ES_SYNC | TF_ES_READ) };
+        if let Some(caret) = *lock_or_recover(&caret_out) {
+            lock_or_recover(&self.state).ipc.update_caret_rect(caret);
+        }
+    }
+
     fn apply_key_response(&self, context: &ITfContext, kr: KeyResponse) {
+        self.sync_input_mode_ui(kr.input_mode);
         let composing = kr.preedit.is_some();
         let has_composition = lock_or_recover(&self.composition).is_some();
         let needs_edit =
@@ -120,9 +186,18 @@ impl MeiTextService_Impl {
         )
         .into();
 
-        let _ = unsafe {
+        let sync_res = unsafe {
             context.RequestEditSession(client_id, &edit_session, TF_ES_SYNC | TF_ES_READWRITE)
         };
+        if sync_res.is_err() {
+            let _ = unsafe {
+                context.RequestEditSession(
+                    client_id,
+                    &edit_session,
+                    TF_ES_ASYNCDONTCARE | TF_ES_READWRITE,
+                )
+            };
+        }
 
         if !ui_less
             && let Some(caret) = *lock_or_recover(&caret_out)
@@ -227,9 +302,12 @@ impl MeiTextService_Impl {
     fn deactivate_inner(&self) {
         self.sync_ui_element(None, false);
 
-        let (thread_mgr, client_id, cookie) = {
+        let (thread_mgr, lang_bar_mgr, lang_bar_btn, lang_bar_state, client_id, cookie) = {
             let mut st = lock_or_recover(&self.state);
             let tm = st.thread_mgr.take();
+            let lbm = st.lang_bar_mgr.take();
+            let lbb = st.lang_bar_btn.take();
+            let lbs = st.lang_bar_state.take();
             st.ui_element_mgr = None;
             st.ui_element = None;
             st.ui_element_id = None;
@@ -239,8 +317,15 @@ impl MeiTextService_Impl {
             let ck = std::mem::replace(&mut st.thread_mgr_sink_cookie, TF_INVALID_COOKIE);
             st.input_atom = TF_INVALID_GUIDATOM;
             st.locked_atom = TF_INVALID_GUIDATOM;
-            (tm, tid, ck)
+            (tm, lbm, lbb, lbs, tid, ck)
         };
+
+        if let Some(lbs) = lang_bar_state {
+            lock_or_recover(&lbs).detach_callback();
+        }
+        if let (Some(mgr), Some(btn)) = (lang_bar_mgr, lang_bar_btn) {
+            let _ = unsafe { mgr.RemoveItem(&btn) };
+        }
 
         let _ = lock_or_recover(&self.composition).take();
 
@@ -320,17 +405,52 @@ impl ITfTextInputProcessorEx_Impl for MeiTextService_Impl {
             });
             let ui_less = (dwflags & TF_TMAE_UIELEMENTENABLEDONLY) != 0;
 
-            let mut st = lock_or_recover(&self.state);
-            st.thread_mgr = Some(thread_mgr);
-            st.ui_element_mgr = ui_element_mgr;
-            st.ui_element = ui_element;
-            st.ui_element_id = None;
-            st.ui_less = ui_less;
-            st.ipc.set_ui_less(ui_less);
-            st.client_id = tid;
-            st.thread_mgr_sink_cookie = cookie;
-            st.input_atom = input_atom;
-            st.locked_atom = locked_atom;
+            let lang_bar_mgr = thread_mgr.cast::<ITfLangBarItemMgr>().ok();
+            let (lang_bar_btn, lang_bar_state) = if let Some(ref mgr) = lang_bar_mgr {
+                let weak_state = Rc::downgrade(&self.state);
+                let lb_state = Rc::new(Mutex::new(LangBarState::new(Box::new(move |next_mode| {
+                    let Some(state_rc) = weak_state.upgrade() else {
+                        return;
+                    };
+                    let (tm_opt, cid) = {
+                        let mut st = lock_or_recover(&state_rc);
+                        st.ipc.set_input_mode(next_mode);
+                        (st.thread_mgr.clone(), st.client_id)
+                    };
+                    if let Some(tm) = tm_opt {
+                        update_conversion_compartment(&tm, cid, next_mode);
+                    }
+                }))));
+                let btn: ITfLangBarItemButton = MeiLangBarButton::new(Rc::clone(&lb_state)).into();
+                if unsafe { mgr.AddItem(&btn) }.is_ok() {
+                    (Some(btn), Some(lb_state))
+                } else {
+                    lock_or_recover(&lb_state).detach_callback();
+                    (None, None)
+                }
+            } else {
+                (None, None)
+            };
+
+            let tm_for_comp = thread_mgr.clone();
+            let initial_mode = {
+                let mut st = lock_or_recover(&self.state);
+                st.thread_mgr = Some(thread_mgr);
+                st.lang_bar_mgr = lang_bar_mgr;
+                st.lang_bar_btn = lang_bar_btn;
+                st.lang_bar_state = lang_bar_state;
+                st.ui_element_mgr = ui_element_mgr;
+                st.ui_element = ui_element;
+                st.ui_element_id = None;
+                st.ui_less = ui_less;
+                st.ipc.set_ui_less(ui_less);
+                st.client_id = tid;
+                st.thread_mgr_sink_cookie = cookie;
+                st.input_atom = input_atom;
+                st.locked_atom = locked_atom;
+                st.ipc.last_input_mode()
+            };
+            update_conversion_compartment(&tm_for_comp, tid, initial_mode);
             Ok(())
         })
     }
@@ -339,9 +459,14 @@ impl ITfTextInputProcessorEx_Impl for MeiTextService_Impl {
 impl ITfKeyEventSink_Impl for MeiTextService_Impl {
     fn OnSetFocus(&self, fforeground: BOOL) -> Result<()> {
         catch_unwind_res(|| {
-            lock_or_recover(&self.state)
-                .ipc
-                .focus_changed(fforeground.as_bool());
+            let mode = {
+                let mut st = lock_or_recover(&self.state);
+                st.ipc.focus_changed(fforeground.as_bool());
+                st.ipc.last_input_mode()
+            };
+            if fforeground.as_bool() {
+                self.sync_input_mode_ui(mode);
+            }
             Ok(())
         })
     }
@@ -361,7 +486,7 @@ impl ITfKeyEventSink_Impl for MeiTextService_Impl {
             }
 
             let vk = (wparam.0 & 0xFFFF) as u16;
-            let modifiers = extract_modifiers();
+            let modifiers = extract_modifiers_keydown(lparam);
             let ch = translate_key_char(vk, lparam, modifiers);
 
             let Some(kr) = lock_or_recover(&self.state)
@@ -370,6 +495,8 @@ impl ITfKeyEventSink_Impl for MeiTextService_Impl {
             else {
                 return Ok(FALSE);
             };
+
+            self.sync_input_mode_ui(kr.input_mode);
 
             if !kr.eaten
                 && vk == VK_BACK.0
@@ -394,7 +521,7 @@ impl ITfKeyEventSink_Impl for MeiTextService_Impl {
             }
 
             let vk = (wparam.0 & 0xFFFF) as u16;
-            let modifiers = extract_modifiers();
+            let modifiers = extract_modifiers_keydown(lparam);
             let ch = translate_key_char(vk, lparam, modifiers);
 
             let Some(kr) = lock_or_recover(&self.state)
@@ -425,6 +552,9 @@ impl ITfKeyEventSink_Impl for MeiTextService_Impl {
             }
 
             let vk = (wparam.0 & 0xFFFF) as u16;
+            if is_shift_vk(vk) && is_any_mouse_button_down() {
+                return Ok(FALSE);
+            }
             let modifiers = extract_modifiers();
 
             let Some(kr) = lock_or_recover(&self.state)
@@ -448,6 +578,9 @@ impl ITfKeyEventSink_Impl for MeiTextService_Impl {
             }
 
             let vk = (wparam.0 & 0xFFFF) as u16;
+            if is_shift_vk(vk) && lock_or_recover(&self.composition).is_none() {
+                self.refresh_idle_caret(context);
+            }
             let modifiers = extract_modifiers();
 
             let Some(kr) = lock_or_recover(&self.state)
@@ -545,7 +678,12 @@ impl ITfThreadMgrEventSink_Impl for MeiTextService_Impl {
                 lock_or_recover(&self.state).ipc.focus_changed(false);
             }
             if pdimfocus.is_some() {
-                lock_or_recover(&self.state).ipc.focus_changed(true);
+                let mode = {
+                    let mut st = lock_or_recover(&self.state);
+                    st.ipc.focus_changed(true);
+                    st.ipc.last_input_mode()
+                };
+                self.sync_input_mode_ui(mode);
             }
             Ok(())
         })
@@ -577,6 +715,26 @@ impl ITfDisplayAttributeProvider_Impl for MeiTextService_Impl {
             }
         })
     }
+}
+
+fn update_conversion_compartment(
+    thread_mgr: &ITfThreadMgr,
+    client_id: u32,
+    mode: InputModeWire,
+) {
+    let Ok(mgr) = thread_mgr.cast::<ITfCompartmentMgr>() else {
+        return;
+    };
+    let Ok(comp) = (unsafe { mgr.GetCompartment(&GUID_COMPARTMENT_KEYBOARD_INPUTMODE_CONVERSION) })
+    else {
+        return;
+    };
+    let flags: i32 = match mode {
+        InputModeWire::Zh => TF_CONVERSIONMODE_NATIVE as i32,
+        InputModeWire::En => TF_CONVERSIONMODE_ALPHANUMERIC as i32,
+    };
+    let var = VARIANT::from(flags);
+    let _ = unsafe { comp.SetValue(client_id, &var) };
 }
 
 fn is_context_disabled(context: &ITfContext) -> bool {
@@ -616,6 +774,14 @@ fn extract_modifiers() -> KeyModifiers {
         bits |= KeyModifiers::CAPS_LOCK;
     }
     KeyModifiers(bits)
+}
+
+fn extract_modifiers_keydown(lparam: LPARAM) -> KeyModifiers {
+    let mut mods = extract_modifiers();
+    if (lparam.0 & (1 << 30)) != 0 {
+        mods.0 |= KeyModifiers::KEY_REPEAT;
+    }
+    mods
 }
 
 fn translate_key_char(vk: u16, lparam: LPARAM, modifiers: KeyModifiers) -> Option<char> {

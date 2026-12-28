@@ -96,6 +96,9 @@ pub struct ServerDispatcher {
     active_session: Option<u64>,
     next_session_id: u64,
     config: ServerConfig,
+    /// Global synchronized input mode (`Zh` pinyin composition vs `En` direct keyboard pass-through),
+    /// matching default Windows 11 Microsoft Pinyin behavior across windows and sessions.
+    input_mode: InputMode,
 }
 
 impl ServerDispatcher {
@@ -118,6 +121,47 @@ impl ServerDispatcher {
             active_session: None,
             next_session_id: 1,
             config,
+            input_mode: InputMode::Zh,
+        }
+    }
+
+    pub fn input_mode(&self) -> InputMode {
+        self.input_mode
+    }
+
+    /// Updates global input mode across all active sessions and returns a UI snapshot
+    /// with `mode_changed` set when the mode actually changed.
+    pub fn set_global_input_mode(&mut self, mode: InputMode) -> CandidateWindowState {
+        let changed = self.input_mode != mode;
+        self.input_mode = mode;
+        for cs in self.sessions.values_mut() {
+            cs.bare_shift_pending = false;
+            if mode == InputMode::En && cs.session.is_composing() {
+                cs.session.clear();
+            }
+            cs.session.set_input_mode(mode, &mut self.engine);
+        }
+        let mut ui = self
+            .active_session
+            .map(|sid| self.build_ui_state(sid))
+            .unwrap_or_else(|| self.hidden_ui_state());
+        ui.mode_changed = changed;
+        ui
+    }
+
+    /// Toggles global input mode (`Zh` <-> `En`) and returns a UI snapshot.
+    pub fn toggle_global_input_mode(&mut self) -> CandidateWindowState {
+        let next = match self.input_mode {
+            InputMode::Zh => InputMode::En,
+            InputMode::En => InputMode::Zh,
+        };
+        self.set_global_input_mode(next)
+    }
+
+    fn hidden_ui_state(&self) -> CandidateWindowState {
+        CandidateWindowState {
+            input_mode: mode_to_wire(self.input_mode),
+            ..CandidateWindowState::default()
         }
     }
 
@@ -194,7 +238,7 @@ impl ServerDispatcher {
             cs.session.on_focus_lost(&mut self.engine);
             if self.active_session == Some(session_id) {
                 self.active_session = None;
-                return Some(CandidateWindowState::default());
+                return Some(self.hidden_ui_state());
             }
         }
         None
@@ -208,7 +252,8 @@ impl ServerDispatcher {
                 self.next_session_id += 1;
                 let mut cs = ClientSession::new(self.config.page_size);
                 cs.session.set_full_width_punct(self.config.full_width_punct);
-                let mode = mode_to_wire(cs.session.input_mode());
+                cs.session.set_input_mode(self.input_mode, &mut self.engine);
+                let mode = mode_to_wire(self.input_mode);
                 self.sessions.insert(id, cs);
                 (
                     Response::SessionCreated {
@@ -250,7 +295,7 @@ impl ServerDispatcher {
                     cs.session.on_focus_lost(&mut self.engine);
                     let ui = if self.active_session == Some(session_id) {
                         self.active_session = None;
-                        Some(CandidateWindowState::default())
+                        Some(self.hidden_ui_state())
                     } else {
                         None
                     };
@@ -278,25 +323,18 @@ impl ServerDispatcher {
                 cs.session.clear();
                 cs.session.reset_context(&mut self.engine);
                 let ui = if self.active_session == Some(session_id) {
-                    Some(CandidateWindowState::default())
+                    Some(self.hidden_ui_state())
                 } else {
                     None
                 };
                 (Response::Ack, ui)
             }
             Request::SetInputMode { session_id, mode } => {
-                let Some(cs) = self.sessions.get_mut(&session_id) else {
+                if !self.sessions.contains_key(&session_id) {
                     return (Response::Error("unknown session".into()), None);
-                };
-                cs.bare_shift_pending = false;
-                cs.session
-                    .set_input_mode(wire_to_mode(mode), &mut self.engine);
-                let ui = if self.active_session == Some(session_id) {
-                    Some(self.build_ui_state(session_id))
-                } else {
-                    None
-                };
-                (Response::Ack, ui)
+                }
+                let ui = self.set_global_input_mode(wire_to_mode(mode));
+                (Response::Ack, Some(ui))
             }
             Request::ForgetCandidate {
                 session_id,
@@ -376,10 +414,12 @@ impl ServerDispatcher {
         // 1. Bare Shift tap detection (Shift down -> Shift up with no intervening key).
         if is_shift_vk(vk) {
             let cs = self.sessions.get_mut(&session_id).unwrap();
-            let mode = mode_to_wire(cs.session.input_mode());
+            let mode = mode_to_wire(self.input_mode);
             if !is_key_up {
                 // Never eat Shift down so apps keep Shift+Click / Shift+Key semantics.
-                if test_only {
+                // Ignore keyboard auto-repeat so holding Shift after `Shift+Key` never
+                // falsely re-arms the bare-Shift toggle.
+                if test_only && !modifiers.key_repeat() {
                     cs.bare_shift_pending = !modifiers.has_shortcut_mod();
                 }
                 return (
@@ -416,9 +456,21 @@ impl ServerDispatcher {
                 );
             }
             cs.bare_shift_pending = false;
+            // When switching Zh -> En while composing, commit the typed raw letters verbatim
+            // (preserving any already-locked prefix) and close the candidate popup, matching
+            // Windows Microsoft Pinyin's Shift behavior.
             let commit_text = cs.session.commit_raw_without_learning(&mut self.engine);
-            let new_mode = cs.session.toggle_input_mode(&mut self.engine);
-            let ui = Some(self.build_ui_state(session_id));
+            let new_mode = match self.input_mode {
+                InputMode::Zh => InputMode::En,
+                InputMode::En => InputMode::Zh,
+            };
+            self.input_mode = new_mode;
+            for other in self.sessions.values_mut() {
+                other.bare_shift_pending = false;
+                other.session.set_input_mode(new_mode, &mut self.engine);
+            }
+            let mut ui = self.build_ui_state(session_id);
+            ui.mode_changed = true;
             return (
                 Response::Key(KeyResponse {
                     eaten: true,
@@ -426,7 +478,7 @@ impl ServerDispatcher {
                     preedit: None,
                     input_mode: mode_to_wire(new_mode),
                 }),
-                ui,
+                Some(ui),
             );
         }
 
@@ -438,7 +490,7 @@ impl ServerDispatcher {
                 .bare_shift_pending = false;
         } else {
             // Non-Shift key-up events are never consumed.
-            let mode = mode_to_wire(self.sessions[&session_id].session.input_mode());
+            let mode = mode_to_wire(self.input_mode);
             return (
                 Response::Key(KeyResponse {
                     eaten: false,
@@ -450,8 +502,14 @@ impl ServerDispatcher {
             );
         }
 
-        // 2. Ctrl+. toggles full/half-width Chinese punctuation.
-        if vk == VK_OEM_PERIOD && modifiers.ctrl() && !modifiers.alt() && !modifiers.win() {
+        // 2. Ctrl+. toggles full/half-width Chinese punctuation (only in Zh mode; in En direct
+        //    input mode, pass Ctrl+. straight through to host apps such as IDE Quick Fix).
+        if self.input_mode == InputMode::Zh
+            && vk == VK_OEM_PERIOD
+            && modifiers.ctrl()
+            && !modifiers.alt()
+            && !modifiers.win()
+        {
             let cs = self.sessions.get_mut(&session_id).unwrap();
             let mode = mode_to_wire(cs.session.input_mode());
             if !test_only {
@@ -966,10 +1024,10 @@ impl ServerDispatcher {
 
     fn build_ui_state(&self, session_id: u64) -> CandidateWindowState {
         let Some(cs) = self.sessions.get(&session_id) else {
-            return CandidateWindowState::default();
+            return self.hidden_ui_state();
         };
         if cs.ui_less {
-            return CandidateWindowState::default();
+            return self.hidden_ui_state();
         }
         let visible = cs.session.is_composing();
         let items = if visible {
@@ -1006,7 +1064,8 @@ impl ServerDispatcher {
             page: cs.session.page() as u16,
             page_count: cs.session.page_count() as u16,
             highlighted: cs.session.highlighted_in_page() as u8,
-            input_mode: mode_to_wire(cs.session.input_mode()),
+            input_mode: mode_to_wire(self.input_mode),
+            mode_changed: false,
             preedit_text: if visible {
                 cs.session.preedit_display()
             } else {
@@ -1416,5 +1475,168 @@ mod tests {
         };
         assert!(page.visible);
         assert_eq!(page.items.first().map(String::as_str), Some("你好"));
+    }
+
+    fn tap_shift(d: &mut ServerDispatcher, sid: u64) -> (KeyResponse, Option<CandidateWindowState>) {
+        let (Response::Key(sd), _) = d.handle(Request::KeyEvent {
+            session_id: sid,
+            vk: VK_SHIFT,
+            ch: None,
+            modifiers: KeyModifiers(KeyModifiers::SHIFT),
+            is_key_up: false,
+            test_only: true,
+        }) else {
+            panic!();
+        };
+        assert!(!sd.eaten);
+        let (Response::Key(su_test), _) = d.handle(Request::KeyEvent {
+            session_id: sid,
+            vk: VK_SHIFT,
+            ch: None,
+            modifiers: KeyModifiers::default(),
+            is_key_up: true,
+            test_only: true,
+        }) else {
+            panic!();
+        };
+        assert!(su_test.eaten);
+        let (Response::Key(su_exec), ui) = d.handle(Request::KeyEvent {
+            session_id: sid,
+            vk: VK_SHIFT,
+            ch: None,
+            modifiers: KeyModifiers::default(),
+            is_key_up: true,
+            test_only: false,
+        }) else {
+            panic!();
+        };
+        (su_exec, ui)
+    }
+
+    #[test]
+    fn shift_while_composing_commits_raw_letters_and_enters_direct_en_mode() {
+        let mut d = make_dispatcher();
+        let (Response::SessionCreated { session_id: s1, .. }, _) =
+            d.handle(Request::CreateSession { client_pid: 10 })
+        else {
+            panic!();
+        };
+        let (Response::SessionCreated { session_id: s2, .. }, _) =
+            d.handle(Request::CreateSession { client_pid: 20 })
+        else {
+            panic!();
+        };
+
+        // Type "nihao" so the candidate popup is active.
+        for c in "nihao".chars() {
+            let (kr, ui) =
+                send_key(&mut d, s1, c.to_ascii_uppercase() as u16, Some(c), KeyModifiers::default());
+            assert!(kr.eaten);
+            assert!(ui.unwrap().visible);
+        }
+
+        // Tap Shift: commits exact raw letters "nihao", hides candidates, enters En mode globally.
+        let (kr, ui) = tap_shift(&mut d, s1);
+        assert!(kr.eaten);
+        assert_eq!(kr.commit_text.as_deref(), Some("nihao"));
+        assert!(kr.preedit.is_none());
+        assert_eq!(kr.input_mode, InputModeWire::En);
+        let ui = ui.unwrap();
+        assert!(!ui.visible);
+        assert_eq!(ui.input_mode, InputModeWire::En);
+        assert!(ui.mode_changed);
+
+        // Direct input mode passes lowercase letters, punctuation, and Ctrl+. straight through.
+        let (k_a, _) = send_key(&mut d, s1, b'A' as u16, Some('a'), KeyModifiers::default());
+        assert!(!k_a.eaten);
+        let (k_comma, _) = send_key(&mut d, s1, VK_OEM_COMMA, Some(','), KeyModifiers::default());
+        assert!(!k_comma.eaten);
+        let (k_ctrl_dot, _) = send_key(
+            &mut d,
+            s1,
+            VK_OEM_PERIOD,
+            Some('.'),
+            KeyModifiers(KeyModifiers::CTRL),
+        );
+        assert!(!k_ctrl_dot.eaten);
+
+        // Existing session s2 and newly created session s3 inherit En direct-input mode.
+        let (k_s2, _) = send_key(&mut d, s2, b'A' as u16, Some('a'), KeyModifiers::default());
+        assert!(!k_s2.eaten);
+        assert_eq!(k_s2.input_mode, InputModeWire::En);
+        let (Response::SessionCreated { session_id: s3, input_mode }, _) =
+            d.handle(Request::CreateSession { client_pid: 30 })
+        else {
+            panic!();
+        };
+        assert_eq!(input_mode, InputModeWire::En);
+        let (k_s3, _) = send_key(&mut d, s3, b'B' as u16, Some('b'), KeyModifiers::default());
+        assert!(!k_s3.eaten);
+
+        // Focus loss preserves En mode in UI snapshot.
+        let (_, blur_ui) = d.handle(Request::FocusChanged {
+            session_id: s3,
+            focused: false,
+        });
+        assert_eq!(blur_ui.unwrap().input_mode, InputModeWire::En);
+
+        // Tap Shift again returns to Zh mode and resumes Chinese composition.
+        let (kr_back, ui_back) = tap_shift(&mut d, s1);
+        assert_eq!(kr_back.input_mode, InputModeWire::Zh);
+        assert!(kr_back.commit_text.is_none());
+        let ui_back = ui_back.unwrap();
+        assert_eq!(ui_back.input_mode, InputModeWire::Zh);
+        assert!(ui_back.mode_changed);
+        let (k_zh, ui_zh) = send_key(&mut d, s1, b'N' as u16, Some('n'), KeyModifiers::default());
+        assert!(k_zh.eaten);
+        assert!(ui_zh.unwrap().visible);
+    }
+
+    #[test]
+    fn shift_key_repeat_after_combo_does_not_toggle_mode() {
+        let mut d = make_dispatcher();
+        let (Response::SessionCreated { session_id: sid, .. }, _) =
+            d.handle(Request::CreateSession { client_pid: 99 })
+        else {
+            panic!();
+        };
+
+        // Initial Shift down -> Shift+A -> auto-repeat Shift down -> Shift up.
+        let _ = d.handle(Request::KeyEvent {
+            session_id: sid,
+            vk: VK_SHIFT,
+            ch: None,
+            modifiers: KeyModifiers(KeyModifiers::SHIFT),
+            is_key_up: false,
+            test_only: true,
+        });
+        let _ = send_key(
+            &mut d,
+            sid,
+            b'A' as u16,
+            Some('A'),
+            KeyModifiers(KeyModifiers::SHIFT),
+        );
+        // Key-repeat WM_KEYDOWN for Shift must NOT re-arm bare_shift_pending.
+        let _ = d.handle(Request::KeyEvent {
+            session_id: sid,
+            vk: VK_SHIFT,
+            ch: None,
+            modifiers: KeyModifiers(KeyModifiers::SHIFT | KeyModifiers::KEY_REPEAT),
+            is_key_up: false,
+            test_only: true,
+        });
+        let (Response::Key(su), _) = d.handle(Request::KeyEvent {
+            session_id: sid,
+            vk: VK_SHIFT,
+            ch: None,
+            modifiers: KeyModifiers::default(),
+            is_key_up: true,
+            test_only: true,
+        }) else {
+            panic!();
+        };
+        assert!(!su.eaten);
+        assert_eq!(su.input_mode, InputModeWire::Zh);
     }
 }
