@@ -52,6 +52,6 @@ if ($hadLockedFiles) {
     Write-Warning "Some files (typically mei_tsf.dll) are still loaded by active desktop apps."
     Write-Host "Sign out / restart Windows (or close apps using the IME), then delete '$InstallDir'."
 } else {
-    Write-Host "mei uninstalled cleanly." -ForegroundColor Green
+    Write-Host "MEI uninstalled cleanly." -ForegroundColor Green
 }
 Write-Host "Preserved user memory at: $env:APPDATA\Mei\user.wal"

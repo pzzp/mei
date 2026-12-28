@@ -121,7 +121,7 @@ impl ServerConfig {
             "none"
         };
         format!(
-            "# mei 配置（可在托盘图标右键菜单中修改，或手动编辑后重启 mei-server）\n\
+            "# MEI 配置（可在任务栏「中/英」图标右键菜单中修改，或手动编辑后重启 mei-server）\n\
              # 翻页快捷键: comma_period (,/.), minus_equal (-/=), both (同时启用)\n\
              page_keys = {}\n\
              # 每页候选数量 (5..=9)\n\

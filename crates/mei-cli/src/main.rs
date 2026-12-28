@@ -20,7 +20,7 @@ use std::path::{Path, PathBuf};
 use std::time::Instant;
 
 #[derive(Parser)]
-#[command(name = "mei", about = "mei high-performance full-pinyin & ZH/EN mixed IME")]
+#[command(name = "mei", about = "MEI high-performance full-pinyin & ZH/EN mixed IME")]
 struct Cli {
     #[command(subcommand)]
     command: Commands,

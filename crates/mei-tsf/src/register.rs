@@ -26,7 +26,7 @@ use crate::dll_hmodule;
 use crate::guids::{CLSID_MEI_TEXT_SERVICE, GUID_MEI_PROFILE_ZH_CN, format_guid_braced};
 
 const LANGID_ZH_CN: u16 = 0x0804;
-const PROFILE_DESCRIPTION: &str = "mei 输入法";
+const PROFILE_DESCRIPTION: &str = "MEI 输入法";
 
 const TIP_CATEGORIES: [GUID; 5] = [
     GUID_TFCAT_TIP_KEYBOARD,

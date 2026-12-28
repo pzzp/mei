@@ -60,7 +60,7 @@ impl MeiDisplayAttributeInfo {
     pub fn new_input() -> ITfDisplayAttributeInfo {
         Self::new(
             GUID_MEI_DISPLAY_ATTR_INPUT,
-            "Mei Input",
+            "MEI Input",
             input_default_attr(),
         )
         .into()
@@ -69,7 +69,7 @@ impl MeiDisplayAttributeInfo {
     pub fn new_locked() -> ITfDisplayAttributeInfo {
         Self::new(
             GUID_MEI_DISPLAY_ATTR_LOCKED,
-            "Mei Locked",
+            "MEI Locked",
             locked_default_attr(),
         )
         .into()

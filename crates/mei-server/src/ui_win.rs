@@ -232,7 +232,7 @@ impl CandidateWindow {
                 return Err(io::Error::last_os_error());
             }
 
-            let title = to_wide("mei");
+            let title = to_wide("MEI");
             let hwnd = unsafe {
                 CreateWindowExW(
                     WS_EX_TOPMOST | WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW,
@@ -1342,7 +1342,7 @@ fn show_popup_menu(state: &WindowState, hwnd: HWND, x: i32, y: i32) {
     append_separator(root);
     append_menu_item(root, menu_cmd::OPEN_CONFIG_DIR as usize, "打开配置与词库目录...", false);
     append_separator(root);
-    append_menu_item(root, menu_cmd::EXIT as usize, "退出 mei 输入法", false);
+    append_menu_item(root, menu_cmd::EXIT as usize, "退出 MEI 输入法", false);
 
     let (px, py) = if x == 0 && y == 0 {
         let mut pt = POINT::default();

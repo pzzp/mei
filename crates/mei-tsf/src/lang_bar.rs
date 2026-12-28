@@ -169,7 +169,7 @@ impl ITfLangBarItem_Impl for MeiLangBarButton_Impl {
                 ulSort: 0,
                 szDescription: [0u16; 32],
             };
-            let desc = "mei 中/英输入模式";
+            let desc = "MEI 中/英输入模式";
             for (dst, src) in info.szDescription.iter_mut().take(31).zip(desc.encode_utf16()) {
                 *dst = src;
             }
@@ -207,8 +207,8 @@ impl ITfLangBarItem_Impl for MeiLangBarButton_Impl {
         catch_unwind_res(|| {
             let mode = lock_or_recover(&self.state).mode;
             let text = match mode {
-                InputModeWire::Zh => "mei 输入法：中文拼音（左键/Shift 切换中英，右键打开菜单）",
-                InputModeWire::En => "mei 输入法：英文直接输入（左键/Shift 切换中英，右键打开菜单）",
+                InputModeWire::Zh => "MEI 输入法：中文拼音（左键/Shift 切换中英，右键打开菜单）",
+                InputModeWire::En => "MEI 输入法：英文直接输入（左键/Shift 切换中英，右键打开菜单）",
             };
             Ok(BSTR::from(text))
         })
@@ -405,7 +405,7 @@ impl ITfLangBarItemButton_Impl for MeiLangBarButton_Impl {
             add_tf_separator(menu);
             add_tf_item(menu, menu_cmd::OPEN_CONFIG_DIR, "打开配置与词库目录...", 0);
             add_tf_separator(menu);
-            add_tf_item(menu, menu_cmd::EXIT, "退出 mei 输入法", 0);
+            add_tf_item(menu, menu_cmd::EXIT, "退出 MEI 输入法", 0);
             Ok(())
         })
     }

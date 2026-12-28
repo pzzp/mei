@@ -322,7 +322,7 @@ impl EmojiPicker {
         let sym_fmt = create_format(dwrite, "Cambria Math", 18.0, DWRITE_FONT_WEIGHT_NORMAL, true)
             .or_else(|_| create_format(dwrite, "Segoe UI", 17.0, DWRITE_FONT_WEIGHT_NORMAL, true))?;
 
-        let title = to_wide("mei Emoji");
+        let title = to_wide("MEI Emoji");
         let hwnd = unsafe {
             CreateWindowExW(
                 WS_EX_TOPMOST | WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW,
@@ -634,7 +634,7 @@ impl PickerInner {
                 bottom: HEADER_H,
             };
             target.FillRectangle(&hdr, &res.header_bg);
-            let title_u16: Vec<u16> = "mei Emoji / 符号".encode_utf16().collect();
+            let title_u16: Vec<u16> = "MEI Emoji / 符号".encode_utf16().collect();
             let title_rc = D2D_RECT_F {
                 left: PAD_X,
                 top: 0.0,

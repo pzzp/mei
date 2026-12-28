@@ -57,7 +57,7 @@ impl Drop for MeiCandidateListUIElement {
 
 impl ITfUIElement_Impl for MeiCandidateListUIElement_Impl {
     fn GetDescription(&self) -> Result<BSTR> {
-        catch_unwind_res(|| Ok(BSTR::from("Mei Candidate List")))
+        catch_unwind_res(|| Ok(BSTR::from("MEI Candidate List")))
     }
 
     fn GetGUID(&self) -> Result<GUID> {
