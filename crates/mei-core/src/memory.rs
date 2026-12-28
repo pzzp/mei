@@ -73,6 +73,18 @@ impl Default for MemoryConfig {
     }
 }
 
+/// Per-decode precomputed Dirichlet normalization constants for `UserMemory`.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct MemoryEvalCache {
+    pub(crate) n_total: f32,
+    pub(crate) ln_m1: f32,
+    pub(crate) ln_m1_plus_n: f32,
+    pub(crate) ln_zero_r: f32,
+    pub(crate) m2: f32,
+    pub(crate) ln_m2: f32,
+    pub(crate) has_bigrams: bool,
+}
+
 #[derive(Debug, Clone)]
 pub struct UserWordEntry {
     pub word: String,
@@ -195,6 +207,21 @@ impl UserMemory {
     }
 
     #[inline]
+    pub fn has_zh_words(&self) -> bool {
+        !self.zh_unigrams.is_empty()
+    }
+
+    #[inline]
+    pub fn has_en_words(&self) -> bool {
+        !self.en_unigrams.is_empty()
+    }
+
+    #[inline]
+    pub fn has_tombstones(&self) -> bool {
+        !self.tombstones.is_empty()
+    }
+
+    #[inline]
     pub fn zh_word_count(&self) -> usize {
         self.zh_unigrams.values().map(Vec::len).sum()
     }
@@ -210,8 +237,93 @@ impl UserMemory {
     }
 
     #[inline]
+    pub fn is_tombstoned_hash(&self, word_hash: u64) -> bool {
+        !self.tombstones.is_empty() && self.tombstones.contains(&word_hash)
+    }
+
+    #[inline]
     pub fn is_tombstoned(&self, word: &str) -> bool {
         !self.tombstones.is_empty() && self.tombstones.contains(&hash_word(word))
+    }
+
+    /// Precomputes per-decode Dirichlet constants once so hot Viterbi/pruning loops avoid
+    /// repeating `powf()` and `ln()` on every word edge.
+    #[inline]
+    pub(crate) fn eval_cache(&self) -> MemoryEvalCache {
+        let n_total = self.total_unigram_mass();
+        let m1 = self.cfg.unigram_prior;
+        let ln_m1 = m1.ln();
+        let ln_m1_plus_n = (m1 + n_total).ln();
+        MemoryEvalCache {
+            n_total,
+            ln_m1,
+            ln_m1_plus_n,
+            ln_zero_r: ln_m1 - ln_m1_plus_n,
+            m2: self.cfg.bigram_prior,
+            ln_m2: self.cfg.bigram_prior.ln(),
+            has_bigrams: !self.bigram_out.is_empty(),
+        }
+    }
+
+    #[inline]
+    pub(crate) fn adapt_unigram_ln_cached(
+        &self,
+        cache: &MemoryEvalCache,
+        lm_score: f32,
+        static_unigram_ln: f32,
+        unigram_count: f32,
+    ) -> f32 {
+        if cache.n_total <= 0.0 {
+            return lm_score;
+        }
+        let ln_r = if unigram_count > 0.0 {
+            log_add_exp(cache.ln_m1 + static_unigram_ln, unigram_count.ln())
+                - static_unigram_ln
+                - cache.ln_m1_plus_n
+        } else {
+            cache.ln_zero_r
+        };
+        (lm_score + ln_r).min(0.0)
+    }
+
+    #[inline]
+    pub(crate) fn adapt_transition_ln_cached(
+        &self,
+        cache: &MemoryEvalCache,
+        lm_score: f32,
+        static_unigram_ln: f32,
+        unigram_count: f32,
+        prev_hash: u64,
+        curr_hash: u64,
+    ) -> (f32, f32) {
+        let post_ln =
+            self.adapt_unigram_ln_cached(cache, lm_score, static_unigram_ln, unigram_count);
+        let unigram_delta = post_ln - lm_score;
+
+        if prev_hash == 0 || !cache.has_bigrams {
+            return (unigram_delta, 0.0);
+        }
+        let c_out = match self.bigram_out.get(&prev_hash) {
+            Some(e) => self.decayed(e.score, e.last_tick),
+            None => return (unigram_delta, 0.0),
+        };
+        if c_out <= 0.0 {
+            return (unigram_delta, 0.0);
+        }
+        let c_bg = if self.is_tombstoned_hash(curr_hash) {
+            0.0
+        } else {
+            match self.bigrams.get(&(prev_hash, curr_hash)) {
+                Some((_, _, e)) => self.decayed(e.score, e.last_tick),
+                None => 0.0,
+            }
+        };
+        let final_ln = if c_bg > 0.0 {
+            log_add_exp(cache.ln_m2 + post_ln, c_bg.ln()) - (cache.m2 + c_out).ln()
+        } else {
+            post_ln + cache.ln_m2 - (cache.m2 + c_out).ln()
+        };
+        (unigram_delta, final_ln - post_ln)
     }
 
     #[inline]
@@ -396,11 +508,21 @@ impl UserMemory {
 
     /// Returns decayed user count `c(word)` for an English entry (or `0.0` if absent/tombstoned).
     pub fn en_unigram_count(&self, word: &str) -> f32 {
-        if self.is_tombstoned(word) {
+        if self.en_unigrams.is_empty() || self.is_tombstoned(word) {
             return 0.0;
         }
-        let lower = word.to_ascii_lowercase();
-        let Some(entries) = self.en_unigrams.get(&lower) else {
+        let entries = if word.len() <= 32 && word.is_ascii() {
+            let mut buf = [0u8; 32];
+            for (dst, &b) in buf.iter_mut().zip(word.as_bytes()) {
+                *dst = b.to_ascii_lowercase();
+            }
+            let lower = std::str::from_utf8(&buf[..word.len()]).expect("ascii");
+            self.en_unigrams.get(lower)
+        } else {
+            let lower = word.to_ascii_lowercase();
+            self.en_unigrams.get(&lower)
+        };
+        let Some(entries) = entries else {
             return 0.0;
         };
         for e in entries {

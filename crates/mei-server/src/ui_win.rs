@@ -19,6 +19,7 @@ use std::io;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicIsize, Ordering};
 use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 use windows::Win32::Foundation::{
     D2DERR_RECREATE_TARGET, ERROR_CLASS_ALREADY_EXISTS, GetLastError, HINSTANCE, HWND, LPARAM,
     LRESULT, POINT, RECT, S_FALSE, S_OK, WPARAM,
@@ -29,9 +30,10 @@ use windows::Win32::Graphics::Direct2D::Common::{
 use windows::Win32::Graphics::Direct2D::{
     D2D1_DRAW_TEXT_OPTIONS_ENABLE_COLOR_FONT, D2D1_DRAW_TEXT_OPTIONS_NONE,
     D2D1_FACTORY_TYPE_SINGLE_THREADED, D2D1_FEATURE_LEVEL_DEFAULT,
-    D2D1_HWND_RENDER_TARGET_PROPERTIES, D2D1_PRESENT_OPTIONS_NONE, D2D1_RENDER_TARGET_PROPERTIES,
-    D2D1_RENDER_TARGET_TYPE_DEFAULT, D2D1_RENDER_TARGET_USAGE_NONE, D2D1_ROUNDED_RECT,
-    D2D1CreateFactory, ID2D1Factory, ID2D1HwndRenderTarget, ID2D1SolidColorBrush,
+    D2D1_HWND_RENDER_TARGET_PROPERTIES, D2D1_PRESENT_OPTIONS_IMMEDIATELY,
+    D2D1_RENDER_TARGET_PROPERTIES, D2D1_RENDER_TARGET_TYPE_DEFAULT,
+    D2D1_RENDER_TARGET_USAGE_NONE, D2D1_ROUNDED_RECT, D2D1CreateFactory, ID2D1Factory,
+    ID2D1HwndRenderTarget, ID2D1SolidColorBrush,
 };
 use windows::Win32::Graphics::DirectWrite::{
     DWRITE_FACTORY_TYPE_SHARED, DWRITE_FONT_STRETCH_NORMAL, DWRITE_FONT_STYLE_NORMAL,
@@ -354,6 +356,12 @@ impl CandidateWindow {
             )
             .ok();
 
+            let mut digit_metrics = [(0.0f32, 0.0f32); MAX_CANDIDATES_PER_PAGE];
+            for (i, slot) in digit_metrics.iter_mut().enumerate() {
+                let digit = [u16::from(b'1') + i as u16];
+                *slot = measure_text(&dwrite, &cand_fmt, &digit);
+            }
+
             let state = Box::new(WindowState {
                 hwnd_atomic,
                 menu_hwnd,
@@ -365,12 +373,14 @@ impl CandidateWindow {
                 shutdown,
                 config_path,
                 tray_menu_open: Cell::new(false),
+                d3d_fullscreen_cache: Cell::new(None),
                 inner: RefCell::new(RenderState {
                     d2d,
                     dwrite,
                     cand_fmt,
                     meta_fmt,
                     toast_fmt,
+                    digit_metrics,
                     render: None,
                     menu_render: None,
                     toast_render: None,
@@ -506,6 +516,8 @@ struct RenderState {
     cand_fmt: IDWriteTextFormat,
     meta_fmt: IDWriteTextFormat,
     toast_fmt: IDWriteTextFormat,
+    /// Pre-measured `(width, height)` for candidate index digits `'1'..='9'`.
+    digit_metrics: [(f32, f32); MAX_CANDIDATES_PER_PAGE],
     render: Option<RenderResources>,
     menu_render: Option<MenuRenderResources>,
     toast_render: Option<ToastRenderResources>,
@@ -530,6 +542,8 @@ struct WindowState {
     shutdown: Arc<AtomicBool>,
     config_path: PathBuf,
     tray_menu_open: Cell<bool>,
+    /// Throttles `SHQueryUserNotificationState()` Shell RPCs during active typing.
+    d3d_fullscreen_cache: Cell<Option<(Instant, bool)>>,
     inner: RefCell<RenderState>,
 }
 
@@ -612,7 +626,7 @@ impl RenderState {
         let mut cand_row_h = 0.0f32;
         for (i, item) in state.items.iter().take(MAX_CANDIDATES_PER_PAGE).enumerate() {
             let num_u16 = [u16::from(b'1') + i as u16];
-            let (num_w, num_h) = measure_text(&self.dwrite, &self.cand_fmt, &num_u16);
+            let (num_w, num_h) = self.digit_metrics[i];
             let text_u16: Vec<u16> = item.text.encode_utf16().collect();
             let (text_w, text_h) = measure_text(&self.dwrite, &self.cand_fmt, &text_u16);
             let item_w = ITEM_PAD_X + num_w + NUM_TEXT_GAP + text_w + ITEM_PAD_X;
@@ -730,7 +744,7 @@ impl RenderState {
                 width: self.phys_size.0,
                 height: self.phys_size.1,
             },
-            presentOptions: D2D1_PRESENT_OPTIONS_NONE,
+            presentOptions: D2D1_PRESENT_OPTIONS_IMMEDIATELY,
         };
         let target = unsafe { self.d2d.CreateHwndRenderTarget(&rt_props, &hwnd_props) }?;
         let brush = |c: D2D1_COLOR_F| unsafe { target.CreateSolidColorBrush(&c, None) };
@@ -865,7 +879,7 @@ impl RenderState {
                 width: phys_size.0,
                 height: phys_size.1,
             },
-            presentOptions: D2D1_PRESENT_OPTIONS_NONE,
+            presentOptions: D2D1_PRESENT_OPTIONS_IMMEDIATELY,
         };
         let target = unsafe { self.d2d.CreateHwndRenderTarget(&rt_props, &hwnd_props) }?;
         let brush = |c: D2D1_COLOR_F| unsafe { target.CreateSolidColorBrush(&c, None) };
@@ -988,7 +1002,7 @@ impl RenderState {
                 width: phys_size.0,
                 height: phys_size.1,
             },
-            presentOptions: D2D1_PRESENT_OPTIONS_NONE,
+            presentOptions: D2D1_PRESENT_OPTIONS_IMMEDIATELY,
         };
         let target = unsafe { self.d2d.CreateHwndRenderTarget(&rt_props, &hwnd_props) }?;
         let brush = |c: D2D1_COLOR_F| unsafe { target.CreateSolidColorBrush(&c, None) };
@@ -1477,6 +1491,20 @@ fn show_mode_toast(state: &WindowState, mode: InputModeWire, caret: mei_ipc::Car
     }
 }
 
+fn is_d3d_exclusive_fullscreen(state: &WindowState) -> bool {
+    const CACHE_TTL: Duration = Duration::from_millis(1000);
+    let now = Instant::now();
+    if let Some((checked_at, cached)) = state.d3d_fullscreen_cache.get()
+        && now.duration_since(checked_at) < CACHE_TTL
+    {
+        return cached;
+    }
+    let is_d3d = unsafe { SHQueryUserNotificationState() }
+        .is_ok_and(|s| s == QUNS_RUNNING_D3D_FULL_SCREEN);
+    state.d3d_fullscreen_cache.set(Some((now, is_d3d)));
+    is_d3d
+}
+
 /// Computes popup screen rect, updates layout/hit rects, then moves or hides `hwnd`
 /// without holding a `RefCell` borrow across re-entrant Win32 calls.
 ///
@@ -1488,8 +1516,7 @@ fn apply_ui_state(state: &WindowState, hwnd: HWND, next: CandidateWindowState) {
     let next_caret = next.caret;
     let show_candidates = next.visible && !next.items.is_empty();
 
-    let d3d_exclusive_fullscreen = unsafe { SHQueryUserNotificationState() }
-        .is_ok_and(|s| s == QUNS_RUNNING_D3D_FULL_SCREEN);
+    let d3d_exclusive_fullscreen = is_d3d_exclusive_fullscreen(state);
 
     if show_candidates || d3d_exclusive_fullscreen {
         hide_mode_toast(state);
@@ -1501,14 +1528,14 @@ fn apply_ui_state(state: &WindowState, hwnd: HWND, next: CandidateWindowState) {
         let Ok(mut inner) = state.inner.try_borrow_mut() else {
             return;
         };
-        inner.current = next;
-        if d3d_exclusive_fullscreen || !inner.current.visible || inner.current.items.is_empty() {
+        if d3d_exclusive_fullscreen || !next.visible || next.items.is_empty() {
+            inner.current = next;
             inner.layout = None;
             inner.hit_rects.clear();
             let was_shown = std::mem::replace(&mut inner.popup_shown, false);
             (None, was_shown)
         } else {
-            let caret = inner.current.caret;
+            let caret = next.caret;
             let anchor =
                 if caret.left == 0 && caret.top == 0 && caret.right == 0 && caret.bottom == 0 {
                     let mut pt = POINT::default();
@@ -1546,8 +1573,8 @@ fn apply_ui_state(state: &WindowState, hwnd: HWND, next: CandidateWindowState) {
 
             let dpi = resolve_monitor_dpi(hmon, hwnd, caret.dpi);
             inner.dpi = dpi;
-            let current_snapshot = inner.current.clone();
-            let layout = inner.compute_layout(&current_snapshot);
+            let layout = inner.compute_layout(&next);
+            inner.current = next;
             let scale = dpi as f32 / 96.0;
             let phys_w = (layout.width_dip * scale).ceil().max(1.0) as i32;
             let phys_h = (layout.height_dip * scale).ceil().max(1.0) as i32;

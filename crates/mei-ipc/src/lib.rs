@@ -32,16 +32,52 @@ pub mod menu_cmd {
     pub const EXIT: u32 = 2099;
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[repr(u8)]
+pub enum PageKeysWire {
+    CommaPeriod = 0,
+    MinusEqual = 1,
+    Both = 2,
+}
+
+impl PageKeysWire {
+    fn from_u8(v: u8) -> io::Result<Self> {
+        match v {
+            0 => Ok(Self::CommaPeriod),
+            1 => Ok(Self::MinusEqual),
+            2 => Ok(Self::Both),
+            _ => Err(invalid_data("invalid PageKeysWire")),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[repr(u8)]
+pub enum FuzzyWire {
+    None = 0,
+    Common = 1,
+    All = 2,
+}
+
+impl FuzzyWire {
+    fn from_u8(v: u8) -> io::Result<Self> {
+        match v {
+            0 => Ok(Self::None),
+            1 => Ok(Self::Common),
+            2 => Ok(Self::All),
+            _ => Err(invalid_data("invalid FuzzyWire")),
+        }
+    }
+}
+
 /// Snapshot of live settings used to populate checkmarks in the taskbar `中`/`英` right-click menu.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct MenuStateWire {
     pub input_mode: InputModeWire,
-    /// `0` = `,/.`, `1` = `-/=`, `2` = both.
-    pub page_keys: u8,
+    pub page_keys: PageKeysWire,
     /// Candidates per page (`5..=9`).
     pub page_size: u8,
-    /// `0` = none, `1` = common, `2` = all.
-    pub fuzzy: u8,
+    pub fuzzy: FuzzyWire,
     pub full_width_punct: bool,
 }
 
@@ -49,9 +85,9 @@ impl Default for MenuStateWire {
     fn default() -> Self {
         Self {
             input_mode: InputModeWire::Zh,
-            page_keys: 0,
+            page_keys: PageKeysWire::CommaPeriod,
             page_size: 7,
-            fuzzy: 0,
+            fuzzy: FuzzyWire::None,
             full_width_punct: true,
         }
     }
@@ -306,8 +342,18 @@ pub fn write_frame<W: Write>(w: &mut W, payload: &[u8]) -> io::Result<()> {
         return Err(invalid_data("frame payload length out of bounds"));
     }
     let len = payload.len() as u32;
-    w.write_all(&len.to_le_bytes())?;
-    w.write_all(payload)?;
+    let hdr = len.to_le_bytes();
+    // Coalesce typical small IPC frames into one stack buffer so unbuffered Named Pipe
+    // handles perform a single `WriteFile` syscall instead of two.
+    if payload.len() <= 1020 {
+        let mut stack = [0u8; 1024];
+        stack[..4].copy_from_slice(&hdr);
+        stack[4..4 + payload.len()].copy_from_slice(payload);
+        w.write_all(&stack[..4 + payload.len()])?;
+    } else {
+        w.write_all(&hdr)?;
+        w.write_all(payload)?;
+    }
     w.flush()
 }
 
@@ -749,9 +795,9 @@ pub fn encode_response(resp: &Response) -> io::Result<Vec<u8>> {
         Response::MenuState(m) => {
             let mut e = Encoder::new(6);
             e.u8(m.input_mode as u8);
-            e.u8(m.page_keys);
+            e.u8(m.page_keys as u8);
             e.u8(m.page_size);
-            e.u8(m.fuzzy);
+            e.u8(m.fuzzy as u8);
             e.bool(m.full_width_punct);
             e.finish()
         }
@@ -818,9 +864,9 @@ pub fn decode_response(buf: &[u8]) -> io::Result<Response> {
         }
         6 => Response::MenuState(MenuStateWire {
             input_mode: InputModeWire::from_u8(d.u8()?)?,
-            page_keys: d.u8()?,
+            page_keys: PageKeysWire::from_u8(d.u8()?)?,
             page_size: d.u8()?,
-            fuzzy: d.u8()?,
+            fuzzy: FuzzyWire::from_u8(d.u8()?)?,
             full_width_punct: d.bool()?,
         }),
         _ => return Err(invalid_data("unknown Response tag")),
@@ -939,9 +985,9 @@ mod tests {
             }),
             Response::MenuState(MenuStateWire {
                 input_mode: InputModeWire::En,
-                page_keys: 2,
+                page_keys: PageKeysWire::Both,
                 page_size: 9,
-                fuzzy: 1,
+                fuzzy: FuzzyWire::Common,
                 full_width_punct: false,
             }),
         ];

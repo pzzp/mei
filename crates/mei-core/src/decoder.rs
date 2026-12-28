@@ -5,12 +5,84 @@ use crate::dag::{DagConfig, EdgeKind, SyllableDag, MAX_INPUT_LEN};
 use crate::dict::{EnDict, ZhDict};
 use crate::format::{en_char_to_bit, hash_word, log_add_exp, LmBigram};
 use crate::lm::StaticLm;
-use crate::memory::{Lang, LearnedSegment, UserMemory};
+use crate::memory::{Lang, LearnedSegment, MemoryEvalCache, UserMemory};
 use crate::syllable::{pack_initial_bytes, SyllableId};
 use crate::symbols::SymbolTable;
 use std::cmp::Ordering;
 use std::collections::{BinaryHeap, HashMap, HashSet};
+use std::hash::{BuildHasherDefault, Hasher};
 use std::time::Instant;
+
+/// Fast non-cryptographic hasher for per-decode scratch maps/sets (zero external crates).
+#[derive(Default)]
+struct FastHasher(u64);
+
+impl Hasher for FastHasher {
+    #[inline]
+    fn finish(&self) -> u64 {
+        self.0
+    }
+
+    #[inline]
+    fn write(&mut self, bytes: &[u8]) {
+        let mut h = self.0;
+        for &b in bytes {
+            h = h.wrapping_mul(0x517c_c1b7_2722_0a95) ^ (b as u64);
+        }
+        self.0 = h;
+    }
+
+    #[inline]
+    fn write_u64(&mut self, i: u64) {
+        self.0 = self.0.wrapping_mul(0x517c_c1b7_2722_0a95) ^ i;
+    }
+
+    #[inline]
+    fn write_u16(&mut self, i: u16) {
+        self.0 = self.0.wrapping_mul(0x517c_c1b7_2722_0a95) ^ (i as u64);
+    }
+
+    #[inline]
+    fn write_u8(&mut self, i: u8) {
+        self.0 = self.0.wrapping_mul(0x517c_c1b7_2722_0a95) ^ (i as u64);
+    }
+}
+
+type FastHashMap<K, V> = HashMap<K, V, BuildHasherDefault<FastHasher>>;
+type FastHashSet<K> = HashSet<K, BuildHasherDefault<FastHasher>>;
+
+/// Stack-inlined syllable list (max 8 syllables, matching `walk_zh_dict` depth cap)
+/// eliminating per-edge `Vec<SyllableId>` heap allocations during lattice construction.
+#[derive(Debug, Clone, Copy)]
+struct SmallSyls {
+    data: [SyllableId; 8],
+    len: u8,
+}
+
+impl SmallSyls {
+    #[inline]
+    fn from_slice(s: &[SyllableId]) -> Self {
+        let n = s.len().min(8);
+        let mut data = [SyllableId::ROOT; 8];
+        data[..n].copy_from_slice(&s[..n]);
+        Self { data, len: n as u8 }
+    }
+
+    #[inline]
+    fn as_slice(&self) -> &[SyllableId] {
+        &self.data[..self.len as usize]
+    }
+
+    #[inline]
+    fn is_empty(self) -> bool {
+        self.len == 0
+    }
+
+    #[inline]
+    fn to_vec(self) -> Vec<SyllableId> {
+        self.as_slice().to_vec()
+    }
+}
 
 #[derive(Debug, Clone)]
 pub struct DecoderConfig {
@@ -59,24 +131,30 @@ impl Default for DecoderConfig {
 }
 
 /// One candidate word edge in the unified `WordLattice`.
+/// Zero-copy: borrows `text` directly from `Lexicon`, `UserMemory`, or `input`, and
+/// stores up to 8 syllables inline on the stack.
 #[derive(Debug, Clone)]
-pub struct WordEdge {
-    pub start: usize,
-    pub end: usize,
-    pub text: String,
-    pub text_hash: u64,
-    pub char_count: u8,
-    pub lang: Lang,
-    pub syllables: Vec<SyllableId>,
-    pub static_unigram_ln: f32,
-    pub lm_id: Option<u32>,
-    pub pinyin_penalty: f32,
-    pub tomb_penalty: f32,
-    pub user_unigram_count: f32,
-    pub explicit_en_case: bool,
-    pub is_prefix_completion: bool,
-    pub from_user_dict: bool,
-    pub lm_calibrated: bool,
+struct WordEdge<'a> {
+    start: usize,
+    end: usize,
+    text: &'a str,
+    text_hash: u64,
+    char_count: u8,
+    lang: Lang,
+    syllables: SmallSyls,
+    static_unigram_ln: f32,
+    uni_lm_score: f32,
+    uni_static_ln: f32,
+    uni_reading_adj: f32,
+    unigram_score: f32,
+    lm_id: Option<u32>,
+    pinyin_penalty: f32,
+    tomb_penalty: f32,
+    user_unigram_count: f32,
+    explicit_en_case: bool,
+    is_prefix_completion: bool,
+    from_user_dict: bool,
+    lm_calibrated: bool,
 }
 
 /// A decoded candidate ready for display and selection.
@@ -187,11 +265,13 @@ pub fn decode(
         };
     }
 
+    let mem_cache = memory.eval_cache();
     let dag = SyllableDag::build(eff_input, &cfg.dag);
-    let edges = build_word_lattice(eff_input, &dag, lex, memory, cfg);
+    let edges = build_word_lattice(eff_input, &dag, lex, memory, &mem_cache, cfg);
     let lattice_edges = edges.len();
 
-    let (nbest_paths, suffix_h) = solve_nbest(eff_input, prev_context, &edges, lex, memory, cfg);
+    let (nbest_paths, suffix_h) =
+        solve_nbest(eff_input, prev_context, &edges, lex, memory, &mem_cache, cfg);
     let (mut candidates, top_trace) = mix_candidates(
         raw_input,
         eff_input,
@@ -202,6 +282,7 @@ pub fn decode(
         &suffix_h,
         lex,
         memory,
+        &mem_cache,
         cfg,
     );
 
@@ -225,9 +306,13 @@ pub fn decode(
 /// single characters incur a `-12.0` penalty so they stay reachable via paging
 /// without perturbing `static_unigram_ln` or `reading_adj`.
 #[inline]
-fn apply_tombstone(text: &str, memory: &UserMemory) -> Option<(u8, f32)> {
-    let char_count = text.chars().count();
-    let tomb = memory.is_tombstoned(text);
+fn apply_tombstone(text: &str, text_hash: u64, memory: &UserMemory) -> Option<(u8, f32)> {
+    let char_count = if text.is_ascii() {
+        text.len()
+    } else {
+        text.chars().count()
+    };
+    let tomb = memory.is_tombstoned_hash(text_hash);
     if tomb && char_count > 1 {
         return None;
     }
@@ -235,17 +320,17 @@ fn apply_tombstone(text: &str, memory: &UserMemory) -> Option<(u8, f32)> {
     Some((char_count.min(255) as u8, tomb_penalty))
 }
 
-struct LatticeBuilder {
-    edges: Vec<WordEdge>,
+struct LatticeBuilder<'a> {
+    edges: Vec<WordEdge<'a>>,
     /// Maps `(start, end, lang, text_hash)` -> `(edge_index, has_static_dict_source)`.
-    dedup: HashMap<(u16, u16, u8, u64), (usize, bool)>,
+    dedup: FastHashMap<(u16, u16, u8, u64), (usize, bool)>,
 }
 
-impl LatticeBuilder {
+impl<'a> LatticeBuilder<'a> {
     fn with_capacity(cap: usize) -> Self {
         Self {
             edges: Vec::with_capacity(cap),
-            dedup: HashMap::with_capacity(cap),
+            dedup: FastHashMap::with_capacity_and_hasher(cap, Default::default()),
         }
     }
 
@@ -254,7 +339,7 @@ impl LatticeBuilder {
         &mut self,
         start: usize,
         end: usize,
-        text: &str,
+        text: &'a str,
         lang: Lang,
         syllables: &[SyllableId],
         static_unigram_ln: f32,
@@ -266,10 +351,10 @@ impl LatticeBuilder {
         lm_calibrated: bool,
         memory: &UserMemory,
     ) {
-        let Some((char_count, tomb_penalty)) = apply_tombstone(text, memory) else {
+        let text_hash = hash_word(text);
+        let Some((char_count, tomb_penalty)) = apply_tombstone(text, text_hash, memory) else {
             return;
         };
-        let text_hash = hash_word(text);
         let key = (start as u16, end as u16, lang as u8, text_hash);
         let new_has_static = !from_user_dict;
 
@@ -285,7 +370,7 @@ impl LatticeBuilder {
                 // `from_user_dict` placeholder (`-14.5`).
                 old.pinyin_penalty = old.pinyin_penalty.max(pinyin_penalty);
                 if old.syllables.is_empty() && !syllables.is_empty() {
-                    old.syllables = syllables.to_vec();
+                    old.syllables = SmallSyls::from_slice(syllables);
                 }
             } else if !*old_has_static && new_has_static {
                 *old_has_static = true;
@@ -293,7 +378,7 @@ impl LatticeBuilder {
                 old.lm_calibrated = lm_calibrated;
                 old.pinyin_penalty = old.pinyin_penalty.max(pinyin_penalty);
                 if !syllables.is_empty() {
-                    old.syllables = syllables.to_vec();
+                    old.syllables = SmallSyls::from_slice(syllables);
                 }
             } else if old.lm_calibrated != lm_calibrated {
                 // Prefer the `lm_calibrated` static source while keeping the best `pinyin_penalty`.
@@ -302,20 +387,20 @@ impl LatticeBuilder {
                     old.static_unigram_ln = static_unigram_ln;
                     old.lm_calibrated = true;
                     if !syllables.is_empty() {
-                        old.syllables = syllables.to_vec();
+                        old.syllables = SmallSyls::from_slice(syllables);
                     }
                 } else if old.syllables.is_empty() && !syllables.is_empty() {
-                    old.syllables = syllables.to_vec();
+                    old.syllables = SmallSyls::from_slice(syllables);
                 }
             } else if static_unigram_ln + pinyin_penalty > old.static_unigram_ln + old.pinyin_penalty
             {
                 old.static_unigram_ln = static_unigram_ln;
                 old.pinyin_penalty = pinyin_penalty;
                 if !syllables.is_empty() {
-                    old.syllables = syllables.to_vec();
+                    old.syllables = SmallSyls::from_slice(syllables);
                 }
             } else if old.syllables.is_empty() && !syllables.is_empty() {
-                old.syllables = syllables.to_vec();
+                old.syllables = SmallSyls::from_slice(syllables);
             }
         } else {
             let idx = self.edges.len();
@@ -323,12 +408,16 @@ impl LatticeBuilder {
             self.edges.push(WordEdge {
                 start,
                 end,
-                text: text.to_string(),
+                text,
                 text_hash,
                 char_count,
                 lang,
-                syllables: syllables.to_vec(),
+                syllables: SmallSyls::from_slice(syllables),
                 static_unigram_ln,
+                uni_lm_score: static_unigram_ln,
+                uni_static_ln: static_unigram_ln,
+                uni_reading_adj: 0.0,
+                unigram_score: f32::NEG_INFINITY,
                 lm_id: None,
                 pinyin_penalty,
                 tomb_penalty,
@@ -342,43 +431,68 @@ impl LatticeBuilder {
     }
 }
 
-fn build_word_lattice(
-    input: &str,
-    dag: &SyllableDag,
-    lex: &Lexicon<'_>,
+/// Populates `lm_id`, cached context-free unigram components `(uni_lm_score, uni_static_ln,
+/// uni_reading_adj)`, and `unigram_score` once per edge so pruning, backward `suffix_h`,
+/// and Viterbi's backoff path all share exact values with zero repeated `log_add_exp` work.
+fn finalize_edges(
+    edges: &mut [WordEdge<'_>],
+    lm: Option<&StaticLm>,
     memory: &UserMemory,
+    mem_cache: &MemoryEvalCache,
     cfg: &DecoderConfig,
-) -> Vec<WordEdge> {
+) {
+    for e in edges {
+        if let Some(lm) = lm {
+            e.lm_id = lm.word_id_by_hash(e.text_hash);
+        }
+        let (uni_lm_score, uni_static_ln, uni_reading_adj) = eval_unigram_components(e, lm);
+        e.uni_lm_score = uni_lm_score;
+        e.uni_static_ln = uni_static_ln;
+        e.uni_reading_adj = uni_reading_adj;
+        let post_ln = memory.adapt_unigram_ln_cached(
+            mem_cache,
+            uni_lm_score,
+            uni_static_ln,
+            e.user_unigram_count,
+        );
+        e.unigram_score =
+            post_ln + uni_reading_adj + e.pinyin_penalty + e.tomb_penalty + cfg.word_insertion_penalty;
+    }
+}
+
+fn build_word_lattice<'a>(
+    input: &'a str,
+    dag: &SyllableDag,
+    lex: &Lexicon<'a>,
+    memory: &'a UserMemory,
+    mem_cache: &MemoryEvalCache,
+    cfg: &DecoderConfig,
+) -> Vec<WordEdge<'a>> {
     let len = input.len();
     let mut lattice = LatticeBuilder::with_capacity(len * 12);
 
     collect_zh_edges(input.as_bytes(), dag, lex, memory, cfg, &mut lattice);
     collect_en_edges(input, lex, memory, cfg, &mut lattice);
 
-    // Resolve `lm_id` before pruning so `prune_lattice_edges` ranks with the exact same
-    // static single-edge model as `eval_step_scores`.
-    if let Some(lm) = lex.lm {
-        for e in &mut lattice.edges {
-            e.lm_id = lm.word_id(&e.text);
-        }
-    }
-    prune_lattice_edges(lattice.edges, len, lex.lm, memory, cfg)
+    finalize_edges(&mut lattice.edges, lex.lm, memory, mem_cache, cfg);
+    prune_lattice_edges(lattice.edges, len)
 }
 
 /// Collects Chinese `WordEdge`s from `sys_zh`, `ext_zhs`, jianpin shortcuts, and `UserMemory`.
-fn collect_zh_edges(
+fn collect_zh_edges<'a>(
     bytes: &[u8],
     dag: &SyllableDag,
-    lex: &Lexicon<'_>,
-    memory: &UserMemory,
+    lex: &Lexicon<'a>,
+    memory: &'a UserMemory,
     cfg: &DecoderConfig,
-    lattice: &mut LatticeBuilder,
+    lattice: &mut LatticeBuilder<'a>,
 ) {
     let len = bytes.len();
+    let has_user_zh = memory.has_zh_words();
     let mut syl_stack: Vec<SyllableId> = Vec::with_capacity(8);
     let mut emit_zh = |start: usize,
                        end: usize,
-                       word: &str,
+                       word: &'a str,
                        syls: &[SyllableId],
                        static_ln: f32,
                        pinyin_pen: f32,
@@ -386,7 +500,7 @@ fn collect_zh_edges(
                        from_user: bool,
                        lm_calibrated: bool| {
         let user_count = precomputed_count.unwrap_or_else(|| {
-            if memory.zh_word_count() > 0 && !syls.is_empty() {
+            if has_user_zh && !syls.is_empty() {
                 memory.zh_unigram_count(syls, word)
             } else {
                 0.0
@@ -446,7 +560,7 @@ fn collect_zh_edges(
 
         collect_jianpin_shortcuts(bytes, start, lex, memory, cfg, &mut emit_zh);
 
-        if memory.zh_word_count() > 0 {
+        if has_user_zh {
             walk_user_zh_exact(bytes, dag, start, start, 0.0, &mut syl_stack, memory, &mut emit_zh);
         }
     }
@@ -468,15 +582,16 @@ fn en_short_penalty(
 }
 
 /// Collects English `WordEdge`s from `EnDict`, `UserMemory`, and explicit OOV spans.
-fn collect_en_edges(
-    input: &str,
-    lex: &Lexicon<'_>,
-    memory: &UserMemory,
+fn collect_en_edges<'a>(
+    input: &'a str,
+    lex: &Lexicon<'a>,
+    memory: &'a UserMemory,
     cfg: &DecoderConfig,
-    lattice: &mut LatticeBuilder,
+    lattice: &mut LatticeBuilder<'a>,
 ) {
     let bytes = input.as_bytes();
     let len = bytes.len();
+    let has_user_en = memory.has_en_words();
 
     for start in 0..len {
         let b0 = bytes[start];
@@ -518,7 +633,7 @@ fn collect_en_edges(
                     if span_len == 1 && !has_upper && !whole_input {
                         continue;
                     }
-                    let user_count = if memory.en_word_count() > 0 {
+                    let user_count = if has_user_en {
                         memory.en_unigram_count(word)
                     } else {
                         0.0
@@ -544,7 +659,7 @@ fn collect_en_edges(
                     if has_upper {
                         let typed = &input[start..end];
                         if typed != word {
-                            let uc = if memory.en_word_count() > 0 {
+                            let uc = if has_user_en {
                                 memory.en_unigram_count(typed)
                             } else {
                                 0.0
@@ -568,11 +683,11 @@ fn collect_en_edges(
                     }
                 }
 
-                // Prefix completions ONLY at end of input (`end == len`).
+                // Prefix completions ONLY at end of input (`end == len`), reusing `node`.
                 if end == len && (span_len >= 3 || (span_len >= 2 && has_upper)) {
-                    for (comp, comp_ln, extra_len) in en_dict.lookup_prefix(&bytes[start..end], 6, 8)
+                    for (comp, comp_ln, extra_len) in en_dict.lookup_prefix_from_node(node, 6, 8)
                     {
-                        let uc = if memory.en_word_count() > 0 {
+                        let uc = if has_user_en {
                             memory.en_unigram_count(comp)
                         } else {
                             0.0
@@ -599,7 +714,7 @@ fn collect_en_edges(
         }
 
         // 2b. UserMemory English exact matches & tail prefix completions (unified with 2a).
-        if memory.en_word_count() > 0 {
+        if has_user_en {
             let mut max_en_end = start;
             while max_en_end < len && en_char_to_bit(bytes[max_en_end]).is_some() {
                 max_en_end += 1;
@@ -810,47 +925,44 @@ fn collect_en_edges(
     }
 }
 
-/// Prunes redundant low-scoring edges per `(start, end, lang)` span using the same
-/// single-edge unigram score as `eval_step_scores` (precomputed once per edge).
-fn prune_lattice_edges(
-    edges: Vec<WordEdge>,
-    len: usize,
-    lm: Option<&StaticLm>,
-    memory: &UserMemory,
-    cfg: &DecoderConfig,
-) -> Vec<WordEdge> {
-    let mut by_span: HashMap<(usize, usize, u8), Vec<usize>> = HashMap::with_capacity(len * 4);
+/// Prunes redundant low-scoring edges per `(start, end, lang)` span using the precomputed
+/// `WordEdge::unigram_score` in a single flat sort (zero per-span `HashMap`/`Vec` churn).
+fn prune_lattice_edges<'a>(edges: Vec<WordEdge<'a>>, len: usize) -> Vec<WordEdge<'a>> {
+    let n = edges.len();
+    let mut order: Vec<(u32, usize)> = Vec::with_capacity(n);
     for (idx, e) in edges.iter().enumerate() {
-        by_span
-            .entry((e.start, e.end, e.lang as u8))
-            .or_default()
-            .push(idx);
+        let span_key = ((e.start as u32) << 16) | ((e.end as u32) << 2) | (e.lang as u32);
+        order.push((span_key, idx));
     }
-    let mut keep = vec![false; edges.len()];
-    for ((start, end, _), idxs) in by_span {
-        let cap = if start == 0 && end == len {
+    order.sort_unstable_by(|&(ka, ia), &(kb, ib)| {
+        ka.cmp(&kb)
+            .then_with(|| edges[ib].unigram_score.total_cmp(&edges[ia].unigram_score))
+            .then_with(|| ia.cmp(&ib))
+    });
+
+    let mut keep = vec![false; n];
+    let mut i = 0usize;
+    while i < n {
+        let span_key = order[i].0;
+        let first_e = &edges[order[i].1];
+        let cap = if first_e.start == 0 && first_e.end == len {
             16
-        } else if start == 0 {
+        } else if first_e.start == 0 {
             10
         } else {
             6
         };
-        if idxs.len() > cap {
-            let mut scored: Vec<(usize, f32)> = idxs
-                .into_iter()
-                .map(|i| (i, eval_edge_unigram_score(&edges[i], lm, memory, cfg)))
-                .collect();
-            scored.sort_by(|a, b| b.1.total_cmp(&a.1));
-            for (idx, _) in scored.into_iter().take(cap) {
-                keep[idx] = true;
+        let mut taken = 0usize;
+        while i < n && order[i].0 == span_key {
+            if taken < cap {
+                keep[order[i].1] = true;
+                taken += 1;
             }
-        } else {
-            for idx in idxs {
-                keep[idx] = true;
-            }
+            i += 1;
         }
     }
-    let mut kept_edges = Vec::with_capacity(edges.len());
+
+    let mut kept_edges = Vec::with_capacity(n);
     for (e, k) in edges.into_iter().zip(keep) {
         if k {
             kept_edges.push(e);
@@ -860,8 +972,8 @@ fn prune_lattice_edges(
 }
 
 #[allow(clippy::too_many_arguments)]
-fn walk_zh_dict<F>(
-    dict: &ZhDict,
+fn walk_zh_dict<'a, F>(
+    dict: &'a ZhDict,
     layer_bias: f32,
     bytes: &[u8],
     dag: &SyllableDag,
@@ -874,7 +986,7 @@ fn walk_zh_dict<F>(
     posting_limit: usize,
     emit: &mut F,
 ) where
-    F: FnMut(usize, usize, &str, &[SyllableId], f32, f32, Option<f32>, bool, bool),
+    F: FnMut(usize, usize, &'a str, &[SyllableId], f32, f32, Option<f32>, bool, bool),
 {
     let calibrated = dict.is_lm_calibrated();
     let depth = syl_stack.len();
@@ -1080,18 +1192,19 @@ fn walk_zh_dict<F>(
 }
 
 /// Collects multi-character pure initial-letter jianpin candidates (`2..=8` initials).
-fn collect_jianpin_shortcuts<F>(
+fn collect_jianpin_shortcuts<'a, F>(
     bytes: &[u8],
     start: usize,
-    lex: &Lexicon<'_>,
-    memory: &UserMemory,
+    lex: &Lexicon<'a>,
+    memory: &'a UserMemory,
     cfg: &DecoderConfig,
     emit: &mut F,
 ) where
-    F: FnMut(usize, usize, &str, &[SyllableId], f32, f32, Option<f32>, bool, bool),
+    F: FnMut(usize, usize, &'a str, &[SyllableId], f32, f32, Option<f32>, bool, bool),
 {
     let len = bytes.len();
     let sys_calibrated = lex.sys_zh.is_lm_calibrated();
+    let has_user_zh = memory.has_zh_words();
 
     let emit_seq = |initials: &[u8], ends: &[usize], n: usize, emit: &mut F| {
         for k in 2..=n {
@@ -1119,7 +1232,7 @@ fn collect_jianpin_shortcuts<F>(
                     );
                 }
             }
-            if memory.zh_word_count() > 0 {
+            if has_user_zh {
                 for (word, syls, count) in memory.lookup_zh_initials(key) {
                     emit(start, end, word, syls, -14.5, pen + 0.3, Some(count), true, false);
                 }
@@ -1186,17 +1299,17 @@ fn collect_jianpin_shortcuts<F>(
 /// Walks user-learned Chinese words along `SyllableDag` up to depth 8, pruned in O(log U)
 /// via `UserMemory::has_zh_prefix` so non-matching branches stop immediately at depth 1.
 #[allow(clippy::too_many_arguments)]
-fn walk_user_zh_exact<F>(
+fn walk_user_zh_exact<'a, F>(
     bytes: &[u8],
     dag: &SyllableDag,
     word_start: usize,
     pos: usize,
     acc_penalty: f32,
     syl_stack: &mut Vec<SyllableId>,
-    memory: &UserMemory,
+    memory: &'a UserMemory,
     emit: &mut F,
 ) where
-    F: FnMut(usize, usize, &str, &[SyllableId], f32, f32, Option<f32>, bool, bool),
+    F: FnMut(usize, usize, &'a str, &[SyllableId], f32, f32, Option<f32>, bool, bool),
 {
     let depth = syl_stack.len();
     if depth >= 8 || pos >= dag.len {
@@ -1264,7 +1377,7 @@ struct IncomingArc {
 
 #[derive(Clone, Copy)]
 struct LayerStateSnap {
-    edge_idx: Option<usize>,
+    word_hash: u64,
     lm_id: Option<u32>,
     bg_id: Option<u32>,
     lang: Option<Lang>,
@@ -1272,16 +1385,22 @@ struct LayerStateSnap {
     best_g: f32,
 }
 
-#[derive(Clone)]
+const ARC_NONE: u32 = u32::MAX;
+
+#[derive(Clone, Copy)]
 struct DpState {
-    edge_idx: Option<usize>,
     word_hash: u64,
     lm_id: Option<u32>,
     bg_id: Option<u32>,
     lang: Option<Lang>,
     explicit_en: bool,
     best_g: f32,
-    incoming: Vec<IncomingArc>,
+    /// Head index into flat `arc_arena` (`ARC_NONE` when empty).
+    arc_head: u32,
+    arc_count: u16,
+    /// Start offset into flat `sorted_arcs` once lazily sorted for A* (`ARC_NONE` until visited).
+    sorted_off: u32,
+    sorted_len: u16,
 }
 
 #[derive(Clone)]
@@ -1290,12 +1409,16 @@ struct DecodedPath {
     score: f32,
 }
 
+const ASTAR_ROOT: u32 = u32::MAX;
+
+#[derive(Clone, Copy)]
 struct AStarNode {
     f_score: f32,
     g_back: f32,
-    pos: usize,
-    state_idx: usize,
-    rev_edges: Vec<usize>,
+    pos: u16,
+    state_idx: u16,
+    /// Index into the flat A* path arena (`ASTAR_ROOT` when no edges collected yet).
+    arena_tail: u32,
 }
 
 impl PartialEq for AStarNode {
@@ -1329,7 +1452,7 @@ struct StepScores {
 
 #[derive(Clone, Copy)]
 struct PrevContext<'a> {
-    text: &'a str,
+    word_hash: u64,
     lm_id: Option<u32>,
     bg_id: Option<u32>,
     backoff: f32,
@@ -1345,7 +1468,7 @@ struct PrevContext<'a> {
 
 impl<'a> PrevContext<'a> {
     fn from_word(
-        text: &'a str,
+        word_hash: u64,
         lm_id: Option<u32>,
         bg_id: Option<u32>,
         lang: Option<Lang>,
@@ -1367,7 +1490,7 @@ impl<'a> PrevContext<'a> {
             _ => (&[][..], &[][..], 0.0),
         };
         Self {
-            text,
+            word_hash,
             lm_id,
             bg_id,
             backoff,
@@ -1382,17 +1505,24 @@ impl<'a> PrevContext<'a> {
         }
     }
 
-    fn from_opt(prev_context: Option<(&'a str, Lang)>, lm: Option<&'a StaticLm>) -> Self {
+    fn from_opt(prev_context: Option<(&str, Lang)>, lm: Option<&'a StaticLm>) -> Self {
         match prev_context {
-            Some((w, l)) => Self::from_word(
-                w,
-                lm.and_then(|m| m.word_id(w)),
-                None,
-                Some(l),
-                l == Lang::En && w.bytes().any(|b| !b.is_ascii_lowercase()),
-                lm,
-            ),
-            None => Self::from_word("", None, None, None, false, None),
+            Some((w, l)) => {
+                let h = if w.is_empty() { 0 } else { hash_word(w) };
+                Self::from_word(
+                    h,
+                    if h == 0 {
+                        None
+                    } else {
+                        lm.and_then(|m| m.word_id_by_hash(h))
+                    },
+                    None,
+                    Some(l),
+                    l == Lang::En && w.bytes().any(|b| !b.is_ascii_lowercase()),
+                    lm,
+                )
+            }
+            None => Self::from_word(0, None, None, None, false, None),
         }
     }
 }
@@ -1400,7 +1530,7 @@ impl<'a> PrevContext<'a> {
 /// Evaluates context-free `(unigram_lm_score, static_uni_ln, reading_adj)` for a single edge.
 /// Shared by `eval_step_scores` (backoff path) and `eval_edge_unigram_score` (pruning + backward suffix).
 #[inline]
-fn eval_unigram_components(e: &WordEdge, lm: Option<&StaticLm>) -> (f32, f32, f32) {
+fn eval_unigram_components(e: &WordEdge<'_>, lm: Option<&StaticLm>) -> (f32, f32, f32) {
     match (e.lang, lm) {
         (Lang::Zh, Some(lm)) => {
             // Probabilistic mixture `P_mix = 0.85 * P_lm + 0.15 * P_dict` in natural-log
@@ -1431,32 +1561,21 @@ fn eval_unigram_components(e: &WordEdge, lm: Option<&StaticLm>) -> (f32, f32, f3
     }
 }
 
-/// Context-free single-edge score (without bigram context or assumed `Zh -> En` switch penalty).
-/// Shared by `prune_lattice_edges` and backward suffix heuristic `h[pos]`.
-#[inline]
-fn eval_edge_unigram_score(
-    e: &WordEdge,
-    lm: Option<&StaticLm>,
-    memory: &UserMemory,
-    cfg: &DecoderConfig,
-) -> f32 {
-    let (lm_score, static_uni_ln, reading_adj) = eval_unigram_components(e, lm);
-    let post_ln = memory.adapt_unigram_ln(lm_score, static_uni_ln, e.user_unigram_count);
-    post_ln + reading_adj + e.pinyin_penalty + e.tomb_penalty + cfg.word_insertion_penalty
-}
-
 /// Single authoritative scoring function shared by Forward Viterbi, causal trace,
 /// and single-edge / supplemental candidate ranking.
+///
+/// Requires `e` to have been finalized via `finalize_edges` so `uni_lm_score`,
+/// `uni_static_ln`, and `uni_reading_adj` are cached without recomputing `log_add_exp`.
 ///
 /// Returns `(scores, next_bg_id)` where `next_bg_id` is the 2-gram index `(prev, curr)`
 /// for 3-gram conditioning on the next step (only populated when `lm` has trigrams).
 #[inline]
 fn eval_step_scores(
     prev: &PrevContext<'_>,
-    has_user_bigrams: bool,
-    e: &WordEdge,
+    e: &WordEdge<'_>,
     lm: Option<&StaticLm>,
     memory: &UserMemory,
+    mem_cache: &MemoryEvalCache,
     cfg: &DecoderConfig,
 ) -> (StepScores, Option<u32>) {
     let mut next_bg_id: Option<u32> = None;
@@ -1493,8 +1612,11 @@ fn eval_step_scores(
                 };
                 (trans_ln, lm_u, reading_adj)
             } else {
-                let (u_score, static_uni_ln, reading_adj) = eval_unigram_components(e, Some(lm));
-                (prev.bg_backoff + prev.backoff + u_score, static_uni_ln, reading_adj)
+                (
+                    prev.bg_backoff + prev.backoff + e.uni_lm_score,
+                    e.uni_static_ln,
+                    e.uni_reading_adj,
+                )
             }
         }
         (Lang::En, Some(_)) => {
@@ -1526,13 +1648,13 @@ fn eval_step_scores(
     };
 
     // Two-stage Hierarchical Dirichlet Cache LM adaptation (strictly normalized: sum P == 1).
-    let prev_word = if has_user_bigrams { prev.text } else { "" };
-    let (user_unigram, user_bigram) = memory.adapt_transition_ln(
+    let (user_unigram, user_bigram) = memory.adapt_transition_ln_cached(
+        mem_cache,
         lm_score,
         static_uni_ln,
         e.user_unigram_count,
-        prev_word,
-        &e.text,
+        prev.word_hash,
+        e.text_hash,
     );
 
     let total = lm_score
@@ -1562,9 +1684,10 @@ fn eval_step_scores(
 fn solve_nbest(
     input: &str,
     prev_context: Option<(&str, Lang)>,
-    edges: &[WordEdge],
+    edges: &[WordEdge<'_>],
     lex: &Lexicon<'_>,
     memory: &UserMemory,
+    mem_cache: &MemoryEvalCache,
     cfg: &DecoderConfig,
 ) -> (Vec<DecodedPath>, Vec<f32>) {
     let bytes = input.as_bytes();
@@ -1579,31 +1702,33 @@ fn solve_nbest(
 
     let mut layers: Vec<Vec<DpState>> = vec![Vec::new(); len + 1];
     let init_ctx = PrevContext::from_opt(prev_context, lex.lm);
-    let init_hash = if init_ctx.text.is_empty() {
-        0
-    } else {
-        hash_word(init_ctx.text)
-    };
     layers[0].push(DpState {
-        edge_idx: None,
-        word_hash: init_hash,
+        word_hash: init_ctx.word_hash,
         lm_id: init_ctx.lm_id,
         bg_id: None,
         lang: init_ctx.lang,
         explicit_en: init_ctx.explicit_en,
         best_g: 0.0,
-        incoming: Vec::new(),
+        arc_head: ARC_NONE,
+        arc_count: 0,
+        sorted_off: 0,
+        sorted_len: 0,
     });
 
+    // Flat arena storing all incoming arcs as per-state intrusive linked lists (zero
+    // per-DpState Vec allocations), paired with an O(1) `(word_hash, bg_id, end+flags)`
+    // lookup table (safe because `layers[e.end]` is append-only until outer loop reaches `e.end`).
+    let mut arc_arena: Vec<(IncomingArc, u32)> = Vec::with_capacity(edges.len() * 4);
+    let mut state_index: FastHashMap<(u64, u32, u32), u32> =
+        FastHashMap::with_capacity_and_hasher(len * 24, Default::default());
     let mut cur_states: Vec<LayerStateSnap> = Vec::with_capacity(cfg.beam_width);
-    let has_user_bigrams = memory.bigram_count() > 0;
 
     for pos in 0..len {
         if layers[pos].is_empty() {
             continue;
         }
         if layers[pos].len() > cfg.beam_width {
-            layers[pos].sort_by(|a, b| b.best_g.total_cmp(&a.best_g));
+            layers[pos].sort_unstable_by(|a, b| b.best_g.total_cmp(&a.best_g));
             layers[pos].truncate(cfg.beam_width);
         }
 
@@ -1622,7 +1747,7 @@ fn solve_nbest(
         cur_states.clear();
         for s in &layers[pos] {
             cur_states.push(LayerStateSnap {
-                edge_idx: s.edge_idx,
+                word_hash: s.word_hash,
                 lm_id: s.lm_id,
                 bg_id: s.bg_id,
                 lang: s.lang,
@@ -1632,12 +1757,8 @@ fn solve_nbest(
         }
 
         for (prev_idx, st) in cur_states.iter().enumerate() {
-            let prev_text = match st.edge_idx {
-                Some(ei) => edges[ei].text.as_str(),
-                None => init_ctx.text,
-            };
             let step_ctx = PrevContext::from_word(
-                prev_text,
+                st.word_hash,
                 st.lm_id,
                 st.bg_id,
                 st.lang,
@@ -1646,8 +1767,9 @@ fn solve_nbest(
             );
             for &edge_idx in outgoing {
                 let e = &edges[edge_idx];
+                debug_assert!(e.end > pos);
                 let (step, next_bg_id) =
-                    eval_step_scores(&step_ctx, has_user_bigrams, e, lex.lm, memory, cfg);
+                    eval_step_scores(&step_ctx, e, lex.lm, memory, mem_cache, cfg);
                 let cand_g = st.best_g + step.total;
                 let dst = &mut layers[e.end];
                 let arc = IncomingArc {
@@ -1656,28 +1778,37 @@ fn solve_nbest(
                     edge_idx: edge_idx as u32,
                     step_score: step.total,
                 };
+                let state_key = (
+                    e.text_hash,
+                    next_bg_id.unwrap_or(u32::MAX),
+                    ((e.end as u32) << 8) | ((e.lang as u32) << 1) | u32::from(e.explicit_en_case),
+                );
 
-                if let Some(existing) = dst.iter_mut().find(|s| {
-                    s.word_hash == e.text_hash
-                        && s.bg_id == next_bg_id
-                        && s.lang == Some(e.lang)
-                        && s.explicit_en == e.explicit_en_case
-                }) {
+                if let Some(&s_idx) = state_index.get(&state_key) {
+                    let existing = &mut dst[s_idx as usize];
                     if cand_g > existing.best_g {
                         existing.best_g = cand_g;
-                        existing.edge_idx = Some(edge_idx);
                     }
-                    existing.incoming.push(arc);
+                    let node_idx = arc_arena.len() as u32;
+                    arc_arena.push((arc, existing.arc_head));
+                    existing.arc_head = node_idx;
+                    existing.arc_count = existing.arc_count.saturating_add(1);
                 } else {
+                    let s_idx = dst.len() as u32;
+                    state_index.insert(state_key, s_idx);
+                    let node_idx = arc_arena.len() as u32;
+                    arc_arena.push((arc, ARC_NONE));
                     dst.push(DpState {
-                        edge_idx: Some(edge_idx),
                         word_hash: e.text_hash,
                         lm_id: e.lm_id,
                         bg_id: next_bg_id,
                         lang: Some(e.lang),
                         explicit_en: e.explicit_en_case,
                         best_g: cand_g,
-                        incoming: vec![arc],
+                        arc_head: node_idx,
+                        arc_count: 1,
+                        sorted_off: ARC_NONE,
+                        sorted_len: 0,
                     });
                 }
             }
@@ -1692,7 +1823,7 @@ fn solve_nbest(
         return (Vec::new(), Vec::new());
     }
     if layers[target_pos].len() > cfg.beam_width {
-        layers[target_pos].sort_by(|a, b| b.best_g.total_cmp(&a.best_g));
+        layers[target_pos].sort_unstable_by(|a, b| b.best_g.total_cmp(&a.best_g));
         layers[target_pos].truncate(cfg.beam_width);
     }
 
@@ -1701,14 +1832,18 @@ fn solve_nbest(
         heap.push(AStarNode {
             f_score: state.best_g,
             g_back: 0.0,
-            pos: target_pos,
-            state_idx: s_idx,
-            rev_edges: Vec::new(),
+            pos: target_pos as u16,
+            state_idx: s_idx as u16,
+            arena_tail: ASTAR_ROOT,
         });
     }
 
+    // Flat arenas: `arena` stores `(edge_idx, parent_arena_idx)` for A* paths;
+    // `sorted_arcs` lazily stores top-6 sorted incoming arcs for visited DP states.
+    let mut arena: Vec<(u32, u32)> = Vec::with_capacity(64);
+    let mut sorted_arcs: Vec<IncomingArc> = Vec::with_capacity(64);
     let mut paths: Vec<DecodedPath> = Vec::new();
-    let mut seen_texts: HashSet<String> = HashSet::new();
+    let mut seen_texts: FastHashSet<String> = FastHashSet::default();
     let mut expansions = 0usize;
 
     let extract_limit = cfg.nbest_sentences.saturating_add(4);
@@ -1719,12 +1854,18 @@ fn solve_nbest(
         expansions += 1;
 
         if node.pos == 0 {
-            let mut edge_indices = node.rev_edges;
-            edge_indices.reverse();
-            let text: String = edge_indices
-                .iter()
-                .map(|&idx| edges[idx].text.as_str())
-                .collect();
+            let mut edge_indices = Vec::new();
+            let mut cur = node.arena_tail;
+            while cur != ASTAR_ROOT {
+                let (ei, prev) = arena[cur as usize];
+                edge_indices.push(ei as usize);
+                cur = prev;
+            }
+            let total_bytes: usize = edge_indices.iter().map(|&idx| edges[idx].text.len()).sum();
+            let mut text = String::with_capacity(total_bytes);
+            for &idx in &edge_indices {
+                text.push_str(edges[idx].text);
+            }
             if seen_texts.insert(text) {
                 paths.push(DecodedPath {
                     edge_indices,
@@ -1734,30 +1875,50 @@ fn solve_nbest(
             continue;
         }
 
-        let state = &layers[node.pos][node.state_idx];
-        let mut arcs: Vec<IncomingArc> = state.incoming.clone();
-        arcs.sort_by(|a, b| {
-            let fa = layers[a.prev_pos as usize][a.prev_state as usize].best_g + a.step_score;
-            let fb = layers[b.prev_pos as usize][b.prev_state as usize].best_g + b.step_score;
-            fb.total_cmp(&fa)
-        });
-        for arc in arcs.into_iter().take(6) {
+        let pos = node.pos as usize;
+        let state_idx = node.state_idx as usize;
+        let (off, slen) = if layers[pos][state_idx].sorted_off == ARC_NONE {
+            let start = sorted_arcs.len();
+            let mut cur = layers[pos][state_idx].arc_head;
+            while cur != ARC_NONE {
+                let (arc, next) = arc_arena[cur as usize];
+                sorted_arcs.push(arc);
+                cur = next;
+            }
+            sorted_arcs[start..].sort_unstable_by(|a, b| {
+                let fa = layers[a.prev_pos as usize][a.prev_state as usize].best_g + a.step_score;
+                let fb = layers[b.prev_pos as usize][b.prev_state as usize].best_g + b.step_score;
+                fb.total_cmp(&fa)
+            });
+            let keep = (sorted_arcs.len() - start).min(6);
+            sorted_arcs.truncate(start + keep);
+            let st = &mut layers[pos][state_idx];
+            st.sorted_off = start as u32;
+            st.sorted_len = keep as u16;
+            (start, keep)
+        } else {
+            let st = &layers[pos][state_idx];
+            (st.sorted_off as usize, st.sorted_len as usize)
+        };
+
+        for k in 0..slen {
+            let arc = sorted_arcs[off + k];
             let prev_best_g = layers[arc.prev_pos as usize][arc.prev_state as usize].best_g;
             let next_g_back = node.g_back + arc.step_score;
-            let mut rev_edges = node.rev_edges.clone();
-            rev_edges.push(arc.edge_idx as usize);
+            let tail_idx = arena.len() as u32;
+            arena.push((arc.edge_idx, node.arena_tail));
             heap.push(AStarNode {
                 f_score: next_g_back + prev_best_g,
                 g_back: next_g_back,
-                pos: arc.prev_pos as usize,
-                state_idx: arc.prev_state as usize,
-                rev_edges,
+                pos: arc.prev_pos,
+                state_idx: arc.prev_state,
+                arena_tail: tail_idx,
             });
         }
     }
 
     // Compute unigram-level backward suffix best scores `suffix_h[pos]` to `target_pos`
-    // reusing `edges_by_start` and the context-free single-edge score (no fake `Zh->En` switch).
+    // reusing `edges_by_start` and the precomputed `WordEdge::unigram_score`.
     let mut suffix_h = vec![f32::NEG_INFINITY; target_pos + 1];
     suffix_h[target_pos] = 0.0;
     for pos in (0..target_pos).rev() {
@@ -1771,7 +1932,7 @@ fn solve_nbest(
             if e.end <= target_pos {
                 let tail = suffix_h[e.end];
                 if tail.is_finite() {
-                    let cand = eval_edge_unigram_score(e, lex.lm, memory, cfg) + tail;
+                    let cand = e.unigram_score + tail;
                     if cand > best {
                         best = cand;
                     }
@@ -1785,11 +1946,11 @@ fn solve_nbest(
 }
 
 #[inline]
-fn make_trace_step(e: &WordEdge, s: StepScores) -> TraceStep {
+fn make_trace_step(e: &WordEdge<'_>, s: StepScores) -> TraceStep {
     TraceStep {
         start: e.start,
         end: e.end,
-        text: e.text.clone(),
+        text: e.text.to_string(),
         lang: e.lang,
         lm_score: s.lm_score,
         reading_adj: s.reading_adj,
@@ -1805,21 +1966,21 @@ fn make_trace_step(e: &WordEdge, s: StepScores) -> TraceStep {
 fn build_path_trace(
     init_ctx: PrevContext<'_>,
     path: &DecodedPath,
-    edges: &[WordEdge],
+    edges: &[WordEdge<'_>],
     lex: &Lexicon<'_>,
     memory: &UserMemory,
+    mem_cache: &MemoryEvalCache,
     cfg: &DecoderConfig,
 ) -> Vec<TraceStep> {
     let mut out = Vec::with_capacity(path.edge_indices.len());
     let mut ctx = init_ctx;
-    let has_user_bigrams = memory.bigram_count() > 0;
 
     for &ei in &path.edge_indices {
         let e = &edges[ei];
-        let (s, next_bg_id) = eval_step_scores(&ctx, has_user_bigrams, e, lex.lm, memory, cfg);
+        let (s, next_bg_id) = eval_step_scores(&ctx, e, lex.lm, memory, mem_cache, cfg);
         out.push(make_trace_step(e, s));
         ctx = PrevContext::from_word(
-            &e.text,
+            e.text_hash,
             e.lm_id,
             next_bg_id,
             Some(e.lang),
@@ -1831,7 +1992,7 @@ fn build_path_trace(
 }
 
 #[inline]
-fn single_edge_kind(e: &WordEdge, full_span: bool) -> CandidateKind {
+fn single_edge_kind(e: &WordEdge<'_>, full_span: bool) -> CandidateKind {
     if e.is_prefix_completion {
         CandidateKind::PrefixWord
     } else if e.lang == Lang::Zh && e.char_count == 1 {
@@ -1844,14 +2005,14 @@ fn single_edge_kind(e: &WordEdge, full_span: bool) -> CandidateKind {
 }
 
 #[inline]
-fn candidate_from_edge(e: &WordEdge, full_span: bool, score: f32) -> Candidate {
+fn candidate_from_edge(e: &WordEdge<'_>, full_span: bool, score: f32) -> Candidate {
     Candidate {
-        text: e.text.clone(),
+        text: e.text.to_string(),
         consumed_bytes: e.end,
         segments: vec![LearnedSegment {
-            word: e.text.clone(),
+            word: e.text.to_string(),
             lang: e.lang,
-            syllables: e.syllables.clone(),
+            syllables: e.syllables.to_vec(),
         }],
         segment_spans: vec![(e.start, e.end)],
         last_lang: e.lang,
@@ -1914,22 +2075,24 @@ fn collect_exact_full_segmentations(
 /// Collects supplemental exact-match Chinese `WordEdge`s for `syllables` covering
 /// `[start..end]` across `sys_zh`, `ext_zhs`, and `UserMemory` using the exact same
 /// tombstone and dedup rules as `build_word_lattice`, ready for `eval_step_scores`.
-fn collect_exact_zh_edges(
+fn collect_exact_zh_edges<'a>(
     start: usize,
     end: usize,
     syllables: &[SyllableId],
-    lex: &Lexicon<'_>,
-    memory: &UserMemory,
+    lex: &Lexicon<'a>,
+    memory: &'a UserMemory,
+    mem_cache: &MemoryEvalCache,
     cfg: &DecoderConfig,
-) -> Vec<WordEdge> {
+) -> Vec<WordEdge<'a>> {
+    let has_user_zh = memory.has_zh_words();
     let mut builder = LatticeBuilder::with_capacity(16);
-    let mut emit = |word: &str,
+    let mut emit = |word: &'a str,
                     static_ln: f32,
                     precomputed_count: Option<f32>,
                     from_user: bool,
                     lm_calibrated: bool| {
         let user_count = precomputed_count.unwrap_or_else(|| {
-            if memory.zh_word_count() > 0 {
+            if has_user_zh {
                 memory.zh_unigram_count(syllables, word)
             } else {
                 0.0
@@ -1962,25 +2125,21 @@ fn collect_exact_zh_edges(
             emit(word, ln_p + cfg.ext_dict_bias, None, false, ext_cal);
         }
     }
-    if memory.zh_word_count() > 0 {
+    if has_user_zh {
         for (word, count) in memory.lookup_zh_exact(syllables) {
             emit(word, -14.5, Some(count), true, false);
         }
     }
 
     let mut edges = builder.edges;
-    if let Some(lm) = lex.lm {
-        for e in &mut edges {
-            e.lm_id = lm.word_id(&e.text);
-        }
-    }
+    finalize_edges(&mut edges, lex.lm, memory, mem_cache, cfg);
     edges
 }
 
-enum TopOrigin {
+enum TopOrigin<'a> {
     Path(usize),
     LatticeEdge(usize),
-    Supplemental(WordEdge),
+    Supplemental(WordEdge<'a>),
 }
 
 /// Mixes N-Best sentences, full-span exact words (with full pagination beyond
@@ -1988,35 +2147,35 @@ enum TopOrigin {
 /// characters, and raw ASCII using the same unified scoring model, and aligns
 /// `top_trace` to the final `candidates[0]` when `cfg.include_trace` is enabled.
 #[allow(clippy::too_many_arguments)]
-fn mix_candidates(
+fn mix_candidates<'a>(
     raw_input: &str,
     eff_input: &str,
     dag: &SyllableDag,
     prev_context: Option<(&str, Lang)>,
-    edges: &[WordEdge],
+    edges: &[WordEdge<'a>],
     nbest: &[DecodedPath],
     suffix_h: &[f32],
-    lex: &Lexicon<'_>,
-    memory: &UserMemory,
+    lex: &Lexicon<'a>,
+    memory: &'a UserMemory,
+    mem_cache: &MemoryEvalCache,
     cfg: &DecoderConfig,
 ) -> (Vec<Candidate>, Vec<TraceStep>) {
     let eff_len = eff_input.len();
     let mut out: Vec<Candidate> = Vec::with_capacity(48);
-    let mut seen: HashSet<String> = HashSet::new();
+    let mut seen: FastHashSet<String> = FastHashSet::default();
 
     let init_ctx = PrevContext::from_opt(prev_context, lex.lm);
-    let has_user_bigrams = memory.bigram_count() > 0;
 
-    let eval_single_edge = |e: &WordEdge| -> StepScores {
-        eval_step_scores(&init_ctx, has_user_bigrams, e, lex.lm, memory, cfg).0
+    let eval_single_edge = |e: &WordEdge<'_>| -> StepScores {
+        eval_step_scores(&init_ctx, e, lex.lm, memory, mem_cache, cfg).0
     };
-    let score_single_edge = |e: &WordEdge| -> f32 { eval_single_edge(e).total };
+    let score_single_edge = |e: &WordEdge<'_>| -> f32 { eval_single_edge(e).total };
 
     let build_path_candidate = |path: &DecodedPath| -> Candidate {
         let total_len: usize = path.edge_indices.iter().map(|&i| edges[i].text.len()).sum();
         let mut text = String::with_capacity(total_len);
         for &i in &path.edge_indices {
-            text.push_str(&edges[i].text);
+            text.push_str(edges[i].text);
         }
         let consumed = path.edge_indices.last().map(|&i| edges[i].end).unwrap_or(0);
         let last_lang = path
@@ -2028,9 +2187,9 @@ fn mix_candidates(
             .edge_indices
             .iter()
             .map(|&i| LearnedSegment {
-                word: edges[i].text.clone(),
+                word: edges[i].text.to_string(),
                 lang: edges[i].lang,
-                syllables: edges[i].syllables.clone(),
+                syllables: edges[i].syllables.to_vec(),
             })
             .collect();
         let segment_spans: Vec<(usize, usize)> = path
@@ -2054,7 +2213,7 @@ fn mix_candidates(
         }
     };
 
-    let mut top_winner_origin: Option<TopOrigin> = None;
+    let mut top_winner_origin: Option<TopOrigin<'a>> = None;
 
     {
         let mut push_cand = |c: Candidate| -> bool {
@@ -2072,10 +2231,10 @@ fn mix_candidates(
             for &ei in &path.edge_indices {
                 let e = &edges[ei];
                 let (step, next_bg_id) =
-                    eval_step_scores(&ctx, has_user_bigrams, e, lex.lm, memory, cfg);
+                    eval_step_scores(&ctx, e, lex.lm, memory, mem_cache, cfg);
                 total += step.total - step.user_unigram - step.user_bigram;
                 ctx = PrevContext::from_word(
-                    &e.text,
+                    e.text_hash,
                     e.lm_id,
                     next_bg_id,
                     Some(e.lang),
@@ -2093,25 +2252,14 @@ fn mix_candidates(
         //        are short (`<= 3` total chars, e.g. `是的`/`她的`/`可以的`) AND close to
         //        the best static LM path (`<= 2.2`, immune to UserMemory boost on top-1).
         //        Long (`>= 4` chars) inputs keep 1 optimal full sentence followed by prefixes.
-        let mut top_full: Vec<(Candidate, TopOrigin)> = Vec::with_capacity(32);
+        let mut top_full: Vec<(Candidate, TopOrigin<'a>)> = Vec::with_capacity(32);
         let mut best_exact_full_score = f32::NEG_INFINITY;
-        let mut best_static_score = f32::NEG_INFINITY;
+        let mut best_static_score: Option<f32> = None;
         let mut kept_multi_word = 0usize;
         for (rank, path) in nbest.iter().enumerate() {
             let is_multi = path.edge_indices.len() >= 2;
-            let p_static = path_static_score(path);
-            if rank == 0 {
-                best_static_score = p_static;
-            } else {
-                if !is_multi {
-                    // Single-edge full-span matches are already added below; don't let them
-                    // consume secondary multi-word sentence slots.
-                    continue;
-                }
-                if kept_multi_word >= cfg.nbest_sentences {
-                    continue;
-                }
-                if best_static_score - p_static > 2.2 {
+            if rank > 0 {
+                if !is_multi || kept_multi_word >= cfg.nbest_sentences {
                     continue;
                 }
                 let total_chars: usize = path
@@ -2122,8 +2270,15 @@ fn mix_candidates(
                 if total_chars > 3 {
                     continue;
                 }
+                let base_static = *best_static_score.get_or_insert_with(|| path_static_score(&nbest[0]));
+                let p_static = path_static_score(path);
+                if base_static - p_static > 2.2 {
+                    continue;
+                }
+                if p_static > base_static {
+                    best_static_score = Some(p_static);
+                }
             }
-            best_static_score = best_static_score.max(p_static);
             if is_multi {
                 kept_multi_word += 1;
             }
@@ -2149,7 +2304,7 @@ fn mix_candidates(
         }
 
         for syls in collect_exact_full_segmentations(eff_input.as_bytes(), dag, 4) {
-            for e in collect_exact_zh_edges(0, eff_len, &syls, lex, memory, cfg) {
+            for e in collect_exact_zh_edges(0, eff_len, &syls, lex, memory, mem_cache, cfg) {
                 let score = score_single_edge(&e);
                 best_exact_full_score = best_exact_full_score.max(score);
                 let cand = candidate_from_edge(&e, true, score);
@@ -2207,7 +2362,7 @@ fn mix_candidates(
                 if span < eff_len && span <= target_pos && suffix_h[span].is_finite() {
                     let tail = suffix_h[span];
                     let syls = [first_edge.range.lo];
-                    for e in collect_exact_zh_edges(0, span, &syls, lex, memory, cfg) {
+                    for e in collect_exact_zh_edges(0, span, &syls, lex, memory, mem_cache, cfg) {
                         let score = score_single_edge(&e);
                         prefixes.push((score + tail, candidate_from_edge(&e, false, score)));
                     }
@@ -2318,7 +2473,7 @@ fn mix_candidates(
     } else {
         match top_winner_origin {
             Some(TopOrigin::Path(idx)) => {
-                build_path_trace(init_ctx, &nbest[idx], edges, lex, memory, cfg)
+                build_path_trace(init_ctx, &nbest[idx], edges, lex, memory, mem_cache, cfg)
             }
             Some(TopOrigin::LatticeEdge(idx)) => {
                 let e = &edges[idx];
@@ -2689,7 +2844,7 @@ mod tests {
         assert_eq!(merged.pinyin_penalty, -2.5);
         assert_eq!(merged.user_unigram_count, 1.0);
         assert!(merged.from_user_dict);
-        assert_eq!(merged.syllables, syls);
+        assert_eq!(merged.syllables.as_slice(), syls.as_slice());
 
         // Reverse insertion order produces the exact same merged static source.
         let mut rev = LatticeBuilder::with_capacity(8);
@@ -2700,7 +2855,7 @@ mod tests {
         assert_eq!(merged_rev.static_unigram_ln, -9.5);
         assert_eq!(merged_rev.pinyin_penalty, -2.5);
         assert_eq!(merged_rev.user_unigram_count, 1.0);
-        assert_eq!(merged_rev.syllables, syls);
+        assert_eq!(merged_rev.syllables.as_slice(), syls.as_slice());
 
         // LM-aware pruning: >16 uncalibrated 2-char candidates on span (0..6) must retain
         // an entry whose LM unigram (-3.0) lifts its `eval_edge_unigram_score` above
@@ -2729,11 +2884,14 @@ mod tests {
             ..Default::default()
         };
         let dag = SyllableDag::build("shishi", &cfg.dag);
+        let empty_mem = UserMemory::in_memory(MemoryConfig::default());
+        let empty_cache = empty_mem.eval_cache();
         let kept = build_word_lattice(
             "shishi",
             &dag,
             &lex,
-            &UserMemory::in_memory(MemoryConfig::default()),
+            &empty_mem,
+            &empty_cache,
             &cfg,
         );
         assert!(

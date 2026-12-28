@@ -13,18 +13,27 @@ const LM_SEC_TRIGRAM_KEYS: usize = 4;
 const LM_SEC_TRIGRAM_PROBS: usize = 5;
 const LM_SECTION_COUNT: usize = 6;
 
+const UNIGRAM_BUCKETS: usize = 1 << 16;
+const TRIGRAM_BLOCK: usize = 256;
+
 /// Zero-copy read-only 3-gram language model with Katz/KN backoff.
 ///
 /// Decoupled from dictionary word IDs:
 /// - unigrams are addressed by deterministic `hash_word(utf8)` -> dense `lm_id: u32`
 /// - bigrams by `((prev_lm_id as u64) << 32) | (curr_lm_id as u64)` -> dense `bg_id: u32`
 /// - trigrams by `((bg_id as u64) << 32) | (curr_lm_id as u64)` -> quantized `ln P`
+///
+/// Builds compact in-memory directories once during `validate()` (zero binary format change):
+/// - `unigram_buckets` (256 KB): 16-bit prefix directory turning 270K unigram lookup into ~4 elements
+/// - `bigram_offsets` (~1.1 MB): O(1) `prev_id -> bigram_slice` lookup
+/// - `has_trigram_bits` (~600 KB) + `trigram_block_bgs` (~34 KB): O(1) negative reject & L2-resident directory
 pub struct StaticLm {
     image: MappedImage,
     unk_ln: f32,
-    /// Sorted unique `bg_id`s that appear in `trigram_keys` despite having `backoff_q == 0`.
-    /// Keeps O(1) fast pruning on all other zero-backoff bigrams without a global cliff.
-    zero_bo_trigram_bgs: Vec<u32>,
+    unigram_buckets: Vec<u32>,
+    bigram_offsets: Vec<u32>,
+    has_trigram_bits: Vec<u64>,
+    trigram_block_bgs: Vec<u32>,
 }
 
 impl StaticLm {
@@ -60,18 +69,54 @@ impl StaticLm {
                 "lm unigram or bigram table exceeds u32 index space",
             ));
         }
-        if u_hashes.windows(2).any(|p| p[0] >= p[1]) {
-            return Err(FormatError::InvalidSection("lm unigram hashes not strictly sorted"));
+
+        // Single-pass scan over `u_hashes`: verify strict order + build 16-bit prefix directory.
+        let mut unigram_buckets = vec![0u32; UNIGRAM_BUCKETS + 1];
+        let mut prev_uh: Option<u64> = None;
+        for &uh in u_hashes {
+            if let Some(puh) = prev_uh
+                && puh >= uh
+            {
+                return Err(FormatError::InvalidSection("lm unigram hashes not strictly sorted"));
+            }
+            prev_uh = Some(uh);
+            unigram_buckets[((uh >> 48) as usize) + 1] += 1;
         }
-        if b_keys.windows(2).any(|p| p[0] >= p[1]) {
-            return Err(FormatError::InvalidSection("lm bigram keys not strictly sorted"));
+        for i in 1..unigram_buckets.len() {
+            unigram_buckets[i] += unigram_buckets[i - 1];
         }
+
+        // Single-pass scan over `b_keys`: verify strict order + build O(1) `prev_id` offset table.
+        let mut bigram_offsets = vec![0u32; u_hashes.len() + 1];
+        let mut prev_bk: Option<u64> = None;
+        for &bk in b_keys {
+            if let Some(pbk) = prev_bk
+                && pbk >= bk
+            {
+                return Err(FormatError::InvalidSection("lm bigram keys not strictly sorted"));
+            }
+            prev_bk = Some(bk);
+            let pid = (bk >> 32) as usize;
+            if pid >= u_hashes.len() {
+                return Err(FormatError::InvalidSection("lm bigram prev index out of bounds"));
+            }
+            bigram_offsets[pid + 1] += 1;
+        }
+        for i in 1..bigram_offsets.len() {
+            bigram_offsets[i] += bigram_offsets[i - 1];
+        }
+
         // Single-pass scan over `t_keys`: verify strict ascending order, check every
-        // trigram's prefix `bg_id` is in-bounds, and record zero-backoff trigram prefixes.
-        let mut zero_bo_trigram_bgs: Vec<u32> = Vec::new();
+        // trigram's prefix `bg_id` is in-bounds, and build O(1) bitset + 256-entry block directory.
+        let mut has_trigram_bits = if t_keys.is_empty() {
+            Vec::new()
+        } else {
+            vec![0u64; b_keys.len().div_ceil(64)]
+        };
+        let mut trigram_block_bgs = Vec::with_capacity(t_keys.len().div_ceil(TRIGRAM_BLOCK));
         let mut prev_tk: Option<u64> = None;
         let mut prev_bg: Option<u32> = None;
-        for &tk in t_keys {
+        for (i, &tk) in t_keys.iter().enumerate() {
             if let Some(ptk) = prev_tk
                 && ptk >= tk
             {
@@ -79,13 +124,14 @@ impl StaticLm {
             }
             prev_tk = Some(tk);
             let bg_id = (tk >> 32) as u32;
+            if (i & (TRIGRAM_BLOCK - 1)) == 0 {
+                trigram_block_bgs.push(bg_id);
+            }
             if prev_bg != Some(bg_id) {
                 if (bg_id as usize) >= b_keys.len() {
                     return Err(FormatError::InvalidSection("lm trigram bigram index out of bounds"));
                 }
-                if b_entries[bg_id as usize].backoff_q == 0 {
-                    zero_bo_trigram_bgs.push(bg_id);
-                }
+                has_trigram_bits[(bg_id as usize) >> 6] |= 1u64 << (bg_id & 63);
                 prev_bg = Some(bg_id);
             }
         }
@@ -105,7 +151,10 @@ impl StaticLm {
         Ok(Self {
             image,
             unk_ln,
-            zero_bo_trigram_bgs,
+            unigram_buckets,
+            bigram_offsets,
+            has_trigram_bits,
+            trigram_block_bgs,
         })
     }
 
@@ -162,9 +211,26 @@ impl StaticLm {
     }
 
     #[inline]
+    pub fn word_id_by_hash(&self, h: u64) -> Option<u32> {
+        let b = (h >> 48) as usize;
+        let lo = self.unigram_buckets[b] as usize;
+        let hi = self.unigram_buckets[b + 1] as usize;
+        let slice = &self.unigram_hashes()[lo..hi];
+        if slice.len() <= 16 {
+            for (i, &cand) in slice.iter().enumerate() {
+                if cand >= h {
+                    return (cand == h).then_some((lo + i) as u32);
+                }
+            }
+            None
+        } else {
+            slice.binary_search(&h).ok().map(|i| (lo + i) as u32)
+        }
+    }
+
+    #[inline]
     pub fn word_id(&self, word: &str) -> Option<u32> {
-        let h = hash_word(word);
-        self.unigram_hashes().binary_search(&h).ok().map(|i| i as u32)
+        self.word_id_by_hash(hash_word(word))
     }
 
     #[inline]
@@ -182,27 +248,27 @@ impl StaticLm {
         dequantize_ln(self.bigram_entries()[bg_id as usize].backoff_q)
     }
 
+    #[inline]
+    pub fn has_trigram(&self, bg_id: u32) -> bool {
+        let word_idx = (bg_id as usize) >> 6;
+        word_idx < self.has_trigram_bits.len()
+            && ((self.has_trigram_bits[word_idx] >> (bg_id & 63)) & 1) != 0
+    }
+
     /// Returns `true` if `bg_id` may affect 3-gram scoring (has trigrams or non-zero backoff).
     #[inline]
     pub fn bigram_may_extend_trigram(&self, bg_id: u32) -> bool {
-        if self.trigram_keys().is_empty() {
+        if self.has_trigram_bits.is_empty() {
             return false;
         }
-        if self.bigram_entries()[bg_id as usize].backoff_q != 0 {
-            return true;
-        }
-        !self.zero_bo_trigram_bgs.is_empty()
-            && self.zero_bo_trigram_bgs.binary_search(&bg_id).is_ok()
+        self.bigram_entries()[bg_id as usize].backoff_q != 0 || self.has_trigram(bg_id)
     }
 
     /// Direct 2-gram lookup without backoff (`Some((bg_id, ln P(curr | prev)))` if present).
     #[inline]
     pub fn bigram_exact(&self, prev_id: u32, curr_id: u32) -> Option<(u32, f32)> {
-        let key = ((prev_id as u64) << 32) | (curr_id as u64);
-        self.bigram_keys()
-            .binary_search(&key)
-            .ok()
-            .map(|idx| (idx as u32, dequantize_ln(self.bigram_entries()[idx].log_prob_q)))
+        let (base, keys, entries) = self.bigram_slice(prev_id);
+        Self::bigram_in_slice(base, keys, entries, prev_id, curr_id)
     }
 
     /// Direct 2-gram lookup without backoff (`Some(ln P(curr | prev))` if present).
@@ -214,42 +280,20 @@ impl StaticLm {
     /// Direct 3-gram lookup without backoff (`Some(ln P(curr | bg_id))` if present).
     #[inline]
     pub fn trigram_exact_ln(&self, bg_id: u32, curr_id: u32) -> Option<f32> {
-        let key = ((bg_id as u64) << 32) | (curr_id as u64);
-        self.trigram_keys()
-            .binary_search(&key)
-            .ok()
-            .map(|idx| dequantize_ln(self.trigram_probs()[idx]))
+        let (keys, probs) = self.trigram_slice(bg_id);
+        Self::trigram_in_slice(keys, probs, bg_id, curr_id)
     }
 
-    /// Finds the contiguous `[lo..hi)` range in sorted `keys` sharing upper 32-bit `prefix`.
-    #[inline]
-    fn prefix_range(keys: &[u64], prefix: u32) -> (usize, usize) {
-        let lo_key = (prefix as u64) << 32;
-        let hi_key = lo_key | (u32::MAX as u64);
-        let lo = keys.partition_point(|&k| k < lo_key);
-        if lo >= keys.len() || keys[lo] > hi_key {
-            return (0, 0);
-        }
-        let mut step = 1usize;
-        let mut bound = lo + step;
-        while bound < keys.len() && keys[bound] <= hi_key {
-            step <<= 1;
-            bound = (lo + step).min(keys.len());
-        }
-        let search_lo = lo + (step >> 1);
-        let hi = search_lo + keys[search_lo..bound].partition_point(|&k| k <= hi_key);
-        (lo, hi)
-    }
-
-    /// Returns `(base_bg_id, keys, entries)` for all bigrams starting with `prev_id`.
-    ///
-    /// Computing this ONCE per DP state avoids repeating a full 4.8M-element binary search
-    /// for every outgoing word edge from the same `prev_id` (~17 bigrams/word on average).
+    /// Returns `(base_bg_id, keys, entries)` for all bigrams starting with `prev_id` in O(1).
     #[inline]
     pub fn bigram_slice(&self, prev_id: u32) -> (u32, &[u64], &[LmBigram]) {
-        let keys = self.bigram_keys();
-        let (lo, hi) = Self::prefix_range(keys, prev_id);
-        (lo as u32, &keys[lo..hi], &self.bigram_entries()[lo..hi])
+        let pid = prev_id as usize;
+        if pid + 1 >= self.bigram_offsets.len() {
+            return (0, &[], &[]);
+        }
+        let lo = self.bigram_offsets[pid] as usize;
+        let hi = self.bigram_offsets[pid + 1] as usize;
+        (lo as u32, &self.bigram_keys()[lo..hi], &self.bigram_entries()[lo..hi])
     }
 
     /// Looks up `curr_id` inside a pre-sliced `(base_bg_id, keys, entries)` returned by
@@ -266,19 +310,36 @@ impl StaticLm {
             return None;
         }
         let key = ((prev_id as u64) << 32) | (curr_id as u64);
-        keys.binary_search(&key)
-            .ok()
-            .map(|idx| (base_bg_id + idx as u32, dequantize_ln(entries[idx].log_prob_q)))
+        let idx = if keys.len() <= 12 {
+            keys.iter().position(|&k| k >= key).filter(|&i| keys[i] == key)?
+        } else {
+            keys.binary_search(&key).ok()?
+        };
+        Some((base_bg_id + idx as u32, dequantize_ln(entries[idx].log_prob_q)))
     }
 
-    /// Returns the contiguous `(keys, probs)` slice for all trigrams conditioned on `bg_id`.
+    /// Returns the contiguous `(keys, probs)` slice for all trigrams conditioned on `bg_id`,
+    /// using the O(1) bitset for instant negative rejection and the L2-resident block directory.
     #[inline]
     pub fn trigram_slice(&self, bg_id: u32) -> (&[u64], &[i16]) {
-        let keys = self.trigram_keys();
-        if keys.is_empty() {
+        if !self.has_trigram(bg_id) {
             return (&[], &[]);
         }
-        let (lo, hi) = Self::prefix_range(keys, bg_id);
+        let keys = self.trigram_keys();
+        let lo_key = (bg_id as u64) << 32;
+        let hi_key = lo_key | (u32::MAX as u64);
+        let blk = self.trigram_block_bgs.partition_point(|&b| b < bg_id);
+        let win_lo = blk.saturating_sub(1) * TRIGRAM_BLOCK;
+        let win_hi = ((blk + 1) * TRIGRAM_BLOCK).min(keys.len());
+        let lo = win_lo + keys[win_lo..win_hi].partition_point(|&k| k < lo_key);
+        let mut step = 1usize;
+        let mut bound = lo + step;
+        while bound < keys.len() && keys[bound] <= hi_key {
+            step <<= 1;
+            bound = (lo + step).min(keys.len());
+        }
+        let search_lo = lo + (step >> 1);
+        let hi = search_lo + keys[search_lo..bound].partition_point(|&k| k <= hi_key);
         (&keys[lo..hi], &self.trigram_probs()[lo..hi])
     }
 
@@ -294,9 +355,12 @@ impl StaticLm {
             return None;
         }
         let key = ((bg_id as u64) << 32) | (curr_id as u64);
-        keys.binary_search(&key)
-            .ok()
-            .map(|idx| dequantize_ln(probs[idx]))
+        let idx = if keys.len() <= 12 {
+            keys.iter().position(|&k| k >= key).filter(|&i| keys[i] == key)?
+        } else {
+            keys.binary_search(&key).ok()?
+        };
+        Some(dequantize_ln(probs[idx]))
     }
 
     /// Evaluates `ln P(curr | prev)` with Katz/KN 2-gram backoff.

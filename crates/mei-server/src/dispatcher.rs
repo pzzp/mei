@@ -9,8 +9,8 @@ use mei_core::memory::Lang;
 use mei_core::session::{Engine, InputMode, Session};
 use mei_core::syllable::FuzzyFlags;
 use mei_ipc::{
-    CandidateItem, CandidatePageWire, CandidateWindowState, CaretRect, InputModeWire,
-    KeyModifiers, KeyResponse, MenuStateWire, PreeditPayload, Request, Response,
+    CandidateItem, CandidatePageWire, CandidateWindowState, CaretRect, FuzzyWire, InputModeWire,
+    KeyModifiers, KeyResponse, MenuStateWire, PageKeysWire, PreeditPayload, Request, Response,
 };
 use std::collections::HashMap;
 
@@ -132,16 +132,16 @@ impl ServerDispatcher {
 
     pub fn menu_state(&self) -> MenuStateWire {
         let page_keys = match self.config.page_keys {
-            PageKeys::CommaPeriod => 0,
-            PageKeys::MinusEqual => 1,
-            PageKeys::Both => 2,
+            PageKeys::CommaPeriod => PageKeysWire::CommaPeriod,
+            PageKeys::MinusEqual => PageKeysWire::MinusEqual,
+            PageKeys::Both => PageKeysWire::Both,
         };
         let fuzzy = if self.config.fuzzy == FuzzyFlags::ALL {
-            2
+            FuzzyWire::All
         } else if self.config.fuzzy == FuzzyFlags::COMMON {
-            1
+            FuzzyWire::Common
         } else {
-            0
+            FuzzyWire::None
         };
         MenuStateWire {
             input_mode: mode_to_wire(self.input_mode),
@@ -585,7 +585,7 @@ impl ServerDispatcher {
 
         // Pass through shortcut combos, CapsLock, or En direct mode.
         if modifiers.has_shortcut_mod() || modifiers.caps_lock() || mode == InputMode::En {
-            if test_only && is_context_breaking_nav_vk(vk) {
+            if is_context_breaking_nav_vk(vk) {
                 let cs = self.sessions.get_mut(&session_id).unwrap();
                 cs.session.reset_context(&mut self.engine);
             }
@@ -662,13 +662,11 @@ impl ServerDispatcher {
             }
 
             // Direct pass-through char (digits, uppercase via Shift, spaces, half-width symbols):
-            // note direct char on `test_only` because `eaten == false` means TSF won't call OnKeyDown.
-            if test_only {
-                let cs = self.sessions.get_mut(&session_id).unwrap();
-                cs.session.reset_context(&mut self.engine);
-                cs.session.note_direct_char(c);
-            }
-        } else if test_only && is_context_breaking_nav_vk(vk) {
+            // `eaten == false` means this event arrives once (either via `test_only` or 1-IPC direct).
+            let cs = self.sessions.get_mut(&session_id).unwrap();
+            cs.session.reset_context(&mut self.engine);
+            cs.session.note_direct_char(c);
+        } else if is_context_breaking_nav_vk(vk) {
             let cs = self.sessions.get_mut(&session_id).unwrap();
             cs.session.reset_context(&mut self.engine);
         }
@@ -1675,5 +1673,44 @@ mod tests {
         };
         assert!(!su.eaten);
         assert_eq!(su.input_mode, InputModeWire::Zh);
+    }
+
+    #[test]
+    fn single_ipc_direct_keydown_preserves_decimal_guard_and_commit() {
+        let mut d = make_dispatcher();
+        let (Response::SessionCreated { session_id: sid, .. }, _) =
+            d.handle(Request::CreateSession { client_pid: 101 })
+        else {
+            panic!();
+        };
+
+        let mut direct = |vk: u16, ch: Option<char>, mods: KeyModifiers| -> KeyResponse {
+            let (Response::Key(kr), _) = d.handle(Request::KeyEvent {
+                session_id: sid,
+                vk,
+                ch,
+                modifiers: mods,
+                is_key_up: false,
+                test_only: false,
+            }) else {
+                panic!("expected KeyResponse");
+            };
+            kr
+        };
+
+        // Direct 1-IPC idle digit followed by `.` keeps decimal `.` (not `。`).
+        assert!(!direct(b'3' as u16, Some('3'), KeyModifiers::default()).eaten);
+        assert!(!direct(VK_OEM_PERIOD, Some('.'), KeyModifiers::default()).eaten);
+
+        // Direct 1-IPC composition and Space commit.
+        for c in "nihao".chars() {
+            let kr = direct(c.to_ascii_uppercase() as u16, Some(c), KeyModifiers::default());
+            assert!(kr.eaten);
+            assert!(kr.preedit.is_some());
+        }
+        let committed = direct(VK_SPACE, Some(' '), KeyModifiers::default());
+        assert!(committed.eaten);
+        assert_eq!(committed.commit_text.as_deref(), Some("你好"));
+        assert!(committed.preedit.is_none());
     }
 }

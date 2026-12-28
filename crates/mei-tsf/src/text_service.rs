@@ -71,6 +71,12 @@ struct ServiceState {
     /// Set when `OnTestKeyUp(VK_SHIFT)` already executed the bare-Shift toggle so the
     /// immediately following `OnKeyUp(VK_SHIFT)` returns `TRUE` with zero extra IPC.
     shift_up_handled: bool,
+    /// Stashed `KeyResponse` computed in `OnTestKeyDown` (`test_only: false`) so `OnKeyDown`
+    /// applies the document edit session strictly in `OnKeyDown` with zero second IPC.
+    pending_key_response: Option<(u16, KeyResponse)>,
+    /// Last popup anchor `(left, top, bottom, dpi)` sent via `UpdateCaretRect` during the
+    /// active composition; suppresses redundant IPCs & repaints when only `right` grows.
+    last_caret_anchor: Option<(i32, i32, i32, u32)>,
     ipc: IpcClient,
 }
 
@@ -91,6 +97,8 @@ impl Default for ServiceState {
             locked_atom: TF_INVALID_GUIDATOM,
             synced_mode: None,
             shift_up_handled: false,
+            pending_key_response: None,
+            last_caret_anchor: None,
             ipc: IpcClient::new(),
         }
     }
@@ -191,10 +199,17 @@ impl MeiTextService_Impl {
             };
         }
 
-        if !ui_less
+        if !composing {
+            lock_or_recover(&self.state).last_caret_anchor = None;
+        } else if !ui_less
             && let Some(caret) = *lock_or_recover(&caret_out)
         {
-            lock_or_recover(&self.state).ipc.update_caret_rect(caret);
+            let anchor = (caret.left, caret.top, caret.bottom, caret.dpi);
+            let mut st = lock_or_recover(&self.state);
+            if st.last_caret_anchor != Some(anchor) {
+                st.last_caret_anchor = Some(anchor);
+                st.ipc.update_caret_rect(caret);
+            }
         }
 
         self.sync_ui_element(Some(context), composing);
@@ -311,6 +326,8 @@ impl MeiTextService_Impl {
             st.locked_atom = TF_INVALID_GUIDATOM;
             st.synced_mode = None;
             st.shift_up_handled = false;
+            st.pending_key_response = None;
+            st.last_caret_anchor = None;
             (tm, lbm, lbb, lbs, tid, ck)
         };
 
@@ -486,6 +503,8 @@ impl ITfTextInputProcessorEx_Impl for MeiTextService_Impl {
                 st.locked_atom = locked_atom;
                 st.synced_mode = None;
                 st.shift_up_handled = false;
+                st.pending_key_response = None;
+                st.last_caret_anchor = None;
                 st.ipc.last_input_mode()
             };
             self.sync_input_mode_ui(initial_mode);
@@ -499,6 +518,10 @@ impl ITfKeyEventSink_Impl for MeiTextService_Impl {
         catch_unwind_res(|| {
             let mode = {
                 let mut st = lock_or_recover(&self.state);
+                if !fforeground.as_bool() {
+                    st.pending_key_response = None;
+                    st.last_caret_anchor = None;
+                }
                 st.ipc.focus_changed(fforeground.as_bool());
                 if fforeground.as_bool() {
                     st.ipc
@@ -530,22 +553,38 @@ impl ITfKeyEventSink_Impl for MeiTextService_Impl {
                 return Ok(FALSE);
             }
 
+            // Defensive flush if a non-standard host skipped `OnKeyDown` after `OnTestKeyDown`.
+            let stale_kr = {
+                let mut st = lock_or_recover(&self.state);
+                st.shift_up_handled = false;
+                st.pending_key_response.take()
+            };
+            if let Some((_, kr)) = stale_kr {
+                self.apply_key_response(context, kr);
+            }
+
             let vk = (wparam.0 & 0xFFFF) as u16;
-            lock_or_recover(&self.state).shift_up_handled = false;
             let modifiers = extract_modifiers_keydown(lparam);
             let ch = translate_key_char(vk, lparam, modifiers);
 
+            // Execute once (`test_only: false`) so `OnKeyDown` avoids a redundant second IPC,
+            // while stashing the `KeyResponse` so document edits still happen strictly inside
+            // `OnKeyDown` per the TSF `ITfKeyEventSink` contract.
             let Some(kr) = lock_or_recover(&self.state)
                 .ipc
-                .send_key_event(vk, ch, modifiers, false, true)
+                .send_key_event(vk, ch, modifiers, false, false)
             else {
                 return Ok(FALSE);
             };
 
             self.sync_input_mode_ui(kr.input_mode);
 
-            if !kr.eaten
-                && vk == VK_BACK.0
+            if kr.eaten {
+                lock_or_recover(&self.state).pending_key_response = Some((vk, kr));
+                return Ok(TRUE);
+            }
+
+            if vk == VK_BACK.0
                 && !modifiers.shift()
                 && !modifiers.has_shortcut_mod()
                 && lock_or_recover(&self.composition).is_none()
@@ -553,7 +592,7 @@ impl ITfKeyEventSink_Impl for MeiTextService_Impl {
                 lock_or_recover(&self.state).ipc.committed_backspace(1);
             }
 
-            Ok(BOOL::from(kr.eaten))
+            Ok(FALSE)
         })
     }
 
@@ -567,7 +606,20 @@ impl ITfKeyEventSink_Impl for MeiTextService_Impl {
             }
 
             let vk = (wparam.0 & 0xFFFF) as u16;
-            lock_or_recover(&self.state).shift_up_handled = false;
+            let stashed = {
+                let mut st = lock_or_recover(&self.state);
+                st.shift_up_handled = false;
+                match st.pending_key_response.take() {
+                    Some((pvk, kr)) if pvk == vk => Some(kr),
+                    _ => None,
+                }
+            };
+            if let Some(kr) = stashed {
+                self.apply_key_response(context, kr);
+                return Ok(TRUE);
+            }
+
+            // Fallback when a host calls `OnKeyDown` directly without `OnTestKeyDown`.
             let modifiers = extract_modifiers_keydown(lparam);
             let ch = translate_key_char(vk, lparam, modifiers);
 
@@ -694,7 +746,10 @@ impl ITfCompositionSink_Impl for MeiTextService_Impl {
             };
             if should_reset {
                 self.sync_ui_element(None, false);
-                lock_or_recover(&self.state).ipc.context_reset();
+                let mut st = lock_or_recover(&self.state);
+                st.pending_key_response = None;
+                st.last_caret_anchor = None;
+                st.ipc.context_reset();
             }
             Ok(())
         })
@@ -745,7 +800,10 @@ impl ITfThreadMgrEventSink_Impl for MeiTextService_Impl {
             let switched_away = pdimprevfocus.is_some() && pdimfocus.as_ref() != pdimprevfocus.as_ref();
             if pdimfocus.is_none() || switched_away {
                 self.sync_ui_element(None, false);
-                lock_or_recover(&self.state).ipc.focus_changed(false);
+                let mut st = lock_or_recover(&self.state);
+                st.pending_key_response = None;
+                st.last_caret_anchor = None;
+                st.ipc.focus_changed(false);
             }
             if pdimfocus.is_some() {
                 let mode = {

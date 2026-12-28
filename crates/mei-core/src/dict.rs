@@ -25,6 +25,9 @@ const ZH_SECTION_COUNT: usize = 5;
 /// 4: `Posting[]` (initial shortcut postings referencing the same string pool)
 pub struct ZhDict {
     image: MappedImage,
+    /// O(1) direct lookup table for root children (`root_children[syl.0] == child_node_idx`,
+    /// `0` when absent since root itself is `0` and all children have `idx >= 1`).
+    root_children: Box<[u32; SYLLABLE_COUNT + 1]>,
 }
 
 impl ZhDict {
@@ -93,7 +96,16 @@ impl ZhDict {
                 return Err(FormatError::InvalidSection("zh posting string invalid"));
             }
         }
-        Ok(Self { image })
+        let mut root_children = Box::new([0u32; SYLLABLE_COUNT + 1]);
+        let r_start = nodes[0].children_off as usize;
+        let r_end = r_start + nodes[0].children_len as usize;
+        for (rel, child) in nodes[r_start..r_end].iter().enumerate() {
+            root_children[child.syllable_id as usize] = (r_start + rel) as u32;
+        }
+        Ok(Self {
+            image,
+            root_children,
+        })
     }
 
     #[inline]
@@ -156,6 +168,10 @@ impl ZhDict {
 
     #[inline]
     pub fn find_child(&self, node_idx: u32, syl: SyllableId) -> Option<u32> {
+        if node_idx == 0 {
+            let c = self.root_children[syl.0 as usize];
+            return (c != 0).then_some(c);
+        }
         let nodes = self.nodes();
         let node = &nodes[node_idx as usize];
         let base = node.children_off as usize;
@@ -379,21 +395,17 @@ impl EnDict {
             .map(|p| (self.posting_str(p), dequantize_ln(p.log_prob_q)))
     }
 
-    /// Bounded BFS prefix completion from `prefix`, returning top-scoring
-    /// `(word, raw_ln_prob, extra_len)` entries excluding exact matches of `prefix` itself
-    /// (those come from `lookup_exact`).
-    pub fn lookup_prefix(
+    /// Bounded BFS prefix completion from an already-walked trie `start_node`, returning
+    /// top-scoring `(word, raw_ln_prob, extra_len)` entries excluding exact matches at `start_node`.
+    pub fn lookup_prefix_from_node(
         &self,
-        prefix: &[u8],
+        start_node: u32,
         limit: usize,
         max_extra_len: usize,
     ) -> Vec<(&str, f32, usize)> {
         if limit == 0 || max_extra_len == 0 {
             return Vec::new();
         }
-        let Some(start_node) = self.walk(prefix) else {
-            return Vec::new();
-        };
         let nodes = self.nodes();
         let mut results: Vec<(&str, f32, usize)> = Vec::new();
         let mut queue: Vec<(u32, usize)> = Vec::with_capacity(64);
@@ -431,5 +443,23 @@ impl EnDict {
         results.sort_by(|a, b| b.1.total_cmp(&a.1).then_with(|| a.2.cmp(&b.2)));
         results.truncate(limit);
         results
+    }
+
+    /// Bounded BFS prefix completion from `prefix`, returning top-scoring
+    /// `(word, raw_ln_prob, extra_len)` entries excluding exact matches of `prefix` itself
+    /// (those come from `lookup_exact`).
+    pub fn lookup_prefix(
+        &self,
+        prefix: &[u8],
+        limit: usize,
+        max_extra_len: usize,
+    ) -> Vec<(&str, f32, usize)> {
+        if limit == 0 || max_extra_len == 0 {
+            return Vec::new();
+        }
+        let Some(start_node) = self.walk(prefix) else {
+            return Vec::new();
+        };
+        self.lookup_prefix_from_node(start_node, limit, max_extra_len)
     }
 }

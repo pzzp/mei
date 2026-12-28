@@ -12,7 +12,7 @@ use std::ptr;
 use std::rc::Rc;
 use std::sync::Mutex;
 
-use mei_ipc::{InputModeWire, MenuStateWire, menu_cmd};
+use mei_ipc::{FuzzyWire, InputModeWire, MenuStateWire, PageKeysWire, menu_cmd};
 use windows::Win32::Foundation::{COLORREF, E_FAIL, E_INVALIDARG, E_POINTER, POINT, RECT, TRUE};
 use windows::Win32::Graphics::Gdi::{
     ANTIALIASED_QUALITY, BI_RGB, BITMAPINFO, BITMAPINFOHEADER, CLIP_DEFAULT_PRECIS, CreateBitmap,
@@ -297,7 +297,7 @@ impl ITfLangBarItemButton_Impl for MeiLangBarButton_Impl {
                     &sub,
                     menu_cmd::PAGE_COMMA_PERIOD,
                     "逗号 / 句号  (, / .)",
-                    if ms.page_keys == 0 {
+                    if ms.page_keys == PageKeysWire::CommaPeriod {
                         TF_LBMENUF_RADIOCHECKED
                     } else {
                         0
@@ -307,7 +307,7 @@ impl ITfLangBarItemButton_Impl for MeiLangBarButton_Impl {
                     &sub,
                     menu_cmd::PAGE_MINUS_EQUAL,
                     "减号 / 等号  (- / =)",
-                    if ms.page_keys == 1 {
+                    if ms.page_keys == PageKeysWire::MinusEqual {
                         TF_LBMENUF_RADIOCHECKED
                     } else {
                         0
@@ -317,7 +317,7 @@ impl ITfLangBarItemButton_Impl for MeiLangBarButton_Impl {
                     &sub,
                     menu_cmd::PAGE_BOTH,
                     "两者同时启用  (,/. 与 -/=)",
-                    if ms.page_keys == 2 {
+                    if ms.page_keys == PageKeysWire::Both {
                         TF_LBMENUF_RADIOCHECKED
                     } else {
                         0
@@ -363,7 +363,7 @@ impl ITfLangBarItemButton_Impl for MeiLangBarButton_Impl {
                     &sub,
                     menu_cmd::FUZZY_NONE,
                     "关闭",
-                    if ms.fuzzy == 0 {
+                    if ms.fuzzy == FuzzyWire::None {
                         TF_LBMENUF_RADIOCHECKED
                     } else {
                         0
@@ -373,7 +373,7 @@ impl ITfLangBarItemButton_Impl for MeiLangBarButton_Impl {
                     &sub,
                     menu_cmd::FUZZY_COMMON,
                     "常用 (zh/z, ch/c, sh/s, in/ing...)",
-                    if ms.fuzzy == 1 {
+                    if ms.fuzzy == FuzzyWire::Common {
                         TF_LBMENUF_RADIOCHECKED
                     } else {
                         0
@@ -383,7 +383,7 @@ impl ITfLangBarItemButton_Impl for MeiLangBarButton_Impl {
                     &sub,
                     menu_cmd::FUZZY_ALL,
                     "全部",
-                    if ms.fuzzy == 2 {
+                    if ms.fuzzy == FuzzyWire::All {
                         TF_LBMENUF_RADIOCHECKED
                     } else {
                         0
