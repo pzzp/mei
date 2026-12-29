@@ -3,6 +3,8 @@
 //! Never holds internal mutexes across TSF COM callbacks (`RequestEditSession`,
 //! `Advise*`, `Unadvise*`, etc.) to stay strictly deadlock-free under STA re-entrancy.
 
+use std::cell::Cell;
+use std::mem::ManuallyDrop;
 use std::rc::Rc;
 use std::sync::{Arc, Mutex};
 
@@ -21,17 +23,18 @@ use windows::Win32::UI::TextServices::{
     GUID_COMPARTMENT_KEYBOARD_OPENCLOSE, IEnumTfDisplayAttributeInfo, ITfCategoryMgr,
     ITfCompartmentMgr, ITfComposition, ITfCompositionSink, ITfCompositionSink_Impl, ITfContext,
     ITfDisplayAttributeInfo, ITfDisplayAttributeProvider, ITfDisplayAttributeProvider_Impl,
-    ITfDocumentMgr, ITfEditSession, ITfKeyEventSink, ITfKeyEventSink_Impl, ITfKeystrokeMgr,
-    ITfLangBarItemButton, ITfLangBarItemMgr, ITfSource, ITfTextInputProcessor_Impl,
-    ITfTextInputProcessorEx, ITfTextInputProcessorEx_Impl, ITfThreadMgr, ITfThreadMgrEventSink,
-    ITfThreadMgrEventSink_Impl, ITfUIElement, ITfUIElementMgr, TF_CONVERSIONMODE_ALPHANUMERIC,
-    TF_CONVERSIONMODE_NATIVE, TF_ES_ASYNCDONTCARE, TF_ES_READWRITE, TF_ES_SYNC, TF_INVALID_COOKIE,
-    TF_TMAE_UIELEMENTENABLEDONLY,
+    ITfDocumentMgr, ITfEditRecord, ITfEditSession, ITfKeyEventSink, ITfKeyEventSink_Impl,
+    ITfKeystrokeMgr, ITfLangBarItemButton, ITfLangBarItemMgr, ITfRangeACP, ITfSource,
+    ITfTextEditSink, ITfTextEditSink_Impl, ITfTextInputProcessor_Impl, ITfTextInputProcessorEx,
+    ITfTextInputProcessorEx_Impl, ITfThreadMgr, ITfThreadMgrEventSink, ITfThreadMgrEventSink_Impl,
+    ITfUIElement, ITfUIElementMgr, TF_CONVERSIONMODE_ALPHANUMERIC, TF_CONVERSIONMODE_NATIVE,
+    TF_DEFAULT_SELECTION, TF_ES_ASYNCDONTCARE, TF_ES_READWRITE, TF_ES_SYNC, TF_GTP_INCL_TEXT,
+    TF_INVALID_COOKIE, TF_SELECTION, TF_SELECTIONSTYLE, TF_TMAE_UIELEMENTENABLEDONLY,
 };
 use windows_core::{BOOL, Error, GUID, IUnknown, IUnknownImpl, Interface, Ref, Result, implement};
 
 use crate::display_attr::{MeiDisplayAttributeInfo, MeiEnumDisplayAttributeInfo};
-use crate::edit_session::{ApplyKeyEditSession, TF_INVALID_GUIDATOM};
+use crate::edit_session::{ApplyKeyEditSession, CommittedSpan, EndEditAction, TF_INVALID_GUIDATOM};
 use crate::guids::{GUID_MEI_DISPLAY_ATTR_INPUT, GUID_MEI_DISPLAY_ATTR_LOCKED};
 use crate::ipc_client::IpcClient;
 use crate::lang_bar::{LangBarCallbacks, LangBarState, MeiLangBarButton, notify_lang_bar_sinks};
@@ -63,6 +66,8 @@ struct ServiceState {
     ui_less: bool,
     client_id: u32,
     thread_mgr_sink_cookie: u32,
+    text_edit_sink_ctx: Option<ITfContext>,
+    text_edit_sink_cookie: u32,
     input_atom: u32,
     locked_atom: u32,
     /// Last `InputModeWire` already pushed to TSF compartments & LangBar so repeated
@@ -93,6 +98,8 @@ impl Default for ServiceState {
             ui_less: false,
             client_id: 0,
             thread_mgr_sink_cookie: TF_INVALID_COOKIE,
+            text_edit_sink_ctx: None,
+            text_edit_sink_cookie: TF_INVALID_COOKIE,
             input_atom: TF_INVALID_GUIDATOM,
             locked_atom: TF_INVALID_GUIDATOM,
             synced_mode: None,
@@ -104,16 +111,27 @@ impl Default for ServiceState {
     }
 }
 
+struct OwnEditGuard<'a>(&'a Cell<usize>);
+
+impl Drop for OwnEditGuard<'_> {
+    fn drop(&mut self) {
+        self.0.set(self.0.get().saturating_sub(1));
+    }
+}
+
 #[implement(
     ITfTextInputProcessorEx,
     ITfKeyEventSink,
     ITfCompositionSink,
     ITfThreadMgrEventSink,
+    ITfTextEditSink,
     ITfDisplayAttributeProvider
 )]
 pub struct MeiTextService {
     state: Rc<Mutex<ServiceState>>,
     composition: Rc<Mutex<Option<ITfComposition>>>,
+    committed_span: Rc<Mutex<Option<CommittedSpan>>>,
+    own_edit_depth: Cell<usize>,
     ui_snapshot: Rc<Mutex<CandidateSnapshot>>,
 }
 
@@ -123,6 +141,8 @@ impl MeiTextService {
         Self {
             state: Rc::new(Mutex::new(ServiceState::default())),
             composition: Rc::new(Mutex::new(None)),
+            committed_span: Rc::new(Mutex::new(None)),
+            own_edit_depth: Cell::new(0),
             ui_snapshot: Rc::new(Mutex::new(CandidateSnapshot::default())),
         }
     }
@@ -159,6 +179,82 @@ impl MeiTextService_Impl {
         }
     }
 
+    /// Attaches `ITfTextEditSink` to `new_ctx` (unadvising any prior context) without ever
+    /// holding `self.state` across COM calls.
+    fn advise_text_edit_sink(&self, new_ctx: Option<ITfContext>) {
+        let (old_ctx, old_cookie) = {
+            let mut st = lock_or_recover(&self.state);
+            if st.text_edit_sink_ctx == new_ctx {
+                return;
+            }
+            (
+                st.text_edit_sink_ctx.take(),
+                std::mem::replace(&mut st.text_edit_sink_cookie, TF_INVALID_COOKIE),
+            )
+        };
+        *lock_or_recover(&self.committed_span) = None;
+
+        if let Some(prev) = old_ctx
+            && old_cookie != TF_INVALID_COOKIE
+            && let Ok(src) = prev.cast::<ITfSource>()
+        {
+            let _ = unsafe { src.UnadviseSink(old_cookie) };
+        }
+
+        let Some(ctx) = new_ctx else {
+            return;
+        };
+        let Ok(src) = ctx.cast::<ITfSource>() else {
+            return;
+        };
+        let Ok(cookie) =
+            (unsafe { src.AdviseSink(&ITfTextEditSink::IID, self.as_interface::<IUnknown>()) })
+        else {
+            return;
+        };
+
+        let should_keep = {
+            let mut st = lock_or_recover(&self.state);
+            if st.thread_mgr.is_some() && st.text_edit_sink_ctx.is_none() {
+                st.text_edit_sink_ctx = Some(ctx);
+                st.text_edit_sink_cookie = cookie;
+                true
+            } else {
+                false
+            }
+        };
+        if !should_keep {
+            let _ = unsafe { src.UnadviseSink(cookie) };
+        }
+    }
+
+    fn refresh_focused_text_edit_sink(&self) {
+        let tm = lock_or_recover(&self.state).thread_mgr.clone();
+        let top_ctx = tm
+            .and_then(|tm| unsafe { tm.GetFocus() }.ok())
+            .and_then(|dim| unsafe { dim.GetTop() }.ok());
+        self.advise_text_edit_sink(top_ctx);
+    }
+
+    fn report_key_backspace(&self) {
+        if let Some(span) = lock_or_recover(&self.committed_span).as_mut() {
+            span.reported_deleted = span.reported_deleted.saturating_add(1);
+        }
+        lock_or_recover(&self.state).ipc.committed_backspace(1);
+    }
+
+    fn handle_unconsumed_keydown(&self, vk: u16, modifiers: KeyModifiers) {
+        if vk == VK_BACK.0
+            && !modifiers.shift()
+            && !modifiers.has_shortcut_mod()
+            && lock_or_recover(&self.composition).is_none()
+        {
+            self.report_key_backspace();
+        } else if vk != VK_BACK.0 && !is_shift_vk(vk) && !modifiers.has_shortcut_mod() {
+            *lock_or_recover(&self.committed_span) = None;
+        }
+    }
+
     fn apply_key_response(&self, context: &ITfContext, kr: KeyResponse) {
         self.sync_input_mode_ui(kr.input_mode);
         let composing = kr.preedit.is_some();
@@ -167,6 +263,10 @@ impl MeiTextService_Impl {
             kr.commit_text.is_some() || composing || (kr.eaten && has_composition);
         if !needs_edit {
             return;
+        }
+
+        if lock_or_recover(&self.state).text_edit_sink_ctx.as_ref() != Some(context) {
+            self.advise_text_edit_sink(Some(context.clone()));
         }
 
         let (client_id, input_atom, locked_atom, ui_less) = {
@@ -178,6 +278,7 @@ impl MeiTextService_Impl {
         let edit_session: ITfEditSession = ApplyKeyEditSession::new(
             context.clone(),
             Rc::clone(&self.composition),
+            Rc::clone(&self.committed_span),
             self.to_interface::<ITfCompositionSink>(),
             kr.commit_text,
             kr.preedit,
@@ -186,6 +287,8 @@ impl MeiTextService_Impl {
         )
         .into();
 
+        self.own_edit_depth.set(self.own_edit_depth.get() + 1);
+        let _own_edit = OwnEditGuard(&self.own_edit_depth);
         let sync_res = unsafe {
             context.RequestEditSession(client_id, &edit_session, TF_ES_SYNC | TF_ES_READWRITE)
         };
@@ -198,6 +301,7 @@ impl MeiTextService_Impl {
                 )
             };
         }
+        drop(_own_edit);
 
         if !composing {
             lock_or_recover(&self.state).last_caret_anchor = None;
@@ -308,6 +412,7 @@ impl MeiTextService_Impl {
 
     fn deactivate_inner(&self) {
         self.sync_ui_element(None, false);
+        self.advise_text_edit_sink(None);
 
         let (thread_mgr, lang_bar_mgr, lang_bar_btn, lang_bar_state, client_id, cookie) = {
             let mut st = lock_or_recover(&self.state);
@@ -488,7 +593,7 @@ impl ITfTextInputProcessorEx_Impl for MeiTextService_Impl {
 
             let initial_mode = {
                 let mut st = lock_or_recover(&self.state);
-                st.thread_mgr = Some(thread_mgr);
+                st.thread_mgr = Some(thread_mgr.clone());
                 st.lang_bar_mgr = lang_bar_mgr;
                 st.lang_bar_btn = lang_bar_btn;
                 st.lang_bar_state = lang_bar_state;
@@ -507,6 +612,10 @@ impl ITfTextInputProcessorEx_Impl for MeiTextService_Impl {
                 st.last_caret_anchor = None;
                 st.ipc.last_input_mode()
             };
+            let focused_ctx = unsafe { thread_mgr.GetFocus() }
+                .ok()
+                .and_then(|dim| unsafe { dim.GetTop() }.ok());
+            self.advise_text_edit_sink(focused_ctx);
             self.sync_input_mode_ui(initial_mode);
             Ok(())
         })
@@ -516,6 +625,9 @@ impl ITfTextInputProcessorEx_Impl for MeiTextService_Impl {
 impl ITfKeyEventSink_Impl for MeiTextService_Impl {
     fn OnSetFocus(&self, fforeground: BOOL) -> Result<()> {
         catch_unwind_res(|| {
+            if !fforeground.as_bool() {
+                *lock_or_recover(&self.committed_span) = None;
+            }
             let mode = {
                 let mut st = lock_or_recover(&self.state);
                 if !fforeground.as_bool() {
@@ -584,13 +696,7 @@ impl ITfKeyEventSink_Impl for MeiTextService_Impl {
                 return Ok(TRUE);
             }
 
-            if vk == VK_BACK.0
-                && !modifiers.shift()
-                && !modifiers.has_shortcut_mod()
-                && lock_or_recover(&self.composition).is_none()
-            {
-                lock_or_recover(&self.state).ipc.committed_backspace(1);
-            }
+            self.handle_unconsumed_keydown(vk, modifiers);
 
             Ok(FALSE)
         })
@@ -632,6 +738,9 @@ impl ITfKeyEventSink_Impl for MeiTextService_Impl {
 
             let eaten = kr.eaten;
             self.apply_key_response(context, kr);
+            if !eaten {
+                self.handle_unconsumed_keydown(vk, modifiers);
+            }
             Ok(BOOL::from(eaten))
         })
     }
@@ -745,6 +854,7 @@ impl ITfCompositionSink_Impl for MeiTextService_Impl {
                 }
             };
             if should_reset {
+                *lock_or_recover(&self.committed_span) = None;
                 self.sync_ui_element(None, false);
                 let mut st = lock_or_recover(&self.state);
                 st.pending_key_response = None;
@@ -779,6 +889,7 @@ impl ITfThreadMgrEventSink_Impl for MeiTextService_Impl {
                     let cancel_session: ITfEditSession = ApplyKeyEditSession::new(
                         prev_ctx.clone(),
                         Rc::clone(&self.composition),
+                        Rc::clone(&self.committed_span),
                         self.to_interface::<ITfCompositionSink>(),
                         None,
                         None,
@@ -786,6 +897,8 @@ impl ITfThreadMgrEventSink_Impl for MeiTextService_Impl {
                         Arc::new(Mutex::new(None)),
                     )
                     .into();
+                    self.own_edit_depth.set(self.own_edit_depth.get() + 1);
+                    let _own_edit = OwnEditGuard(&self.own_edit_depth);
                     let _ = unsafe {
                         prev_ctx.RequestEditSession(
                             client_id,
@@ -793,18 +906,24 @@ impl ITfThreadMgrEventSink_Impl for MeiTextService_Impl {
                             TF_ES_SYNC | TF_ES_READWRITE,
                         )
                     };
+                    drop(_own_edit);
                 }
                 let _ = lock_or_recover(&self.composition).take();
             }
 
             let switched_away = pdimprevfocus.is_some() && pdimfocus.as_ref() != pdimprevfocus.as_ref();
             if pdimfocus.is_none() || switched_away {
+                *lock_or_recover(&self.committed_span) = None;
                 self.sync_ui_element(None, false);
                 let mut st = lock_or_recover(&self.state);
                 st.pending_key_response = None;
                 st.last_caret_anchor = None;
                 st.ipc.focus_changed(false);
             }
+            let new_top_ctx = pdimfocus
+                .as_ref()
+                .and_then(|dim| unsafe { dim.GetTop() }.ok());
+            self.advise_text_edit_sink(new_top_ctx);
             if pdimfocus.is_some() {
                 let mode = {
                     let mut st = lock_or_recover(&self.state);
@@ -821,11 +940,70 @@ impl ITfThreadMgrEventSink_Impl for MeiTextService_Impl {
     }
 
     fn OnPushContext(&self, _pic: Ref<ITfContext>) -> Result<()> {
-        Ok(())
+        catch_unwind_res(|| {
+            self.refresh_focused_text_edit_sink();
+            Ok(())
+        })
     }
 
     fn OnPopContext(&self, _pic: Ref<ITfContext>) -> Result<()> {
-        Ok(())
+        catch_unwind_res(|| {
+            self.refresh_focused_text_edit_sink();
+            Ok(())
+        })
+    }
+}
+
+impl ITfTextEditSink_Impl for MeiTextService_Impl {
+    fn OnEndEdit(
+        &self,
+        pic: Ref<ITfContext>,
+        ecreadonly: u32,
+        peditrecord: Ref<ITfEditRecord>,
+    ) -> Result<()> {
+        catch_unwind_res(|| {
+            if self.own_edit_depth.get() > 0 {
+                if let Some(span) = lock_or_recover(&self.committed_span).as_mut() {
+                    span.awaiting_own_end_edit = false;
+                }
+                return Ok(());
+            }
+            if lock_or_recover(&self.composition).is_some()
+                || lock_or_recover(&self.committed_span).is_none()
+            {
+                return Ok(());
+            }
+            let (Ok(context), Ok(edit_record)) = (pic.ok(), peditrecord.ok()) else {
+                return Ok(());
+            };
+
+            let (text_changed, chg_extent) = query_text_change_extent(edit_record);
+            let Some((cur_acp, cur_len, new_doc_len)) =
+                query_selection_and_doc_len(context, ecreadonly)
+            else {
+                *lock_or_recover(&self.committed_span) = None;
+                return Ok(());
+            };
+
+            let action = CommittedSpan::on_end_edit(
+                &mut lock_or_recover(&self.committed_span),
+                text_changed,
+                chg_extent,
+                cur_acp,
+                cur_len,
+                new_doc_len,
+            );
+            match action {
+                EndEditAction::None => {}
+                EndEditAction::CommittedBackspace(n) => {
+                    lock_or_recover(&self.state).ipc.committed_backspace(n);
+                }
+                EndEditAction::ContextReset => {
+                    lock_or_recover(&self.state).ipc.context_reset();
+                }
+            }
+            Ok(())
+        })
     }
 }
 
@@ -846,6 +1024,60 @@ impl ITfDisplayAttributeProvider_Impl for MeiTextService_Impl {
             }
         })
     }
+}
+
+fn query_text_change_extent(edit_record: &ITfEditRecord) -> (bool, Option<(i32, i32)>) {
+    let Ok(enum_ranges) =
+        (unsafe { edit_record.GetTextAndPropertyUpdates(TF_GTP_INCL_TEXT, &[]) })
+    else {
+        return (false, None);
+    };
+    let mut text_changed = false;
+    let mut min_start = i32::MAX;
+    let mut max_len = 0i32;
+    let mut has_acp = false;
+    let mut batch = [None];
+    let mut fetched = 0u32;
+    while unsafe { enum_ranges.Next(&mut batch, &mut fetched) }.is_ok() && fetched > 0 {
+        if let Some(range) = batch[0].take() {
+            text_changed = true;
+            if let Ok(acp) = range.cast::<ITfRangeACP>() {
+                let (mut start, mut len) = (0i32, 0i32);
+                if unsafe { acp.GetExtent(&mut start, &mut len) }.is_ok() {
+                    min_start = min_start.min(start);
+                    max_len = max_len.max(len);
+                    has_acp = true;
+                }
+            }
+        }
+        fetched = 0;
+    }
+    (text_changed, has_acp.then_some((min_start, max_len)))
+}
+
+fn query_selection_and_doc_len(context: &ITfContext, ec_read_only: u32) -> Option<(i32, i32, i32)> {
+    let mut sel = [TF_SELECTION {
+        range: ManuallyDrop::new(None),
+        style: TF_SELECTIONSTYLE::default(),
+    }];
+    let mut fetched = 0u32;
+    let sel_res = unsafe {
+        context.GetSelection(ec_read_only, TF_DEFAULT_SELECTION, &mut sel, &mut fetched)
+    };
+    let sel_range = unsafe { ManuallyDrop::take(&mut sel[0].range) };
+    if sel_res.is_err() || fetched == 0 {
+        return None;
+    }
+    let sel_acp: ITfRangeACP = sel_range?.cast().ok()?;
+    let (mut cur_acp, mut cur_len) = (0i32, 0i32);
+    unsafe { sel_acp.GetExtent(&mut cur_acp, &mut cur_len) }.ok()?;
+
+    let doc_end = unsafe { context.GetEnd(ec_read_only) }.ok()?;
+    let doc_end_acp: ITfRangeACP = doc_end.cast().ok()?;
+    let (mut doc_len, mut doc_cch) = (0i32, 0i32);
+    unsafe { doc_end_acp.GetExtent(&mut doc_len, &mut doc_cch) }.ok()?;
+
+    Some((cur_acp, cur_len, doc_len))
 }
 
 fn update_conversion_compartment(
