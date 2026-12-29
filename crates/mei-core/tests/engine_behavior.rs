@@ -2077,3 +2077,123 @@ fn symbols_attach_greek_and_emoji_without_polluting_viterbi_or_user_memory() {
     assert_eq!(engine.memory().en_unigram_count("α"), 0.0);
     assert_eq!(engine.memory().en_unigram_count("alpha"), 0.0);
 }
+
+#[test]
+fn accidental_rare_char_and_bigram_never_hijack_common_homophones_or_words() {
+    // Models real `mei` / `meimei` / `meizhege` scenario:
+    // - `每` (-6.81) and `没` (-7.48) are common; `枚` (-10.18) is rare but has static
+    //   bigram `每 -> 枚` (-7.53).
+    // - After choosing `没`/`每` several times and accidentally committing `枚` once
+    //   (plus `每 -> 枚` and `枚 -> 枚` and `枚 -> 这个`), `每`/`没` must stay Top-2 on
+    //   standalone `mei` and after `没`, `枚` must not hijack Rank-1 after `枚`,
+    //   `妹妹` must beat `没没`, and `没这个` must beat `枚这个`.
+    let zh = build_test_zh_dict_with_flags(
+        &[
+            ("每", "mei", -6.81),
+            ("没", "mei", -7.48),
+            ("美", "mei", -8.47),
+            ("枚", "mei", -10.18),
+            ("妹妹", "mei mei", -10.45),
+            ("这个", "zhe ge", -7.82),
+        ],
+        FLAG_LM_CALIBRATED,
+    );
+    let lm = build_test_lm(
+        &[
+            ("<unk>", -14.44, 0.0),
+            ("每", -6.81, -1.72),
+            ("没", -7.48, -0.37),
+            ("美", -8.47, -0.50),
+            ("枚", -10.18, -0.25),
+            ("妹妹", -10.45, -0.30),
+            ("这个", -7.82, -0.50),
+        ],
+        &[
+            ("每", "每", -7.13),
+            ("每", "枚", -7.53),
+            ("枚", "枚", -8.20),
+            ("没", "这个", -6.43),
+            ("枚", "这个", -8.08),
+        ],
+    );
+    let mut engine = Engine::new(
+        zh,
+        None,
+        Some(lm),
+        UserMemory::in_memory(MemoryConfig::default()),
+        DecoderConfig::default(),
+    );
+    let s_mei = parse_pinyin_sequence("mei").unwrap();
+    let s_zhege = parse_pinyin_sequence("zhe ge").unwrap();
+    let seg_mei = |w: &str| LearnedSegment {
+        word: w.into(),
+        lang: Lang::Zh,
+        syllables: s_mei.clone(),
+    };
+
+    // Simulate repeated `没`/`每`, one accidental `每 -> 枚 -> 枚`, and `枚 -> 这个`.
+    let seq: &[(Option<&str>, &str)] = &[
+        (None, "没"),
+        (Some("没"), "没"),
+        (Some("没"), "没"),
+        (Some("没"), "每"),
+        (Some("每"), "枚"),
+        (Some("枚"), "枚"),
+        (Some("枚"), "没"),
+        (Some("没"), "每"),
+        (Some("每"), "没"),
+        (Some("没"), "没"),
+        (Some("没"), "每"),
+        (Some("每"), "没"),
+    ];
+    for &(prev, cur) in seq {
+        engine.learn_commit(prev, &[seg_mei(cur)], false);
+    }
+    engine.learn_commit(
+        Some("枚"),
+        &[LearnedSegment {
+            word: "这个".into(),
+            lang: Lang::Zh,
+            syllables: s_zhege,
+        }],
+        false,
+    );
+
+    // 1. Standalone `mei`: `每` & `没` are strictly Top-2, well ahead of `枚`.
+    let standalone: Vec<String> = engine
+        .decode_raw("mei", None)
+        .candidates
+        .into_iter()
+        .take(2)
+        .map(|c| c.text)
+        .collect();
+    assert!(
+        standalone.contains(&"每".to_string()) && standalone.contains(&"没".to_string()),
+        "standalone mei Top-2 must be 每 and 没, got {standalone:?}"
+    );
+
+    // 2. After `没`: `没` and `每` are strictly Top-2.
+    let after_mei_no: Vec<String> = engine
+        .decode_raw("mei", Some(("没", Lang::Zh)))
+        .candidates
+        .into_iter()
+        .take(2)
+        .map(|c| c.text)
+        .collect();
+    assert!(
+        after_mei_no.contains(&"每".to_string()) && after_mei_no.contains(&"没".to_string()),
+        "mei after 没 Top-2 must be 没 and 每, got {after_mei_no:?}"
+    );
+
+    // 3. After `枚`: accidental `枚 -> 枚` must NOT hijack Rank-1 over `没`.
+    assert_eq!(
+        engine.decode_raw("mei", Some(("枚", Lang::Zh))).candidates[0].text,
+        "没"
+    );
+
+    // 4. `meimei` keeps everyday word `妹妹` at Rank-1 (not hijacked by `没没`).
+    assert_eq!(engine.decode_raw("meimei", None).candidates[0].text, "妹妹");
+
+    // 5. `meizhege` keeps `没这个` at Rank-1 (not hijacked by `枚这个`).
+    assert_eq!(engine.decode_raw("meizhege", None).candidates[0].text, "没这个");
+}

@@ -18,9 +18,14 @@ pub struct MemoryConfig {
     /// Dirichlet prior strength `M1` for normalized unigram/topic posterior:
     /// `P_uni_post(w) = (M1 * P_static(w) + c(w)) / (M1 + N_total)`.
     pub unigram_prior: f32,
-    /// Dirichlet prior strength `M2` for normalized conditional 2-gram posterior:
-    /// `P_final(w | prev, h) = (M2 * P_post(w | h) + c(prev, w)) / (M2 + c_out(prev))`.
+    /// Conditional smoothing strength `M2` for user 2-gram concentration
+    /// (`c(prev, w) / (M2 + c_out(prev))`, diluting noisy hubs like `的`).
     pub bigram_prior: f32,
+    /// Maximum interpolation weight `lambda2` in `(0, 1]` given to the personal 2-gram
+    /// cache over the Stage-1 adapted LM:
+    /// `P_final(w | prev, h) = (1 - lambda2 * c_out / (M2 + c_out)) * P_post(w | h)
+    ///                       + lambda2 * c(prev, w) / (M2 + c_out)`.
+    pub bigram_cache_weight: f32,
     /// Minimum decayed count kept during compaction.
     pub prune_threshold: f32,
     /// Auto-compact WAL once it grows beyond this many appended lines.
@@ -48,6 +53,15 @@ impl MemoryConfig {
                 self.bigram_prior
             ));
         }
+        if !self.bigram_cache_weight.is_finite()
+            || self.bigram_cache_weight <= 0.0
+            || self.bigram_cache_weight > 1.0
+        {
+            return Err(format!(
+                "MemoryConfig::bigram_cache_weight must be in (0, 1], got {}",
+                self.bigram_cache_weight
+            ));
+        }
         if !self.prune_threshold.is_finite() || self.prune_threshold < 0.0001 {
             return Err(format!(
                 "MemoryConfig::prune_threshold must be finite and >= 0.0001, got {}",
@@ -65,8 +79,9 @@ impl Default for MemoryConfig {
     fn default() -> Self {
         Self {
             half_life_ticks: 500.0,
-            unigram_prior: 2500.0,
+            unigram_prior: 8000.0,
             bigram_prior: 15.0,
+            bigram_cache_weight: 0.025,
             prune_threshold: 0.05,
             compact_after_ops: 2000,
         }
@@ -81,7 +96,8 @@ pub(crate) struct MemoryEvalCache {
     pub(crate) ln_m1_plus_n: f32,
     pub(crate) ln_zero_r: f32,
     pub(crate) m2: f32,
-    pub(crate) ln_m2: f32,
+    pub(crate) bigram_weight: f32,
+    pub(crate) ln_bigram_weight: f32,
     pub(crate) has_bigrams: bool,
 }
 
@@ -260,7 +276,8 @@ impl UserMemory {
             ln_m1_plus_n,
             ln_zero_r: ln_m1 - ln_m1_plus_n,
             m2: self.cfg.bigram_prior,
-            ln_m2: self.cfg.bigram_prior.ln(),
+            bigram_weight: self.cfg.bigram_cache_weight,
+            ln_bigram_weight: self.cfg.bigram_cache_weight.ln(),
             has_bigrams: !self.bigram_out.is_empty(),
         }
     }
@@ -276,9 +293,17 @@ impl UserMemory {
         if cache.n_total <= 0.0 {
             return lm_score;
         }
+        // Use `base_ln = max(lm_score, static_unigram_ln)`:
+        // - On static 2/3-gram hits (`lm_score > static_unigram_ln`), reduces algebraically
+        //   to `(M1 * P_lm + c) / (M1 + N)` so rare words never double-count with a strong
+        //   static bigram (e.g. `每 -> 枚`) and the posterior stays strictly `<= 1.0`.
+        // - On backoffs / ungrammatical transitions (`lm_score <= static_unigram_ln`), keeps
+        //   the marginal ratio `P_uni_post / P_static` so high-freq function chars (`的`)
+        //   never hijack ungrammatical transitions.
         let ln_r = if unigram_count > 0.0 {
-            log_add_exp(cache.ln_m1 + static_unigram_ln, unigram_count.ln())
-                - static_unigram_ln
+            let base_ln = lm_score.max(static_unigram_ln);
+            log_add_exp(cache.ln_m1 + base_ln, unigram_count.ln())
+                - base_ln
                 - cache.ln_m1_plus_n
         } else {
             cache.ln_zero_r
@@ -318,10 +343,12 @@ impl UserMemory {
                 None => 0.0,
             }
         };
+        let denom = cache.m2 + c_out;
+        let stay_num = cache.m2 + (1.0 - cache.bigram_weight) * c_out;
         let final_ln = if c_bg > 0.0 {
-            log_add_exp(cache.ln_m2 + post_ln, c_bg.ln()) - (cache.m2 + c_out).ln()
+            log_add_exp(stay_num.ln() + post_ln, cache.ln_bigram_weight + c_bg.ln()) - denom.ln()
         } else {
-            post_ln + cache.ln_m2 - (cache.m2 + c_out).ln()
+            post_ln + stay_num.ln() - denom.ln()
         };
         (unigram_delta, final_ln - post_ln)
     }
@@ -342,33 +369,19 @@ impl UserMemory {
     }
 
     /// Evaluates Stage 1 (strictly normalized unigram marginal Dirichlet posterior):
-    /// `r(w) = (M1 + c(w) / P_static(w)) / (M1 + N_total)`
-    /// `ln P_post(w | h) = min(0.0, lm_score + ln r(w))`.
-    ///
-    /// Guarantees `sum_w P_uni_post(w) == 1.0`, exact identity at cold start (`N_total == 0`),
-    /// near-zero shift on already-frequent function chars (`的/是/了/一/个`), and immediate
-    /// promotion for low-prior personal/dialect/OOV words (`要得`, `daachorse`, `水杉输入法`).
+    /// uses `base_ln = max(lm_score, static_unigram_ln)` so static 2/3-gram hits never
+    /// double-count rare words while backoff/ungrammatical transitions preserve marginal ratio.
     #[inline]
     pub fn adapt_unigram_ln(&self, lm_score: f32, static_unigram_ln: f32, unigram_count: f32) -> f32 {
-        let n_total = self.total_unigram_mass();
-        if n_total <= 0.0 {
-            return lm_score;
-        }
-        let m1 = self.cfg.unigram_prior;
-        let ln_r = if unigram_count > 0.0 {
-            log_add_exp(m1.ln() + static_unigram_ln, unigram_count.ln())
-                - static_unigram_ln
-                - (m1 + n_total).ln()
-        } else {
-            m1.ln() - (m1 + n_total).ln()
-        };
-        (lm_score + ln_r).min(0.0)
+        let cache = self.eval_cache();
+        self.adapt_unigram_ln_cached(&cache, lm_score, static_unigram_ln, unigram_count)
     }
 
     /// Evaluates the full two-stage Hierarchical Dirichlet Cache LM transition:
     /// 1. Unigram marginal adaptation: `ln P_post(w | h)`
-    /// 2. Conditional 2-gram posterior:
-    ///    `P_final(w | prev, h) = (M2 * P_post(w | h) + c(prev, w)) / (M2 + c_out(prev))`.
+    /// 2. Bounded interpolated conditional 2-gram cache:
+    ///    `P_final(w | prev, h) = (1 - lambda2 * c_out / (M2 + c_out)) * P_post(w | h)
+    ///                          + lambda2 * c(prev, w) / (M2 + c_out)`.
     ///
     /// Returns `(unigram_delta, bigram_delta)` such that
     /// `lm_score + unigram_delta + bigram_delta == ln P_final(w | prev, h)`.
@@ -381,23 +394,20 @@ impl UserMemory {
         prev_word: &str,
         curr_word: &str,
     ) -> (f32, f32) {
-        let post_ln = self.adapt_unigram_ln(lm_score, static_unigram_ln, unigram_count);
-        let unigram_delta = post_ln - lm_score;
-
-        if prev_word.is_empty() || self.bigram_out.is_empty() {
-            return (unigram_delta, 0.0);
-        }
-        let (c_bg, c_out) = self.bigram_count_and_out(prev_word, curr_word);
-        if c_out <= 0.0 {
-            return (unigram_delta, 0.0);
-        }
-        let m2 = self.cfg.bigram_prior;
-        let final_ln = if c_bg > 0.0 {
-            log_add_exp(m2.ln() + post_ln, c_bg.ln()) - (m2 + c_out).ln()
+        let cache = self.eval_cache();
+        let prev_h = if prev_word.is_empty() {
+            0
         } else {
-            post_ln + m2.ln() - (m2 + c_out).ln()
+            hash_word(prev_word)
         };
-        (unigram_delta, final_ln - post_ln)
+        self.adapt_transition_ln_cached(
+            &cache,
+            lm_score,
+            static_unigram_ln,
+            unigram_count,
+            prev_h,
+            hash_word(curr_word),
+        )
     }
 
     /// Returns `true` if any stored Chinese user word starts with `prefix` syllables.
@@ -1496,6 +1506,24 @@ mod tests {
             (sum_prob - 1.0).abs() < 1e-4,
             "hierarchical Dirichlet posterior must sum to 1.0, got {sum_prob}"
         );
+
+        // Stage 1 must never double-count rare words on static 2-gram hits (`lm_score > static_uni`),
+        // nor exceed probability 1.0 (`<= 0.0` log-prob).
+        let mut m3 = UserMemory::in_memory(MemoryConfig::default());
+        let s_mei = parse_pinyin_sequence("mei").unwrap();
+        m3.learn_commit(
+            None,
+            &[LearnedSegment { word: "枚".into(), lang: Lang::Zh, syllables: s_mei }],
+            false,
+        );
+        // Rare word `枚` (static -10.18) with strong static bigram `每 -> 枚` (-7.53):
+        // 1 accidental commit must only nudge it mildly (`< +0.25`), never by `+2.4`!
+        let post_hit = m3.adapt_unigram_ln(-7.53, -10.18, 1.0);
+        assert!(
+            post_hit <= 0.0 && post_hit - (-7.53) < 0.25,
+            "static bigram hit must not double-count rare unigram ratio: delta={:.3}",
+            post_hit - (-7.53)
+        );
     }
 
     #[test]
@@ -1774,6 +1802,10 @@ mod tests {
             MemoryConfig { half_life_ticks: 0.0, ..Default::default() },
             MemoryConfig { unigram_prior: -1.0, ..Default::default() },
             MemoryConfig { bigram_prior: f32::INFINITY, ..Default::default() },
+            MemoryConfig { bigram_cache_weight: f32::NAN, ..Default::default() },
+            MemoryConfig { bigram_cache_weight: 0.0, ..Default::default() },
+            MemoryConfig { bigram_cache_weight: -0.1, ..Default::default() },
+            MemoryConfig { bigram_cache_weight: 1.01, ..Default::default() },
             MemoryConfig { prune_threshold: f32::NAN, ..Default::default() },
             MemoryConfig { prune_threshold: 0.00001, ..Default::default() },
             MemoryConfig { compact_after_ops: 0, ..Default::default() },
