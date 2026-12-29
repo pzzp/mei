@@ -2197,3 +2197,135 @@ fn accidental_rare_char_and_bigram_never_hijack_common_homophones_or_words() {
     // 5. `meizhege` keeps `没这个` at Rank-1 (not hijacked by `枚这个`).
     assert_eq!(engine.decode_raw("meizhege", None).candidates[0].text, "没这个");
 }
+
+#[test]
+fn cross_commit_and_partial_commit_preserve_trigram_context() {
+    // 2-gram alone prefers `这个 -> 人物` over `这个 -> 任务`, while 3-gram
+    // `完成 + 这个 -> 任务` strongly disambiguates to `任务`.
+    let zh = build_test_zh_dict_with_flags(
+        &[
+            ("完成", "wan cheng", -7.50),
+            ("这个", "zhe ge", -6.50),
+            ("任务", "ren wu", -8.81),
+            ("人物", "ren wu", -8.40),
+        ],
+        FLAG_LM_CALIBRATED,
+    );
+    let lm = build_test_lm_3(
+        &[
+            ("<unk>", -14.0, 0.0),
+            ("完成", -7.50, -0.30),
+            ("这个", -6.50, -0.30),
+            ("任务", -8.81, 0.0),
+            ("人物", -8.40, 0.0),
+        ],
+        &[
+            ("完成", "这个", -4.00, -0.50),
+            ("这个", "人物", -5.20, 0.0),
+            ("这个", "任务", -5.90, 0.0),
+        ],
+        &[("完成", "这个", "任务", -2.20)],
+    );
+    let mut engine = Engine::new(
+        zh,
+        None,
+        Some(lm),
+        UserMemory::in_memory(MemoryConfig::default()),
+        DecoderConfig::default(),
+    );
+
+    // Baseline: standalone and 1-word context (`这个`) prefer `人物`.
+    assert_eq!(engine.decode_raw("renwu", None).candidates[0].text, "人物");
+    assert_eq!(
+        engine
+            .decode_raw("renwu", Some(("这个", Lang::Zh)))
+            .candidates[0]
+            .text,
+        "人物"
+    );
+
+    // 1. Separate word-by-word commits (`完成` Space, `这个` Space) carry 2-word 3-gram context.
+    let mut session = Session::new(7);
+    for c in "wancheng".chars() {
+        session.push_char(c, &engine);
+    }
+    assert_eq!(
+        session.select_highlighted(&mut engine).as_deref(),
+        Some("完成")
+    );
+    for c in "zhege".chars() {
+        session.push_char(c, &engine);
+    }
+    assert_eq!(
+        session.select_highlighted(&mut engine).as_deref(),
+        Some("这个")
+    );
+    for c in "renwu".chars() {
+        session.push_char(c, &engine);
+    }
+    assert_eq!(session.candidates()[0].text, "任务");
+
+    // 2. Full Backspace undo after accidentally picking #2 (`人物`) restores BOTH `完成` and `这个`.
+    let idx_renwu_person = session
+        .candidates()
+        .iter()
+        .position(|c| c.text == "人物")
+        .expect("人物 must be present");
+    assert_eq!(
+        session
+            .select_global(idx_renwu_person, &mut engine)
+            .as_deref(),
+        Some("人物")
+    );
+    assert_eq!(
+        session.on_committed_backspace(2, &mut engine).as_deref(),
+        Some("人物")
+    );
+    for c in "renwu".chars() {
+        session.push_char(c, &engine);
+    }
+    assert_eq!(session.candidates()[0].text, "任务");
+    session.clear();
+
+    // 3. Partial selection (`完成` committed earlier + `这个` locked mid-composition) preserves 3-gram.
+    session.reset_context(&mut engine);
+    for c in "wancheng".chars() {
+        session.push_char(c, &engine);
+    }
+    assert_eq!(
+        session.select_highlighted(&mut engine).as_deref(),
+        Some("完成")
+    );
+    for c in "zhegerenwu".chars() {
+        session.push_char(c, &engine);
+    }
+    let idx_zhege = session
+        .candidates()
+        .iter()
+        .position(|c| c.text == "这个")
+        .expect("这个 prefix must be present");
+    assert!(session.select_global(idx_zhege, &mut engine).is_none());
+    assert_eq!(session.candidates()[0].text, "任务");
+    assert_eq!(
+        session.select_highlighted(&mut engine).as_deref(),
+        Some("这个任务")
+    );
+
+    // 4. Partial Backspace deleting `任务` from `这个任务` aligns back to `["完成", "这个"]`.
+    assert_eq!(
+        session.on_committed_backspace(2, &mut engine).as_deref(),
+        Some("这个任务")
+    );
+    for c in "renwu".chars() {
+        session.push_char(c, &engine);
+    }
+    assert_eq!(session.candidates()[0].text, "任务");
+
+    // 5. `reset_context` clears both history slots back to baseline (`人物`).
+    session.clear();
+    session.reset_context(&mut engine);
+    for c in "renwu".chars() {
+        session.push_char(c, &engine);
+    }
+    assert_eq!(session.candidates()[0].text, "人物");
+}

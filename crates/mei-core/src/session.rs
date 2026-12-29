@@ -3,7 +3,7 @@
 //! paired punctuation state machine, pagination, and commit-ID-bound rollback).
 
 use crate::decoder::{
-    decode, Candidate, CandidateKind, DecodeResult, DecoderConfig, Lexicon, TraceStep,
+    decode_with_history, Candidate, CandidateKind, DecodeResult, DecoderConfig, Lexicon, TraceStep,
 };
 use crate::dict::{EnDict, ZhDict};
 use crate::lm::StaticLm;
@@ -56,7 +56,7 @@ struct RecentCommit {
     remaining_utf16: usize,
     segment_ends_chars: Vec<(usize, String, Lang)>,
     segment_ends_utf16: Vec<(usize, String, Lang)>,
-    prev_context: Option<(String, Lang)>,
+    prev_history: Vec<(String, Lang)>,
     undone: bool,
 }
 
@@ -163,6 +163,14 @@ impl Engine {
     }
 
     pub fn decode_raw(&self, input: &str, prev_context: Option<(&str, Lang)>) -> DecodeResult {
+        self.decode_raw_with_history(input, prev_context.as_slice())
+    }
+
+    pub fn decode_raw_with_history(
+        &self,
+        input: &str,
+        prev_history: &[(&str, Lang)],
+    ) -> DecodeResult {
         let lex = Lexicon {
             sys_zh: &self.sys_zh,
             ext_zhs: &self.ext_zh_dicts,
@@ -170,7 +178,7 @@ impl Engine {
             lm: self.lm.as_ref(),
             symbols: self.symbols.as_ref(),
         };
-        decode(input, prev_context, &lex, &self.memory, &self.config)
+        decode_with_history(input, prev_history, &lex, &self.memory, &self.config)
     }
 }
 
@@ -196,8 +204,9 @@ pub struct Session {
     page_size: usize,
     /// Currently highlighted index within the current page (`0..page_size`).
     highlighted: usize,
-    /// Last committed word in this window for cross-sentence context and auto-spacing.
-    last_committed: Option<(String, Lang)>,
+    /// Last 0..=2 committed words in this window (`[oldest..newest]`) for cross-sentence
+    /// 2-gram/3-gram LM conditioning and user 2-gram learning.
+    committed_history: Vec<(String, Lang)>,
     /// Most recent learned commit in this window eligible for Backspace rollback.
     recent_commit: Option<RecentCommit>,
     /// Per-window input mode (`Zh` vs `En`).
@@ -232,7 +241,7 @@ impl Session {
             page: 0,
             page_size: page_size.max(1),
             highlighted: 0,
-            last_committed: None,
+            committed_history: Vec::with_capacity(2),
             recent_commit: None,
             input_mode: InputMode::Zh,
             full_width_punct: true,
@@ -375,7 +384,7 @@ impl Session {
     pub fn reset_context(&mut self, engine: &mut Engine) {
         engine.confirm_pending_commit();
         self.recent_commit = None;
-        self.last_committed = None;
+        self.committed_history.clear();
         self.last_was_digit = false;
     }
 
@@ -385,7 +394,7 @@ impl Session {
         self.clear();
         let _ = engine.flush_memory();
         self.recent_commit = None;
-        self.last_committed = None;
+        self.committed_history.clear();
         self.last_was_digit = false;
     }
 
@@ -420,7 +429,7 @@ impl Session {
         }
         self.last_was_digit = false;
         let Some(rc) = self.recent_commit.as_mut() else {
-            self.last_committed = None;
+            self.committed_history.clear();
             return None;
         };
 
@@ -441,17 +450,27 @@ impl Session {
         if deleted < *remaining {
             *remaining -= deleted;
             let cur = *remaining;
-            self.last_committed = ends
-                .iter()
-                .find(|(end, _, _)| *end == cur)
-                .map(|(_, word, lang)| (word.clone(), *lang));
+            self.committed_history.clear();
+            if let Some(idx) = ends.iter().position(|(end, _, _)| *end == cur) {
+                for (word, lang) in rc
+                    .prev_history
+                    .iter()
+                    .map(|(w, l)| (w, *l))
+                    .chain(ends[..=idx].iter().map(|(_, w, l)| (w, *l)))
+                {
+                    if self.committed_history.len() >= 2 {
+                        self.committed_history.remove(0);
+                    }
+                    self.committed_history.push((word.clone(), lang));
+                }
+            }
         } else if deleted == *remaining {
-            let prev = rc.prev_context.take();
+            let prev = std::mem::take(&mut rc.prev_history);
             self.recent_commit = None;
-            self.last_committed = prev;
+            self.committed_history = prev;
         } else {
             self.recent_commit = None;
-            self.last_committed = None;
+            self.committed_history.clear();
         }
 
         undone_text
@@ -843,11 +862,17 @@ impl Session {
         }
         let raw_word = cand.segments[0].word.clone();
         if self
-            .last_committed
-            .as_ref()
+            .committed_history
+            .last()
             .is_some_and(|(w, _)| w == &raw_word)
         {
-            self.last_committed = None;
+            self.committed_history.clear();
+        } else if self
+            .committed_history
+            .first()
+            .is_some_and(|(w, _)| w == &raw_word)
+        {
+            self.committed_history.remove(0);
         }
         self.recent_commit = None;
         engine.forget_word(&raw_word);
@@ -872,14 +897,28 @@ impl Session {
             return;
         }
 
-        let prev_ctx = self
-            .locked_steps
-            .last()
-            .and_then(|(segs, _)| segs.last())
-            .map(|s| (s.word.as_str(), s.lang))
-            .or_else(|| self.last_committed.as_ref().map(|(w, l)| (w.as_str(), *l)));
+        let mut prev_buf = [("", Lang::Zh); 2];
+        let mut prev_len = 0usize;
+        for (word, lang) in self
+            .committed_history
+            .iter()
+            .map(|(w, l)| (w.as_str(), *l))
+            .chain(
+                self.locked_steps
+                    .iter()
+                    .flat_map(|(segs, _)| segs.iter().map(|s| (s.word.as_str(), s.lang))),
+            )
+        {
+            if prev_len < 2 {
+                prev_buf[prev_len] = (word, lang);
+                prev_len += 1;
+            } else {
+                prev_buf[0] = prev_buf[1];
+                prev_buf[1] = (word, lang);
+            }
+        }
 
-        let res = engine.decode_raw(rem, prev_ctx);
+        let res = engine.decode_raw_with_history(rem, &prev_buf[..prev_len]);
         self.candidates = res.candidates;
         self.last_elapsed_us = res.elapsed_us;
         self.last_lattice_edges = res.lattice_edges;
@@ -898,7 +937,7 @@ impl Session {
         segments: &[LearnedSegment],
         auto_create_compound: bool,
     ) -> String {
-        let prev_context = self.last_committed.clone();
+        let prev_history = self.committed_history.clone();
         let mut committed_text = String::new();
         let mut segment_ends_chars: Vec<(usize, String, Lang)> = Vec::with_capacity(segments.len());
         let mut segment_ends_utf16: Vec<(usize, String, Lang)> = Vec::with_capacity(segments.len());
@@ -917,14 +956,17 @@ impl Session {
         }
 
         let commit_id = engine.learn_commit(
-            prev_context.as_ref().map(|(w, _)| w.as_str()),
+            prev_history.last().map(|(w, _)| w.as_str()),
             segments,
             auto_create_compound,
         );
 
-        self.last_committed = segment_ends_chars
-            .last()
-            .map(|(_, w, l)| (w.clone(), *l));
+        for (_, w, l) in &segment_ends_chars {
+            if self.committed_history.len() >= 2 {
+                self.committed_history.remove(0);
+            }
+            self.committed_history.push((w.clone(), *l));
+        }
         self.last_was_digit = committed_text.chars().last().is_some_and(|c| c.is_ascii_digit());
         self.recent_commit = commit_id.filter(|_| char_pos > 0).map(|id| RecentCommit {
             commit_id: id,
@@ -933,7 +975,7 @@ impl Session {
             remaining_utf16: utf16_pos,
             segment_ends_chars,
             segment_ends_utf16,
-            prev_context,
+            prev_history,
             undone: false,
         });
 

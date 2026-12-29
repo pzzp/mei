@@ -231,11 +231,15 @@ pub fn run_eval(
 }
 
 pub fn print_trace(engine: &Engine, input: &str, prev_word: Option<&str>) {
-    let prev_ctx = prev_word.map(|w| {
-        let lang = if w.is_ascii() { Lang::En } else { Lang::Zh };
-        (w, lang)
-    });
-    let res = engine.decode_raw(input, prev_ctx);
+    let prev_history: Vec<(&str, Lang)> = prev_word
+        .into_iter()
+        .flat_map(str::split_whitespace)
+        .map(|w| {
+            let lang = if w.is_ascii() { Lang::En } else { Lang::Zh };
+            (w, lang)
+        })
+        .collect();
+    let res = engine.decode_raw_with_history(input, &prev_history);
     println!(
         "Input: {:?} | {} µs | {} lattice edges",
         input, res.elapsed_us, res.lattice_edges

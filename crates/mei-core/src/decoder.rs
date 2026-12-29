@@ -270,11 +270,24 @@ pub struct Lexicon<'a> {
     pub symbols: Option<&'a SymbolTable>,
 }
 
-/// Decodes `input` given optional `prev_context` (from a prior partial commit or sentence)
-/// and returns ranked candidates plus timing and causal trace.
+/// Decodes `input` given optional single-word `prev_context` (from a prior partial commit
+/// or sentence) and returns ranked candidates plus timing and causal trace.
 pub fn decode(
     input: &str,
     prev_context: Option<(&str, Lang)>,
+    lex: &Lexicon<'_>,
+    memory: &UserMemory,
+    cfg: &DecoderConfig,
+) -> DecodeResult {
+    decode_with_history(input, prev_context.as_slice(), lex, memory, cfg)
+}
+
+/// Decodes `input` conditioned on up to the last two confirmed preceding words
+/// (`[oldest..newest]`), enabling full 3-gram conditioning across word commits and
+/// partial-selection boundaries.
+pub fn decode_with_history(
+    input: &str,
+    prev_history: &[(&str, Lang)],
     lex: &Lexicon<'_>,
     memory: &UserMemory,
     cfg: &DecoderConfig,
@@ -319,10 +332,10 @@ pub fn decode(
     let mem_cache = memory.eval_cache();
     let (mut candidates, lattice_edges, top_trace) = DECODE_WS.with(|cell| {
         if let Ok(mut ws) = cell.try_borrow_mut() {
-            decode_with_workspace(raw_input, eff_input, prev_context, lex, memory, &mem_cache, cfg, &mut ws)
+            decode_with_workspace(raw_input, eff_input, prev_history, lex, memory, &mem_cache, cfg, &mut ws)
         } else {
             let mut ws = DecodeWorkspace::default();
-            decode_with_workspace(raw_input, eff_input, prev_context, lex, memory, &mem_cache, cfg, &mut ws)
+            decode_with_workspace(raw_input, eff_input, prev_history, lex, memory, &mem_cache, cfg, &mut ws)
         }
     });
 
@@ -346,7 +359,7 @@ pub fn decode(
 fn decode_with_workspace(
     raw_input: &str,
     eff_input: &str,
-    prev_context: Option<(&str, Lang)>,
+    prev_history: &[(&str, Lang)],
     lex: &Lexicon<'_>,
     memory: &UserMemory,
     mem_cache: &MemoryEvalCache,
@@ -367,13 +380,14 @@ fn decode_with_workspace(
         &mut ws.prune_keep,
     );
     let lattice_edges = edges.len();
+    let init_ctx = PrevContext::from_history(prev_history, lex.lm);
 
-    let nbest_paths = solve_nbest(eff_input, prev_context, &edges, lex, memory, mem_cache, cfg, ws);
+    let nbest_paths = solve_nbest(eff_input, init_ctx, &edges, lex, memory, mem_cache, cfg, ws);
     let (candidates, top_trace) = mix_candidates(
         raw_input,
         eff_input,
         &ws.dag,
-        prev_context,
+        init_ctx,
         &edges,
         &nbest_paths,
         &ws.suffix_h,
@@ -1606,25 +1620,38 @@ impl<'a> PrevContext<'a> {
         }
     }
 
-    fn from_opt(prev_context: Option<(&str, Lang)>, lm: Option<&'a StaticLm>) -> Self {
-        match prev_context {
-            Some((w, l)) => {
-                let h = if w.is_empty() { 0 } else { hash_word(w) };
-                Self::from_word(
-                    h,
-                    if h == 0 {
-                        None
-                    } else {
-                        lm.and_then(|m| m.word_id_by_hash(h))
-                    },
-                    None,
-                    Some(l),
-                    l == Lang::En && w.bytes().any(|b| !b.is_ascii_lowercase()),
-                    lm,
-                )
+    fn from_history(prev_history: &[(&str, Lang)], lm: Option<&'a StaticLm>) -> Self {
+        let Some(&(w1, l1)) = prev_history.last() else {
+            return Self::from_word(0, None, None, None, false, None);
+        };
+        let h1 = if w1.is_empty() { 0 } else { hash_word(w1) };
+        let lm_id1 = (h1 != 0)
+            .then(|| lm.and_then(|m| m.word_id_by_hash(h1)))
+            .flatten();
+        let bg_id = if l1 == Lang::Zh
+            && let (Some(lm), Some(id1)) = (lm, lm_id1)
+            && prev_history.len() >= 2
+        {
+            let (w2, _) = prev_history[prev_history.len() - 2];
+            if !w2.is_empty() {
+                lm.word_id_by_hash(hash_word(w2))
+                    .and_then(|id2| lm.bigram_exact(id2, id1))
+                    .map(|(bid, _)| bid)
+                    .filter(|&bid| lm.bigram_may_extend_trigram(bid))
+            } else {
+                None
             }
-            None => Self::from_word(0, None, None, None, false, None),
-        }
+        } else {
+            None
+        };
+        Self::from_word(
+            h1,
+            lm_id1,
+            bg_id,
+            Some(l1),
+            l1 == Lang::En && w1.bytes().any(|b| !b.is_ascii_lowercase()),
+            lm,
+        )
     }
 }
 
@@ -1785,7 +1812,7 @@ fn eval_step_scores(
 #[allow(clippy::too_many_arguments)]
 fn solve_nbest(
     input: &str,
-    prev_context: Option<(&str, Lang)>,
+    init_ctx: PrevContext<'_>,
     edges: &[WordEdge<'_>],
     lex: &Lexicon<'_>,
     memory: &UserMemory,
@@ -1814,11 +1841,10 @@ fn solve_nbest(
     for slot in &mut ws.layers[..=len] {
         slot.clear();
     }
-    let init_ctx = PrevContext::from_opt(prev_context, lex.lm);
     ws.layers[0].push(DpState {
         word_hash: init_ctx.word_hash,
         lm_id: init_ctx.lm_id,
-        bg_id: None,
+        bg_id: init_ctx.bg_id,
         lang: init_ctx.lang,
         explicit_en: init_ctx.explicit_en,
         best_g: 0.0,
@@ -2275,7 +2301,7 @@ fn mix_candidates<'a>(
     raw_input: &str,
     eff_input: &str,
     dag: &SyllableDag,
-    prev_context: Option<(&str, Lang)>,
+    init_ctx: PrevContext<'_>,
     edges: &[WordEdge<'a>],
     nbest: &[DecodedPath],
     suffix_h: &[f32],
@@ -2288,8 +2314,6 @@ fn mix_candidates<'a>(
     let eff_len = eff_input.len();
     let mut out: Vec<Candidate> = Vec::with_capacity(48);
     let mut seen: FastHashSet<String> = FastHashSet::default();
-
-    let init_ctx = PrevContext::from_opt(prev_context, lex.lm);
 
     let eval_single_edge = |e: &WordEdge<'_>| -> StepScores {
         eval_step_scores(&init_ctx, e, lex.lm, memory, mem_cache, cfg).0
