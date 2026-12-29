@@ -2329,3 +2329,115 @@ fn cross_commit_and_partial_commit_preserve_trigram_context() {
     }
     assert_eq!(session.candidates()[0].text, "人物");
 }
+
+#[test]
+fn lowercase_en_prefix_does_not_hijack_chinese_and_keeps_legitimate_en_completions() {
+    let zh = build_test_zh_dict_with_flags(
+        &[
+            ("你", "ni", -5.86),
+            ("我", "wo", -5.44),
+            ("看", "kan", -6.98),
+            ("看看", "kan kan", -8.35),
+            ("开口", "kai kou", -9.50),
+            ("和", "he", -5.12),
+            ("剖", "pou", -13.49),
+        ],
+        FLAG_LM_CALIBRATED,
+    );
+    let en = build_test_en_dict(&[
+        ("Nikko", -10.30),
+        ("Nike", -9.26),
+        ("wok", -9.69),
+        ("pour", -9.21),
+        ("interface", -9.99),
+        ("prog", -10.87),
+        ("program", -9.64),
+        ("hello", -9.35),
+        ("hellos", -10.76),
+    ]);
+    let lm = build_test_lm(
+        &[
+            ("<unk>", -14.4, 0.0),
+            ("你", -5.86, -0.3),
+            ("我", -5.44, -0.3),
+            ("看", -6.98, -0.3),
+            ("看看", -8.35, -0.3),
+            ("开口", -9.50, -0.3),
+            ("和", -5.12, -0.3),
+            ("剖", -13.49, -0.3),
+        ],
+        &[
+            ("你", "看看", -7.30),
+            ("你", "看", -5.12),
+            ("我", "看", -6.01),
+        ],
+    );
+    let mut engine = Engine::new(
+        zh,
+        Some(en),
+        Some(lm),
+        UserMemory::in_memory(MemoryConfig::default()),
+        DecoderConfig::default(),
+    );
+
+    // 1. Lowercase jianpin / partial-pinyin phrases beat speculative English prefix completions.
+    let nikk = engine.decode_raw("nikk", None);
+    assert_eq!(nikk.candidates[0].text, "你看看");
+    assert_eq!(nikk.candidates[1].text, "Nikko");
+
+    let nik = engine.decode_raw("nik", None);
+    assert_eq!(nik.candidates[0].text, "你看");
+    assert!(
+        !nik.candidates.iter().any(|c| c.text == "Nike"),
+        "weak lowercase English prefix must not clutter stronger Chinese match: {:?}",
+        nik.candidates.iter().map(|c| &c.text).collect::<Vec<_>>()
+    );
+
+    let pou = engine.decode_raw("pou", None);
+    assert_eq!(pou.candidates[0].text, "剖");
+
+    // 2. Explicit uppercase and pure-English prefixes keep full completion responsiveness.
+    assert_eq!(engine.decode_raw("interf", None).candidates[0].text, "interface");
+    assert_eq!(engine.decode_raw("Interf", None).candidates[0].text, "interface");
+    let cap_nikk = engine.decode_raw("Nikk", None);
+    assert!(
+        cap_nikk.candidates.iter().take(2).any(|c| c.text == "Nikko"),
+        "explicit uppercase prefix should surface Nikko in top-2: {:?}",
+        cap_nikk.candidates.iter().take(4).map(|c| &c.text).collect::<Vec<_>>()
+    );
+
+    // 3. Exact English words keep close completions (`prog -> program`) and suppress weak suffixes (`hello`).
+    let prog = engine.decode_raw("prog", None);
+    assert_eq!(prog.candidates[0].text, "prog");
+    assert_eq!(prog.candidates[1].text, "program");
+
+    let hello = engine.decode_raw("hello", None);
+    assert_eq!(hello.candidates[0].text, "hello");
+    assert!(
+        !hello.candidates.iter().any(|c| c.text == "hellos"),
+        "weak plural suffix should stay filtered behind exact hello"
+    );
+
+    // 4. Exact English Rank-1 preserves genuine primary Chinese full-span sentence (`wok -> 我看`)
+    //    and user-learned `Nikko` on `nikk` still preserves `你看看` instead of evicting it.
+    let wok = engine.decode_raw("wok", None);
+    assert_eq!(wok.candidates[0].text, "wok");
+    assert!(
+        wok.candidates.iter().any(|c| c.text == "我看"),
+        "English Rank-1 must not evict genuine Chinese full-span sentence: {:?}",
+        wok.candidates.iter().map(|c| &c.text).collect::<Vec<_>>()
+    );
+
+    let mut session = Session::new(7);
+    for c in "nikk".chars() {
+        session.push_char(c, &engine);
+    }
+    assert_eq!(session.select_global(1, &mut engine).as_deref(), Some("Nikko"));
+    let nikk_after_learn = engine.decode_raw("nikk", None);
+    assert_eq!(nikk_after_learn.candidates[0].text, "Nikko");
+    assert!(
+        nikk_after_learn.candidates.iter().any(|c| c.text == "你看看"),
+        "learned English prefix Rank-1 must still keep 你看看 reachable: {:?}",
+        nikk_after_learn.candidates.iter().map(|c| &c.text).collect::<Vec<_>>()
+    );
+}

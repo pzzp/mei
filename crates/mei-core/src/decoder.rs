@@ -146,7 +146,7 @@ pub struct DecoderConfig {
     pub code_switch_penalty: f32,
     /// Extra penalty for lowercase 1-2 letter English words inside a mixed sentence.
     pub short_en_penalty: f32,
-    /// Penalty for English tail prefix completions.
+    /// Penalty for implicit lowercase English tail prefix completions.
     pub en_prefix_penalty: f32,
     /// Per-word insertion penalty (0.0 keeps pure joint probability space with 2-gram LM).
     pub word_insertion_penalty: f32,
@@ -170,7 +170,7 @@ impl Default for DecoderConfig {
             nbest_sentences: 2,
             code_switch_penalty: -2.2,
             short_en_penalty: -3.8,
-            en_prefix_penalty: -0.9,
+            en_prefix_penalty: -4.8,
             word_insertion_penalty: 0.0,
             ext_dict_bias: 0.0,
             jianpin_shortcut_penalty: -2.8,
@@ -793,6 +793,11 @@ fn collect_en_edges<'a>(
 
                 // Prefix completions ONLY at end of input (`end == len`), reusing `node`.
                 if end == len && (span_len >= 3 || (span_len >= 2 && has_upper)) {
+                    let prefix_pen = if explicit_en_case {
+                        cfg.en_prefix_penalty.max(-0.9)
+                    } else {
+                        cfg.en_prefix_penalty
+                    };
                     for (comp, comp_ln, extra_len) in en_dict.lookup_prefix_from_node(node, 6, 8)
                     {
                         let uc = if has_user_en {
@@ -808,7 +813,7 @@ fn collect_en_edges<'a>(
                             Lang::En,
                             &[],
                             base_ln,
-                            cfg.en_prefix_penalty,
+                            prefix_pen,
                             uc,
                             explicit_en_case,
                             true,
@@ -869,6 +874,11 @@ fn collect_en_edges<'a>(
                     );
                 }
                 if end == len && (span >= 3 || (span >= 2 && has_upper)) {
+                    let prefix_pen = if explicit_en_case {
+                        cfg.en_prefix_penalty.max(-0.9)
+                    } else {
+                        cfg.en_prefix_penalty
+                    };
                     for (uword, ucount) in memory.lookup_en_prefix(lower, 4) {
                         let extra_len = uword.len().saturating_sub(span);
                         let comp_base = -14.5
@@ -881,7 +891,7 @@ fn collect_en_edges<'a>(
                             Lang::En,
                             &[],
                             comp_base,
-                            cfg.en_prefix_penalty,
+                            prefix_pen,
                             ucount,
                             explicit_en_case,
                             true,
@@ -2396,45 +2406,61 @@ fn mix_candidates<'a>(
 
         let target_pos = suffix_h.len().saturating_sub(1);
 
-        // 1 & 2. Always keep top-1 full-span path; keep secondary multi-word sentences
-        //        (up to `cfg.nbest_sentences` total multi-word sentences) only when they
-        //        are short (`<= 3` total chars, e.g. `是的`/`她的`/`可以的`) AND close to
-        //        the best static LM path (`<= 2.2`, immune to UserMemory boost on top-1).
-        //        Long (`>= 4` chars) inputs keep 1 optimal full sentence followed by prefixes.
+        // 1 & 2. Always keep top-1 full-span path; when top-1 is a single English word,
+        //        still keep the primary all-Chinese multi-word sentence (within static
+        //        gap `<= 4.5` so typo garbage on pure English words stays filtered) so
+        //        English Rank-1 never erases a genuine Chinese full-span decoding.
+        //        Additional secondary multi-word sentences (up to `cfg.nbest_sentences`
+        //        total) are kept only when short (`<= 3` chars) AND within `2.2` of the
+        //        best static LM path.
         let mut top_full: Vec<(Candidate, TopOrigin<'a>)> = Vec::with_capacity(32);
-        let mut best_exact_full_score = f32::NEG_INFINITY;
+        let mut best_zh_full_score = f32::NEG_INFINITY;
+        let mut best_en_exact_score = f32::NEG_INFINITY;
         let mut best_static_score: Option<f32> = None;
         let mut kept_multi_word = 0usize;
+        let top0_is_en_single = nbest
+            .first()
+            .is_some_and(|p| p.edge_indices.len() == 1 && edges[p.edge_indices[0]].lang == Lang::En);
         for (rank, path) in nbest.iter().enumerate() {
             let is_multi = path.edge_indices.len() >= 2;
+            let is_all_zh = path.edge_indices.iter().all(|&i| edges[i].lang == Lang::Zh);
             if rank > 0 {
                 if !is_multi || kept_multi_word >= cfg.nbest_sentences {
                     continue;
                 }
-                let total_chars: usize = path
-                    .edge_indices
-                    .iter()
-                    .map(|&i| edges[i].char_count as usize)
-                    .sum();
-                if total_chars > 3 {
-                    continue;
-                }
-                let base_static = *best_static_score.get_or_insert_with(|| path_static_score(&nbest[0]));
-                let p_static = path_static_score(path);
-                if base_static - p_static > 2.2 {
-                    continue;
-                }
-                if p_static > base_static {
+                if top0_is_en_single && kept_multi_word == 0 && is_all_zh {
+                    let base_static =
+                        *best_static_score.get_or_insert_with(|| path_static_score(&nbest[0]));
+                    let p_static = path_static_score(path);
+                    if base_static - p_static > 4.5 {
+                        continue;
+                    }
                     best_static_score = Some(p_static);
+                } else {
+                    let total_chars: usize = path
+                        .edge_indices
+                        .iter()
+                        .map(|&i| edges[i].char_count as usize)
+                        .sum();
+                    if total_chars > 3 {
+                        continue;
+                    }
+                    let base_static =
+                        *best_static_score.get_or_insert_with(|| path_static_score(&nbest[0]));
+                    let p_static = path_static_score(path);
+                    if base_static - p_static > 2.2 {
+                        continue;
+                    }
+                    if p_static > base_static {
+                        best_static_score = Some(p_static);
+                    }
                 }
             }
             if is_multi {
                 kept_multi_word += 1;
             }
-            if target_pos == eff_len
-                && (is_multi || !edges[path.edge_indices[0]].is_prefix_completion)
-            {
-                best_exact_full_score = best_exact_full_score.max(path.score);
+            if target_pos == eff_len && is_all_zh {
+                best_zh_full_score = best_zh_full_score.max(path.score);
             }
             top_full.push((build_path_candidate(path), TopOrigin::Path(rank)));
         }
@@ -2446,7 +2472,11 @@ fn mix_candidates<'a>(
                 if e.is_prefix_completion {
                     prefix_completions.push((ei, score));
                 } else {
-                    best_exact_full_score = best_exact_full_score.max(score);
+                    if e.lang == Lang::Zh {
+                        best_zh_full_score = best_zh_full_score.max(score);
+                    } else {
+                        best_en_exact_score = best_en_exact_score.max(score);
+                    }
                     top_full.push((candidate_from_edge(e, true, score), TopOrigin::LatticeEdge(ei)));
                 }
             }
@@ -2455,17 +2485,19 @@ fn mix_candidates<'a>(
         for syls in collect_exact_full_segmentations(eff_input.as_bytes(), dag, 4) {
             for e in collect_exact_zh_edges(0, eff_len, &syls, lex, memory, mem_cache, dedup, cfg) {
                 let score = score_single_edge(&e);
-                best_exact_full_score = best_exact_full_score.max(score);
+                best_zh_full_score = best_zh_full_score.max(score);
                 let cand = candidate_from_edge(&e, true, score);
                 top_full.push((cand, TopOrigin::Supplemental(e)));
             }
         }
 
         // Only surface full-span English prefix completions in `top_full` when no much
-        // better exact/sentence full-span match already exists (avoids `shanghai` showing
-        // `shanghaied`/`shanghais` ahead of Chinese prefixes).
+        // better Chinese full-span match exists (`<= 2.2` including `en_prefix_penalty`)
+        // AND the completion is close to any exact English match (`<= 1.3` excluding the
+        // prefix penalty, keeping `prog -> program` while hiding weak suffixes on `hello`).
         for (ei, score) in prefix_completions {
-            if best_exact_full_score - score <= 2.2 {
+            let en_base_score = score - edges[ei].pinyin_penalty;
+            if best_zh_full_score - score <= 2.2 && best_en_exact_score - en_base_score <= 1.3 {
                 top_full.push((
                     candidate_from_edge(&edges[ei], true, score),
                     TopOrigin::LatticeEdge(ei),

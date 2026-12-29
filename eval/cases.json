@@ -120,6 +120,10 @@
     { "id": "gd_12", "category": "zh_guard", "input": "tansuo", "expected": ["探索"] },
     { "id": "gd_13", "category": "zh_guard", "input": "tui", "expected": ["推", "退", "腿"], "forbidden_top1": ["TUI"] },
     { "id": "gd_14", "category": "zh_guard", "input": "gui", "expected": ["贵", "归", "规", "鬼", "柜"], "forbidden_top1": ["GUI"] },
+    { "id": "gd_15", "category": "zh_guard", "input": "nikk", "expected": ["你看看"], "forbidden_top1": ["Nikko"] },
+    { "id": "gd_16", "category": "zh_guard", "input": "nik", "expected": ["你看"], "forbidden_top1": ["Nike", "Nikon"] },
+    { "id": "gd_17", "category": "zh_guard", "input": "wol", "expected": ["我来"], "forbidden_top1": ["wolf"] },
+    { "id": "gd_18", "category": "zh_guard", "input": "pou", "expected": ["剖"], "forbidden_top1": ["pour"] },
 
     { "id": "en_01", "category": "english", "input": "interface", "expected": ["interface", "Interface"] },
     { "id": "en_02", "category": "english", "input": "interf", "expected": ["interface", "Interface", "interfere", "interference"] },
