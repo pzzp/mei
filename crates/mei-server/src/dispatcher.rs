@@ -5,6 +5,7 @@
 //! and Windows.
 
 use crate::config::{PageKeys, ServerConfig};
+use mei_core::decoder::CandidateKind;
 use mei_core::memory::Lang;
 use mei_core::session::{Engine, InputMode, Session};
 use mei_core::syllable::FuzzyFlags;
@@ -259,6 +260,18 @@ impl ServerDispatcher {
         &mut self.engine
     }
 
+    pub fn session(&self, session_id: u64) -> Option<&Session> {
+        self.sessions.get(&session_id).map(|cs| &cs.session)
+    }
+
+    pub fn redecode_session(&mut self, session_id: u64) {
+        if let Some(cs) = self.sessions.get_mut(&session_id)
+            && cs.session.is_composing()
+        {
+            cs.session.redecode(&self.engine);
+        }
+    }
+
     pub fn active_session_id(&self) -> Option<u64> {
         self.active_session
     }
@@ -301,7 +314,7 @@ impl ServerDispatcher {
     /// Handles one IPC request and optionally returns an updated candidate popup snapshot.
     pub fn handle(&mut self, req: Request) -> (Response, Option<CandidateWindowState>) {
         match req {
-            Request::CreateSession { client_pid: _ } => {
+            Request::CreateSession => {
                 let id = self.next_session_id;
                 self.next_session_id += 1;
                 let mut cs = ClientSession::new(self.config.page_size);
@@ -459,8 +472,7 @@ impl ServerDispatcher {
                 ch,
                 modifiers,
                 is_key_up,
-                test_only,
-            } => self.handle_key_event(session_id, vk, ch, modifiers, is_key_up, test_only),
+            } => self.handle_key_event(session_id, vk, ch, modifiers, is_key_up),
         }
     }
 
@@ -471,15 +483,14 @@ impl ServerDispatcher {
         ch: Option<char>,
         modifiers: KeyModifiers,
         is_key_up: bool,
-        test_only: bool,
     ) -> (Response, Option<CandidateWindowState>) {
         if !self.sessions.contains_key(&session_id) {
             return (Response::Error("unknown session".into()), None);
         }
         self.active_session = Some(session_id);
-        // Any executed key-down consumes the click marker, so a click whose synthetic
+        // Any key-down consumes the click marker, so a click whose synthetic
         // digit never arrived cannot hijack a later real digit.
-        let clicked_idx = if is_key_up || test_only {
+        let clicked_idx = if is_key_up {
             None
         } else {
             self.armed_click
@@ -495,8 +506,7 @@ impl ServerDispatcher {
             if !is_key_up {
                 // Never eat Shift down so apps keep Shift+Click / Shift+Key semantics.
                 // Ignore keyboard auto-repeat so holding Shift after `Shift+Key` never
-                // falsely re-arms the bare-Shift toggle. Arm regardless of `test_only`
-                // so hosts that invoke `OnKeyDown` without `OnTestKeyDown` still work.
+                // falsely re-arms the bare-Shift toggle.
                 if !modifiers.key_repeat() {
                     cs.bare_shift_pending = !modifiers.has_shortcut_mod();
                 }
@@ -515,17 +525,6 @@ impl ServerDispatcher {
                 return (
                     Response::Key(KeyResponse {
                         eaten: false,
-                        commit_text: None,
-                        preedit: None,
-                        input_mode: mode,
-                    }),
-                    None,
-                );
-            }
-            if test_only {
-                return (
-                    Response::Key(KeyResponse {
-                        eaten: true,
                         commit_text: None,
                         preedit: None,
                         input_mode: mode,
@@ -584,13 +583,9 @@ impl ServerDispatcher {
         {
             let mode = mode_to_wire(self.sessions[&session_id].session.input_mode());
             // Global setting with one source of truth (menu checkmark, new windows, config file).
-            let ui = if test_only {
-                None
-            } else {
-                let mut cfg = self.config.clone();
-                cfg.full_width_punct = !cfg.full_width_punct;
-                self.apply_config(cfg)
-            };
+            let mut cfg = self.config.clone();
+            cfg.full_width_punct = !cfg.full_width_punct;
+            let ui = self.apply_config(cfg);
             return (
                 Response::Key(KeyResponse {
                     eaten: true,
@@ -604,9 +599,9 @@ impl ServerDispatcher {
 
         let composing = self.sessions[&session_id].session.is_composing();
         if composing {
-            self.handle_composing_key(session_id, vk, ch, modifiers, test_only, clicked_idx)
+            self.handle_composing_key(session_id, vk, ch, modifiers, clicked_idx)
         } else {
-            self.handle_idle_key(session_id, vk, ch, modifiers, test_only)
+            self.handle_idle_key(session_id, vk, ch, modifiers)
         }
     }
 
@@ -616,7 +611,6 @@ impl ServerDispatcher {
         vk: u16,
         ch: Option<char>,
         modifiers: KeyModifiers,
-        test_only: bool,
     ) -> (Response, Option<CandidateWindowState>) {
         let mode = self.sessions[&session_id].session.input_mode();
         let mode_w = mode_to_wire(mode);
@@ -641,17 +635,6 @@ impl ServerDispatcher {
         // Start Chinese composition on lowercase ASCII letters (no Shift held).
         if let Some(c) = ch {
             if c.is_ascii_lowercase() && !modifiers.shift() {
-                if test_only {
-                    return (
-                        Response::Key(KeyResponse {
-                            eaten: true,
-                            commit_text: None,
-                            preedit: None,
-                            input_mode: mode_w,
-                        }),
-                        None,
-                    );
-                }
                 let cs = self.sessions.get_mut(&session_id).unwrap();
                 cs.session.push_char(c, &self.engine);
                 let preedit = self.build_preedit(session_id);
@@ -670,17 +653,6 @@ impl ServerDispatcher {
             // Chinese punctuation mapping when idle in Zh mode.
             let would_map = self.sessions[&session_id].session.would_map_punctuation(c);
             if would_map {
-                if test_only {
-                    return (
-                        Response::Key(KeyResponse {
-                            eaten: true,
-                            commit_text: None,
-                            preedit: None,
-                            input_mode: mode_w,
-                        }),
-                        None,
-                    );
-                }
                 let cs = self.sessions.get_mut(&session_id).unwrap();
                 let mapped = cs
                     .session
@@ -699,8 +671,7 @@ impl ServerDispatcher {
                 );
             }
 
-            // Direct pass-through char (digits, uppercase via Shift, spaces, half-width symbols):
-            // `eaten == false` means this event arrives once (either via `test_only` or 1-IPC direct).
+            // Direct pass-through char (digits, uppercase via Shift, spaces, half-width symbols).
             let cs = self.sessions.get_mut(&session_id).unwrap();
             cs.session.reset_context(&mut self.engine);
             cs.session.note_direct_char(c);
@@ -726,37 +697,15 @@ impl ServerDispatcher {
         vk: u16,
         ch: Option<char>,
         modifiers: KeyModifiers,
-        test_only: bool,
         clicked_idx: Option<usize>,
     ) -> (Response, Option<CandidateWindowState>) {
         let mode_w = mode_to_wire(self.sessions[&session_id].session.input_mode());
 
         // Ctrl+Delete forgets highlighted single-word user memory entry.
         if vk == VK_DELETE && modifiers.ctrl() && !modifiers.alt() && !modifiers.win() {
-            if !test_only {
-                let cs = self.sessions.get_mut(&session_id).unwrap();
-                let _ = cs.session.forget_highlighted(&mut self.engine);
-                let preedit = self.build_preedit(session_id);
-                let ui = Some(self.build_ui_state(session_id));
-                return (
-                    Response::Key(KeyResponse {
-                        eaten: true,
-                        commit_text: None,
-                        preedit,
-                        input_mode: mode_w,
-                    }),
-                    ui,
-                );
-            }
-            return (
-                Response::Key(KeyResponse {
-                    eaten: true,
-                    commit_text: None,
-                    preedit: None,
-                    input_mode: mode_w,
-                }),
-                None,
-            );
+            let cs = self.sessions.get_mut(&session_id).unwrap();
+            let _ = cs.session.forget_highlighted(&mut self.engine);
+            return self.finish_composing_response(session_id, None);
         }
 
         // Ctrl+Left / Ctrl+Right moves preedit cursor (and Left/Right also moves preedit cursor).
@@ -766,31 +715,10 @@ impl ServerDispatcher {
                 && !modifiers.win()
                 && matches!(vk, VK_LEFT | VK_RIGHT)
             {
-                if !test_only {
-                    let cs = self.sessions.get_mut(&session_id).unwrap();
-                    cs.session
-                        .move_cursor(if vk == VK_LEFT { -1 } else { 1 });
-                    let preedit = self.build_preedit(session_id);
-                    let ui = Some(self.build_ui_state(session_id));
-                    return (
-                        Response::Key(KeyResponse {
-                            eaten: true,
-                            commit_text: None,
-                            preedit,
-                            input_mode: mode_w,
-                        }),
-                        ui,
-                    );
-                }
-                return (
-                    Response::Key(KeyResponse {
-                        eaten: true,
-                        commit_text: None,
-                        preedit: None,
-                        input_mode: mode_w,
-                    }),
-                    None,
-                );
+                let cs = self.sessions.get_mut(&session_id).unwrap();
+                cs.session
+                    .move_cursor(if vk == VK_LEFT { -1 } else { 1 });
+                return self.finish_composing_response(session_id, None);
             }
             return (
                 Response::Key(KeyResponse {
@@ -806,9 +734,6 @@ impl ServerDispatcher {
         // Special editing & candidate navigation keys while composing.
         match vk {
             VK_SPACE => {
-                if test_only {
-                    return Self::eaten_test(mode_w);
-                }
                 let commit_text = self
                     .sessions
                     .get_mut(&session_id)
@@ -818,9 +743,6 @@ impl ServerDispatcher {
                 return self.finish_composing_response(session_id, commit_text);
             }
             VK_RETURN => {
-                if test_only {
-                    return Self::eaten_test(mode_w);
-                }
                 let commit_text = self
                     .sessions
                     .get_mut(&session_id)
@@ -830,16 +752,10 @@ impl ServerDispatcher {
                 return self.finish_composing_response(session_id, commit_text);
             }
             VK_ESCAPE => {
-                if test_only {
-                    return Self::eaten_test(mode_w);
-                }
                 self.sessions.get_mut(&session_id).unwrap().session.clear();
                 return self.finish_composing_response(session_id, None);
             }
             VK_BACK => {
-                if test_only {
-                    return Self::eaten_test(mode_w);
-                }
                 self.sessions
                     .get_mut(&session_id)
                     .unwrap()
@@ -848,9 +764,6 @@ impl ServerDispatcher {
                 return self.finish_composing_response(session_id, None);
             }
             VK_DELETE => {
-                if test_only {
-                    return Self::eaten_test(mode_w);
-                }
                 self.sessions
                     .get_mut(&session_id)
                     .unwrap()
@@ -859,9 +772,6 @@ impl ServerDispatcher {
                 return self.finish_composing_response(session_id, None);
             }
             VK_LEFT | VK_RIGHT => {
-                if test_only {
-                    return Self::eaten_test(mode_w);
-                }
                 self.sessions
                     .get_mut(&session_id)
                     .unwrap()
@@ -870,9 +780,6 @@ impl ServerDispatcher {
                 return self.finish_composing_response(session_id, None);
             }
             VK_HOME | VK_END => {
-                if test_only {
-                    return Self::eaten_test(mode_w);
-                }
                 let cs = self.sessions.get_mut(&session_id).unwrap();
                 if vk == VK_HOME {
                     cs.session.move_cursor_home();
@@ -882,9 +789,6 @@ impl ServerDispatcher {
                 return self.finish_composing_response(session_id, None);
             }
             VK_UP | VK_DOWN => {
-                if test_only {
-                    return Self::eaten_test(mode_w);
-                }
                 self.sessions
                     .get_mut(&session_id)
                     .unwrap()
@@ -893,9 +797,6 @@ impl ServerDispatcher {
                 return self.finish_composing_response(session_id, None);
             }
             VK_PRIOR => {
-                if test_only {
-                    return Self::eaten_test(mode_w);
-                }
                 self.sessions
                     .get_mut(&session_id)
                     .unwrap()
@@ -904,9 +805,6 @@ impl ServerDispatcher {
                 return self.finish_composing_response(session_id, None);
             }
             VK_NEXT => {
-                if test_only {
-                    return Self::eaten_test(mode_w);
-                }
                 self.sessions
                     .get_mut(&session_id)
                     .unwrap()
@@ -915,9 +813,6 @@ impl ServerDispatcher {
                 return self.finish_composing_response(session_id, None);
             }
             VK_TAB => {
-                if test_only {
-                    return Self::eaten_test(mode_w);
-                }
                 self.sessions
                     .get_mut(&session_id)
                     .unwrap()
@@ -945,9 +840,6 @@ impl ServerDispatcher {
         if self.config.page_keys.allows_comma_period()
             && ((vk == VK_OEM_COMMA && c == ',') || (vk == VK_OEM_PERIOD && c == '.'))
         {
-            if test_only {
-                return Self::eaten_test(mode_w);
-            }
             let cs = self.sessions.get_mut(&session_id).unwrap();
             if c == ',' {
                 cs.session.prev_page();
@@ -964,9 +856,6 @@ impl ServerDispatcher {
             let cs = &self.sessions[&session_id];
             let tech_hyphen = c == '-' && is_tech_token_continuation(cs.session.raw_input());
             if !tech_hyphen {
-                if test_only {
-                    return Self::eaten_test(mode_w);
-                }
                 let cs = self.sessions.get_mut(&session_id).unwrap();
                 if c == '-' {
                     cs.session.prev_page();
@@ -977,21 +866,23 @@ impl ServerDispatcher {
             }
         }
 
-        // Digit keys `1..=9` / `0`: continue tech tokens (e.g. `utf-16`, `x86_64`), otherwise
-        // select candidate `1..=page_size` (ignoring out-of-range digits cleanly).
+        // Digit keys `1..=9` / `0`: continue tech tokens (e.g. `utf-16`, `x86_64`, `mp3`),
+        // otherwise select candidate `1..=page_size` (ignoring out-of-range digits cleanly).
         if c.is_ascii_digit() {
-            if test_only {
-                return Self::eaten_test(mode_w);
-            }
             let cs = self.sessions.get_mut(&session_id).unwrap();
             let clicked = c != '0' && clicked_idx == Some((c as u8 - b'1') as usize);
+            let consumed = cs.session.raw_input().len() - cs.session.remaining_input().len();
+            let prev_byte = cs
+                .session
+                .cursor()
+                .checked_sub(1)
+                .filter(|&pos| pos >= consumed)
+                .and_then(|pos| cs.session.raw_input().as_bytes().get(pos).copied());
             let continue_digit = !clicked
-                && cs
-                    .session
-                    .raw_input()
-                    .as_bytes()
-                    .last()
-                    .is_some_and(|b| b.is_ascii_digit() || matches!(b, b'-' | b'+' | b'_' | b'#'));
+                && (prev_byte.is_some_and(|b| {
+                    b.is_ascii_digit() || matches!(b, b'-' | b'+' | b'_' | b'#')
+                }) || (cs.session.candidates().len() == 1
+                    && cs.session.candidates()[0].kind == CandidateKind::RawAscii));
             if continue_digit {
                 cs.session.push_char(c, &self.engine);
                 return self.finish_composing_response(session_id, None);
@@ -1008,9 +899,6 @@ impl ServerDispatcher {
 
         // Standard composing characters (ASCII letters, apostrophe separator, tech symbols).
         if c.is_ascii_alphabetic() || matches!(c, '\'' | '+' | '#' | '_' | '-') {
-            if test_only {
-                return Self::eaten_test(mode_w);
-            }
             self.sessions
                 .get_mut(&session_id)
                 .unwrap()
@@ -1021,9 +909,6 @@ impl ServerDispatcher {
 
         // Punctuation while composing commits the complete phrase + mapped punctuation.
         if c.is_ascii_punctuation() {
-            if test_only {
-                return Self::eaten_test(mode_w);
-            }
             let cs = self.sessions.get_mut(&session_id).unwrap();
             let mut committed = cs
                 .session
@@ -1044,18 +929,6 @@ impl ServerDispatcher {
                 commit_text: None,
                 preedit: None,
                 input_mode: mode_w,
-            }),
-            None,
-        )
-    }
-
-    fn eaten_test(mode: InputModeWire) -> (Response, Option<CandidateWindowState>) {
-        (
-            Response::Key(KeyResponse {
-                eaten: true,
-                commit_text: None,
-                preedit: None,
-                input_mode: mode,
             }),
             None,
         )
@@ -1090,11 +963,6 @@ impl ServerDispatcher {
             text: view.text,
             cursor_utf16: view.cursor_utf16 as u32,
             locked_utf16: view.locked_utf16 as u32,
-            segment_spans_utf16: view
-                .remaining_segment_spans_utf16
-                .into_iter()
-                .map(|(s, e)| (s as u32, e as u32))
-                .collect(),
         })
     }
 
@@ -1142,11 +1010,6 @@ impl ServerDispatcher {
             highlighted: cs.session.highlighted_in_page() as u8,
             input_mode: mode_to_wire(self.input_mode),
             mode_changed: false,
-            preedit_text: if visible {
-                cs.session.preedit_display()
-            } else {
-                String::new()
-            },
             items,
             caret: cs.caret,
         }
@@ -1215,28 +1078,13 @@ mod tests {
         ch: Option<char>,
         mods: KeyModifiers,
     ) -> (KeyResponse, Option<CandidateWindowState>) {
-        // Mirror real Windows TSF flow: OnTestKeyDown -> if eaten, OnKeyDown.
-        let (test_resp, _) = d.handle(Request::KeyEvent {
-            session_id: sid,
-            vk,
-            ch,
-            modifiers: mods,
-            is_key_up: false,
-            test_only: true,
-        });
-        let Response::Key(tk) = test_resp else {
-            panic!("expected KeyResponse");
-        };
-        if !tk.eaten {
-            return (tk, None);
-        }
+        // Production TSF flow: each key-down is executed exactly once.
         let (resp, ui) = d.handle(Request::KeyEvent {
             session_id: sid,
             vk,
             ch,
             modifiers: mods,
             is_key_up: false,
-            test_only: false,
         });
         let Response::Key(kr) = resp else {
             panic!("expected KeyResponse");
@@ -1248,7 +1096,7 @@ mod tests {
     fn candidate_click_selects_even_after_tech_token_tail() {
         let mut d = make_dispatcher();
         let (Response::SessionCreated { session_id: sid, .. }, _) =
-            d.handle(Request::CreateSession { client_pid: 150 })
+            d.handle(Request::CreateSession)
         else {
             panic!();
         };
@@ -1288,7 +1136,7 @@ mod tests {
     fn menu_mode_switch_keeps_composition_and_punct_toggle_is_global() {
         let mut d = make_dispatcher();
         let (Response::SessionCreated { session_id: s1, .. }, _) =
-            d.handle(Request::CreateSession { client_pid: 40 })
+            d.handle(Request::CreateSession)
         else {
             panic!();
         };
@@ -1299,7 +1147,7 @@ mod tests {
         assert!(!d.menu_state().full_width_punct);
         assert!(!d.sessions[&s1].session.full_width_punct());
         let (Response::SessionCreated { session_id: s2, .. }, _) =
-            d.handle(Request::CreateSession { client_pid: 41 })
+            d.handle(Request::CreateSession)
         else {
             panic!();
         };
@@ -1327,7 +1175,7 @@ mod tests {
     fn full_tsf_composing_commit_and_ui_visibility() {
         let mut d = make_dispatcher();
         let (Response::SessionCreated { session_id: sid, .. }, _) =
-            d.handle(Request::CreateSession { client_pid: 100 })
+            d.handle(Request::CreateSession)
         else {
             panic!();
         };
@@ -1351,7 +1199,7 @@ mod tests {
     fn bare_shift_toggles_mode_but_shift_plus_key_does_not() {
         let mut d = make_dispatcher();
         let (Response::SessionCreated { session_id: sid, .. }, _) =
-            d.handle(Request::CreateSession { client_pid: 200 })
+            d.handle(Request::CreateSession)
         else {
             panic!();
         };
@@ -1363,7 +1211,6 @@ mod tests {
             ch: None,
             modifiers: KeyModifiers(KeyModifiers::SHIFT),
             is_key_up: false,
-            test_only: true,
         }) else {
             panic!();
         };
@@ -1382,7 +1229,6 @@ mod tests {
             ch: None,
             modifiers: KeyModifiers::default(),
             is_key_up: true,
-            test_only: true,
         }) else {
             panic!();
         };
@@ -1390,36 +1236,9 @@ mod tests {
         assert_eq!(su.input_mode, InputModeWire::Zh);
 
         // 2. Bare Shift down -> Shift up -> toggles Zh -> En.
-        let _ = d.handle(Request::KeyEvent {
-            session_id: sid,
-            vk: VK_SHIFT,
-            ch: None,
-            modifiers: KeyModifiers(KeyModifiers::SHIFT),
-            is_key_up: false,
-            test_only: true,
-        });
-        let (Response::Key(su_test), _) = d.handle(Request::KeyEvent {
-            session_id: sid,
-            vk: VK_SHIFT,
-            ch: None,
-            modifiers: KeyModifiers::default(),
-            is_key_up: true,
-            test_only: true,
-        }) else {
-            panic!();
-        };
-        assert!(su_test.eaten);
-        let (Response::Key(su_exec), _) = d.handle(Request::KeyEvent {
-            session_id: sid,
-            vk: VK_SHIFT,
-            ch: None,
-            modifiers: KeyModifiers::default(),
-            is_key_up: true,
-            test_only: false,
-        }) else {
-            panic!();
-        };
-        assert_eq!(su_exec.input_mode, InputModeWire::En);
+        let (su, _) = tap_shift(&mut d, sid);
+        assert!(su.eaten);
+        assert_eq!(su.input_mode, InputModeWire::En);
 
         // In En mode, lowercase 'a' passes straight through.
         let (ka_en, _) = send_key(&mut d, sid, b'A' as u16, Some('a'), KeyModifiers::default());
@@ -1430,7 +1249,7 @@ mod tests {
     fn capslock_passes_through_and_punctuation_pairs_with_decimal_guard() {
         let mut d = make_dispatcher();
         let (Response::SessionCreated { session_id: sid, .. }, _) =
-            d.handle(Request::CreateSession { client_pid: 300 })
+            d.handle(Request::CreateSession)
         else {
             panic!();
         };
@@ -1467,12 +1286,12 @@ mod tests {
     fn multi_session_isolation_and_backspace_undo() {
         let mut d = make_dispatcher();
         let (Response::SessionCreated { session_id: s1, .. }, _) =
-            d.handle(Request::CreateSession { client_pid: 1 })
+            d.handle(Request::CreateSession)
         else {
             panic!();
         };
         let (Response::SessionCreated { session_id: s2, .. }, _) =
-            d.handle(Request::CreateSession { client_pid: 2 })
+            d.handle(Request::CreateSession)
         else {
             panic!();
         };
@@ -1531,7 +1350,7 @@ mod tests {
         };
         let mut d = ServerDispatcher::with_config(engine, cfg, None);
         let (Response::SessionCreated { session_id: sid, .. }, _) =
-            d.handle(Request::CreateSession { client_pid: 1 })
+            d.handle(Request::CreateSession)
         else {
             panic!();
         };
@@ -1571,7 +1390,7 @@ mod tests {
     fn forget_candidate_removes_user_word_and_marks_from_user() {
         let mut d = make_dispatcher();
         let (Response::SessionCreated { session_id: sid, .. }, _) =
-            d.handle(Request::CreateSession { client_pid: 42 })
+            d.handle(Request::CreateSession)
         else {
             panic!();
         };
@@ -1610,7 +1429,7 @@ mod tests {
     fn ui_less_session_suppresses_popup_and_serves_candidates_over_ipc() {
         let mut d = make_dispatcher();
         let (Response::SessionCreated { session_id: sid, .. }, _) =
-            d.handle(Request::CreateSession { client_pid: 777 })
+            d.handle(Request::CreateSession)
         else {
             panic!();
         };
@@ -1643,45 +1462,32 @@ mod tests {
             ch: None,
             modifiers: KeyModifiers(KeyModifiers::SHIFT),
             is_key_up: false,
-            test_only: true,
         }) else {
             panic!();
         };
         assert!(!sd.eaten);
-        let (Response::Key(su_test), _) = d.handle(Request::KeyEvent {
+        let (Response::Key(su), ui) = d.handle(Request::KeyEvent {
             session_id: sid,
             vk: VK_SHIFT,
             ch: None,
             modifiers: KeyModifiers::default(),
             is_key_up: true,
-            test_only: true,
         }) else {
             panic!();
         };
-        assert!(su_test.eaten);
-        let (Response::Key(su_exec), ui) = d.handle(Request::KeyEvent {
-            session_id: sid,
-            vk: VK_SHIFT,
-            ch: None,
-            modifiers: KeyModifiers::default(),
-            is_key_up: true,
-            test_only: false,
-        }) else {
-            panic!();
-        };
-        (su_exec, ui)
+        (su, ui)
     }
 
     #[test]
     fn shift_while_composing_commits_raw_letters_and_enters_direct_en_mode() {
         let mut d = make_dispatcher();
         let (Response::SessionCreated { session_id: s1, .. }, _) =
-            d.handle(Request::CreateSession { client_pid: 10 })
+            d.handle(Request::CreateSession)
         else {
             panic!();
         };
         let (Response::SessionCreated { session_id: s2, .. }, _) =
-            d.handle(Request::CreateSession { client_pid: 20 })
+            d.handle(Request::CreateSession)
         else {
             panic!();
         };
@@ -1724,7 +1530,7 @@ mod tests {
         assert!(!k_s2.eaten);
         assert_eq!(k_s2.input_mode, InputModeWire::En);
         let (Response::SessionCreated { session_id: s3, input_mode }, _) =
-            d.handle(Request::CreateSession { client_pid: 30 })
+            d.handle(Request::CreateSession)
         else {
             panic!();
         };
@@ -1755,7 +1561,7 @@ mod tests {
     fn shift_key_repeat_after_combo_does_not_toggle_mode() {
         let mut d = make_dispatcher();
         let (Response::SessionCreated { session_id: sid, .. }, _) =
-            d.handle(Request::CreateSession { client_pid: 99 })
+            d.handle(Request::CreateSession)
         else {
             panic!();
         };
@@ -1767,7 +1573,6 @@ mod tests {
             ch: None,
             modifiers: KeyModifiers(KeyModifiers::SHIFT),
             is_key_up: false,
-            test_only: true,
         });
         let _ = send_key(
             &mut d,
@@ -1783,7 +1588,6 @@ mod tests {
             ch: None,
             modifiers: KeyModifiers(KeyModifiers::SHIFT | KeyModifiers::KEY_REPEAT),
             is_key_up: false,
-            test_only: true,
         });
         let (Response::Key(su), _) = d.handle(Request::KeyEvent {
             session_id: sid,
@@ -1791,7 +1595,6 @@ mod tests {
             ch: None,
             modifiers: KeyModifiers::default(),
             is_key_up: true,
-            test_only: true,
         }) else {
             panic!();
         };
@@ -1803,7 +1606,7 @@ mod tests {
     fn single_ipc_direct_keydown_preserves_decimal_guard_and_commit() {
         let mut d = make_dispatcher();
         let (Response::SessionCreated { session_id: sid, .. }, _) =
-            d.handle(Request::CreateSession { client_pid: 101 })
+            d.handle(Request::CreateSession)
         else {
             panic!();
         };
@@ -1815,7 +1618,6 @@ mod tests {
                 ch,
                 modifiers: mods,
                 is_key_up: false,
-                test_only: false,
             }) else {
                 panic!("expected KeyResponse");
             };

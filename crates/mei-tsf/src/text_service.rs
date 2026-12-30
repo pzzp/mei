@@ -76,7 +76,7 @@ struct ServiceState {
     /// Set when `OnTestKeyUp(VK_SHIFT)` already executed the bare-Shift toggle so the
     /// immediately following `OnKeyUp(VK_SHIFT)` returns `TRUE` with zero extra IPC.
     shift_up_handled: bool,
-    /// Stashed `KeyResponse` computed in `OnTestKeyDown` (`test_only: false`) so `OnKeyDown`
+    /// Stashed `KeyResponse` from the single key execution in `OnTestKeyDown` so `OnKeyDown`
     /// applies the document edit session strictly in `OnKeyDown` with zero second IPC.
     pending_key_response: Option<(u16, KeyResponse)>,
     /// Last popup anchor `(left, top, bottom, dpi)` sent via `UpdateCaretRect` during the
@@ -679,12 +679,12 @@ impl ITfKeyEventSink_Impl for MeiTextService_Impl {
             let modifiers = extract_modifiers_keydown(lparam);
             let ch = translate_key_char(vk, lparam, modifiers);
 
-            // Execute once (`test_only: false`) so `OnKeyDown` avoids a redundant second IPC,
+            // Execute the key once here so `OnKeyDown` avoids a redundant second IPC,
             // while stashing the `KeyResponse` so document edits still happen strictly inside
             // `OnKeyDown` per the TSF `ITfKeyEventSink` contract.
             let Some(kr) = lock_or_recover(&self.state)
                 .ipc
-                .send_key_event(vk, ch, modifiers, false, false)
+                .send_key_event(vk, ch, modifiers, false)
             else {
                 return Ok(FALSE);
             };
@@ -731,7 +731,7 @@ impl ITfKeyEventSink_Impl for MeiTextService_Impl {
 
             let Some(kr) = lock_or_recover(&self.state)
                 .ipc
-                .send_key_event(vk, ch, modifiers, false, false)
+                .send_key_event(vk, ch, modifiers, false)
             else {
                 return Ok(FALSE);
             };
@@ -773,7 +773,7 @@ impl ITfKeyEventSink_Impl for MeiTextService_Impl {
             // a redundant second IPC roundtrip in `OnKeyUp`.
             let Some(kr) = lock_or_recover(&self.state)
                 .ipc
-                .send_key_event(vk, None, modifiers, true, false)
+                .send_key_event(vk, None, modifiers, true)
             else {
                 return Ok(FALSE);
             };
@@ -814,7 +814,7 @@ impl ITfKeyEventSink_Impl for MeiTextService_Impl {
 
             let Some(kr) = lock_or_recover(&self.state)
                 .ipc
-                .send_key_event(vk, None, modifiers, true, false)
+                .send_key_event(vk, None, modifiers, true)
             else {
                 return Ok(FALSE);
             };

@@ -6,6 +6,8 @@ edition.workspace = true
 [dependencies]
 mei-core = { path = "../mei-core" }
 mei-dictc = { path = "../mei-dictc" }
+mei-ipc = { path = "../mei-ipc" }
+mei-server = { path = "../mei-server" }
 clap.workspace = true
 ratatui.workspace = true
 crossterm.workspace = true

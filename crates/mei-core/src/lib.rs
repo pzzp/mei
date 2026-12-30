@@ -3,6 +3,7 @@ pub mod decoder;
 pub mod dict;
 pub mod format;
 pub mod lm;
+pub mod loader;
 pub mod memory;
 pub mod session;
 pub mod syllable;

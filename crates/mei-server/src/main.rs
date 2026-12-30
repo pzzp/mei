@@ -1,19 +1,7 @@
 #![cfg_attr(all(windows, not(debug_assertions)), windows_subsystem = "windows")]
 
 #[cfg(any(windows, test))]
-use mei_core::decoder::DecoderConfig;
-#[cfg(any(windows, test))]
-use mei_core::dict::{EnDict, ZhDict};
-#[cfg(any(windows, test))]
-use mei_core::lm::StaticLm;
-#[cfg(any(windows, test))]
-use mei_core::memory::{MemoryConfig, UserMemory};
-#[cfg(any(windows, test))]
-use mei_core::session::Engine;
-#[cfg(any(windows, test))]
-use mei_core::symbols::SymbolTable;
-#[cfg(any(windows, test))]
-use std::collections::HashSet;
+use mei_core::loader::{load_engine, EngineFiles};
 #[cfg(any(windows, test))]
 use std::path::{Path, PathBuf};
 
@@ -144,75 +132,6 @@ fn discover_auto_ext_dicts(app_data: Option<&Path>) -> Vec<PathBuf> {
     paths
 }
 
-#[cfg(any(windows, test))]
-fn load_engine(
-    data_dir: &Path,
-    wal_path: &Path,
-    auto_exts: &[PathBuf],
-    explicit_exts: &[PathBuf],
-) -> Result<Engine, Box<dyn std::error::Error>> {
-    let zh_path = data_dir.join("zh_sys.meidict");
-    let en_path = data_dir.join("en_sys.meidict");
-    let lm_path = data_dir.join("zh_lm.meilm");
-    let sym_path = data_dir.join("symbols.meisym");
-
-    // Load and validate independent read-only mmap images concurrently across CPU cores.
-    let (sys_zh_res, en_res, lm_res, sym_res, mem_res) = std::thread::scope(|s| {
-        let h_zh = s.spawn(|| ZhDict::open(&zh_path));
-        let h_en = s.spawn(|| en_path.exists().then(|| EnDict::open(&en_path)).transpose());
-        let h_lm = s.spawn(|| lm_path.exists().then(|| StaticLm::open(&lm_path)).transpose());
-        let h_sym = s.spawn(|| {
-            sym_path
-                .exists()
-                .then(|| SymbolTable::open(&sym_path))
-                .transpose()
-        });
-        let mem_res = UserMemory::open(wal_path, MemoryConfig::default());
-        (
-            h_zh.join().expect("zh dict loader panicked"),
-            h_en.join().expect("en dict loader panicked"),
-            h_lm.join().expect("lm loader panicked"),
-            h_sym.join().expect("symbols loader panicked"),
-            mem_res,
-        )
-    });
-
-    let mut engine = Engine::new(
-        sys_zh_res?,
-        en_res?,
-        lm_res?,
-        mem_res?,
-        DecoderConfig::default(),
-    );
-    match sym_res {
-        Ok(Some(sym)) => engine.set_symbols(Some(sym)),
-        Ok(None) => {}
-        Err(err) => eprintln!("mei-server: skipping symbols {}: {err}", sym_path.display()),
-    }
-
-    let mut seen = HashSet::new();
-    for path in auto_exts {
-        let canonical = std::fs::canonicalize(path).unwrap_or_else(|_| path.clone());
-        if !seen.insert(canonical) {
-            continue;
-        }
-        match ZhDict::open(path) {
-            Ok(dict) => engine.mount_ext_dict(path.to_string_lossy().into_owned(), dict),
-            Err(err) => eprintln!("mei-server: skipping extension dict {}: {err}", path.display()),
-        }
-    }
-    for path in explicit_exts {
-        let canonical = std::fs::canonicalize(path).unwrap_or_else(|_| path.clone());
-        if !seen.insert(canonical) {
-            continue;
-        }
-        let dict = ZhDict::open(path)?;
-        engine.mount_ext_dict(path.to_string_lossy().into_owned(), dict);
-    }
-
-    Ok(engine)
-}
-
 #[cfg(windows)]
 fn run_windows() -> Result<(), Box<dyn std::error::Error>> {
     use mei_server::config::ServerConfig;
@@ -254,7 +173,15 @@ fn run_windows() -> Result<(), Box<dyn std::error::Error>> {
         config.page_size = ps.clamp(mei_ipc::MIN_CANDIDATES_PER_PAGE, mei_ipc::MAX_CANDIDATES_PER_PAGE);
     }
 
-    let engine = load_engine(&data_dir, &wal_path, &auto_exts, &args.ext_dicts)?;
+    let ext_dicts: Vec<PathBuf> = auto_exts.into_iter().chain(args.ext_dicts).collect();
+    let (engine, skipped) = load_engine(&EngineFiles {
+        data_dir: &data_dir,
+        wal: Some(&wal_path),
+        ext_dicts: &ext_dicts,
+    })?;
+    for s in &skipped {
+        eprintln!("mei-server: skipping {}: {}", s.path.display(), s.error);
+    }
     let dispatcher = Arc::new(Mutex::new(ServerDispatcher::with_config(
         engine,
         config,
@@ -489,13 +416,13 @@ mod tests {
         .unwrap();
 
         let wal = base.join("user.wal");
-        let engine = load_engine(
-            &compiled,
-            &wal,
-            std::slice::from_ref(&ext_path),
-            std::slice::from_ref(&ext_path),
-        )
+        let (engine, skipped) = load_engine(&EngineFiles {
+            data_dir: &compiled,
+            wal: Some(&wal),
+            ext_dicts: &[ext_path.clone(), ext_path.clone()],
+        })
         .unwrap();
+        assert!(skipped.is_empty());
         assert!(!engine.config.include_trace);
         assert_eq!(engine.ext_dict_names().len(), 1);
 

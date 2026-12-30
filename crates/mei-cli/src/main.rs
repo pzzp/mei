@@ -2,13 +2,11 @@ mod eval;
 mod tui;
 
 use clap::{Parser, Subcommand, ValueEnum};
-use mei_core::decoder::DecoderConfig;
-use mei_core::dict::{EnDict, ZhDict};
+use mei_core::dict::EnDict;
 use mei_core::lm::StaticLm;
-use mei_core::memory::{MemoryConfig, UserMemory};
+use mei_core::loader::{load_engine as load_shared_engine, EngineFiles};
 use mei_core::session::Engine;
 use mei_core::syllable::FuzzyFlags;
-use mei_core::symbols::SymbolTable;
 use mei_dictc::{
     load_cn_en_txt, load_en_yaml, load_libime_en, load_libime_zh, load_scel, load_tsv,
     load_zh_yaml, load_zh_yaml_with_chars, score_libime_zh_entries, write_en_dict,
@@ -174,7 +172,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         } => {
             let mut engine = load_engine(&data_dir, Some(&wal), &ext_dicts)?;
             engine.set_fuzzy(fuzzy.into());
-            tui::run_tui(&mut engine)?;
+            tui::run_tui(engine)?;
             Ok(())
         }
         Commands::Eval {
@@ -536,53 +534,13 @@ fn load_engine(
     ext_paths: &[PathBuf],
 ) -> Result<Engine, Box<dyn std::error::Error>> {
     let t0 = Instant::now();
-    let zh_path = data_dir.join("zh_sys.meidict");
-    let en_path = data_dir.join("en_sys.meidict");
-    let lm_path = data_dir.join("zh_lm.meilm");
-    let sym_path = data_dir.join("symbols.meisym");
-
-    let (sys_zh_res, en_res, lm_res, sym_res, mem_res) = std::thread::scope(|s| {
-        let h_zh = s.spawn(|| ZhDict::open(&zh_path));
-        let h_en = s.spawn(|| en_path.exists().then(|| EnDict::open(&en_path)).transpose());
-        let h_lm = s.spawn(|| lm_path.exists().then(|| StaticLm::open(&lm_path)).transpose());
-        let h_sym = s.spawn(|| {
-            sym_path
-                .exists()
-                .then(|| SymbolTable::open(&sym_path))
-                .transpose()
-        });
-        let mem_res = match wal_path {
-            Some(p) => UserMemory::open(p, MemoryConfig::default()),
-            None => Ok(UserMemory::in_memory(MemoryConfig::default())),
-        };
-        (
-            h_zh.join().expect("zh dict loader panicked"),
-            h_en.join().expect("en dict loader panicked"),
-            h_lm.join().expect("lm loader panicked"),
-            h_sym.join().expect("symbols loader panicked"),
-            mem_res,
-        )
-    });
-
-    let mut engine = Engine::new(
-        sys_zh_res?,
-        en_res?,
-        lm_res?,
-        mem_res?,
-        DecoderConfig::default(),
-    );
-    if let Some(sym) = sym_res? {
-        engine.set_symbols(Some(sym));
-    }
-    let mut seen_ext: HashSet<PathBuf> = HashSet::with_capacity(ext_paths.len());
-    for p in ext_paths {
-        let canonical = std::fs::canonicalize(p).unwrap_or_else(|_| p.clone());
-        if !seen_ext.insert(canonical) {
-            return Err(format!("duplicate extension dictionary specified: {}", p.display()).into());
-        }
-        let name = p.to_string_lossy().into_owned();
-        let dict = ZhDict::open(p)?;
-        engine.mount_ext_dict(name, dict);
+    let (engine, skipped) = load_shared_engine(&EngineFiles {
+        data_dir,
+        wal: wal_path,
+        ext_dicts: ext_paths,
+    })?;
+    if let Some(bad) = skipped.first() {
+        return Err(format!("failed to load {}: {}", bad.path.display(), bad.error).into());
     }
 
     eprintln!(

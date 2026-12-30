@@ -35,8 +35,8 @@ use windows::Win32::System::IO::{CancelIoEx, GetOverlappedResult, OVERLAPPED};
 use windows::Win32::System::LibraryLoader::GetModuleFileNameW;
 use windows::Win32::System::Pipes::WaitNamedPipeW;
 use windows::Win32::System::Threading::{
-    CREATE_NO_WINDOW, CreateEventW, CreateProcessW, GetCurrentProcess, GetCurrentProcessId,
-    OpenProcessToken, PROCESS_INFORMATION, STARTUPINFOW, WaitForSingleObject,
+    CREATE_NO_WINDOW, CreateEventW, CreateProcessW, GetCurrentProcess, OpenProcessToken,
+    PROCESS_INFORMATION, STARTUPINFOW, WaitForSingleObject,
 };
 use windows_core::{PCWSTR, PWSTR};
 
@@ -193,7 +193,6 @@ impl IpcClient {
         ch: Option<char>,
         modifiers: KeyModifiers,
         is_key_up: bool,
-        test_only: bool,
     ) -> Option<KeyResponse> {
         match self.roundtrip(|session_id| Request::KeyEvent {
             session_id,
@@ -201,7 +200,6 @@ impl IpcClient {
             ch,
             modifiers,
             is_key_up,
-            test_only,
         }) {
             Some(Response::Key(kr)) => {
                 self.last_input_mode = kr.input_mode;
@@ -337,11 +335,9 @@ impl IpcClient {
             self.connect_pipe()?;
         }
 
-        let client_pid = unsafe { GetCurrentProcessId() };
-        let req = Request::CreateSession { client_pid };
         let pipe = self.pipe.as_mut()?;
 
-        match exchange(pipe, &req) {
+        match exchange(pipe, &Request::CreateSession) {
             Ok(Response::SessionCreated {
                 session_id,
                 input_mode,

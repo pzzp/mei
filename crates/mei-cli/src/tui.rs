@@ -14,6 +14,13 @@ use mei_core::decoder::CandidateKind;
 use mei_core::memory::Lang;
 use mei_core::session::{Engine, InputMode, Session};
 use mei_core::syllable::FuzzyFlags;
+use mei_ipc::{KeyModifiers as IpcMods, Request, Response};
+use mei_server::config::ServerConfig;
+use mei_server::dispatcher::{
+    ServerDispatcher, VK_BACK, VK_DELETE, VK_DOWN, VK_END, VK_ESCAPE, VK_HOME, VK_LEFT, VK_NEXT,
+    VK_OEM_COMMA, VK_OEM_MINUS, VK_OEM_PERIOD, VK_OEM_PLUS, VK_PRIOR, VK_RETURN, VK_RIGHT,
+    VK_SHIFT, VK_SPACE, VK_TAB, VK_UP,
+};
 use ratatui::backend::CrosstermBackend;
 use ratatui::layout::{Constraint, Direction, Layout};
 use ratatui::style::{Color, Modifier, Style};
@@ -51,272 +58,272 @@ impl Drop for TerminalGuard {
 
 struct TuiApp {
     document: String,
-    session: Session,
+    dispatcher: ServerDispatcher,
+    session_id: u64,
     show_debug: bool,
     status_toast: String,
     should_quit: bool,
 }
 
 impl TuiApp {
-    fn new() -> Self {
+    fn new(engine: Engine) -> Self {
+        let config = ServerConfig {
+            fuzzy: engine.config.dag.fuzzy,
+            ..ServerConfig::default()
+        };
+        let mut dispatcher = ServerDispatcher::with_config(engine, config, None);
+        let (Response::SessionCreated { session_id, .. }, _) =
+            dispatcher.handle(Request::CreateSession)
+        else {
+            unreachable!("CreateSession always returns SessionCreated");
+        };
+        dispatcher.handle(Request::FocusChanged {
+            session_id,
+            focused: true,
+        });
         Self {
             document: String::new(),
-            session: Session::new(7),
+            dispatcher,
+            session_id,
             show_debug: true,
             status_toast: "就绪 — 直接打字体验全拼与中英混输 (Ctrl+Q 退出)".into(),
             should_quit: false,
         }
     }
 
-    fn handle_key(&mut self, key: KeyEvent, engine: &mut Engine) {
+    fn session(&self) -> &Session {
+        self.dispatcher
+            .session(self.session_id)
+            .expect("TUI session exists")
+    }
+
+    fn engine(&self) -> &Engine {
+        self.dispatcher.engine()
+    }
+
+    fn handle_key(&mut self, key: KeyEvent) {
         if !matches!(key.kind, KeyEventKind::Press | KeyEventKind::Repeat) {
             return;
         }
         let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
         let alt = key.modifiers.contains(KeyModifiers::ALT);
 
-        // Handle Ctrl/Alt chords case-insensitively (Caps Lock safe) and ignore unrecognized chords.
-        if ctrl {
-            match key.code {
-                KeyCode::Char(c) => match c.to_ascii_lowercase() {
-                    'c' | 'q' => self.should_quit = true,
+        // TUI-only shell commands (quit / clear / forget alias / telemetry / live toggles).
+        if ctrl && !alt {
+            if let KeyCode::Char(c) = key.code {
+                match c.to_ascii_lowercase() {
+                    'c' | 'q' => {
+                        self.should_quit = true;
+                        return;
+                    }
                     'l' => {
                         self.document.clear();
-                        self.session.clear();
-                        self.session.reset_context(engine);
+                        self.dispatcher.handle(Request::ContextReset {
+                            session_id: self.session_id,
+                        });
                         self.status_toast = "已清空文本区".into();
+                        return;
                     }
-                    'd' => self.forget_highlighted(engine),
+                    'd' => {
+                        self.forget_highlighted();
+                        return;
+                    }
                     _ => {}
-                },
-                KeyCode::Left if self.session.is_composing() => self.session.move_cursor(-1),
-                KeyCode::Right if self.session.is_composing() => self.session.move_cursor(1),
+                }
+            }
+        }
+        if !ctrl && !alt {
+            match key.code {
+                KeyCode::F(1) => {
+                    // Terminals do not deliver bare Shift key-up events; drive the exact
+                    // production bare-Shift toggle sequence through ServerDispatcher.
+                    let _ = self.dispatcher.handle(Request::KeyEvent {
+                        session_id: self.session_id,
+                        vk: VK_SHIFT,
+                        ch: None,
+                        modifiers: IpcMods::default(),
+                        is_key_up: false,
+                    });
+                    if let (Response::Key(kr), _) = self.dispatcher.handle(Request::KeyEvent {
+                        session_id: self.session_id,
+                        vk: VK_SHIFT,
+                        ch: None,
+                        modifiers: IpcMods::default(),
+                        is_key_up: true,
+                    }) && let Some(text) = kr.commit_text
+                    {
+                        self.document.push_str(&text);
+                    }
+                    self.status_toast = match self.session().input_mode() {
+                        InputMode::En => "已切换为：纯英文直出模式".into(),
+                        InputMode::Zh => "已切换为：全拼 + 中英混输模式".into(),
+                    };
+                    return;
+                }
+                KeyCode::F(2) => {
+                    self.show_debug = !self.show_debug;
+                    self.dispatcher.engine_mut().config.include_trace = self.show_debug;
+                    if self.show_debug {
+                        self.dispatcher.redecode_session(self.session_id);
+                    }
+                    return;
+                }
+                KeyCode::F(3) => {
+                    let cur = self.dispatcher.config().fuzzy;
+                    let next = if cur.is_empty() {
+                        FuzzyFlags::COMMON
+                    } else if cur == FuzzyFlags::ALL {
+                        FuzzyFlags::NONE
+                    } else {
+                        FuzzyFlags::ALL
+                    };
+                    let mut cfg = self.dispatcher.config().clone();
+                    cfg.fuzzy = next;
+                    self.dispatcher.apply_config(cfg);
+                    self.status_toast = format!(
+                        "模糊音已切换为：{}",
+                        if next.is_empty() {
+                            "关闭"
+                        } else if next == FuzzyFlags::ALL {
+                            "全部 (含 l/n, f/h, r/l)"
+                        } else {
+                            "常用 (z/zh, c/ch, s/sh, an/ang, en/eng, in/ing...)"
+                        }
+                    );
+                    return;
+                }
+                KeyCode::F(4) => {
+                    let eng = self.dispatcher.engine_mut();
+                    eng.config.dag.enable_typo_repair = !eng.config.dag.enable_typo_repair;
+                    let enabled = eng.config.dag.enable_typo_repair;
+                    self.dispatcher.redecode_session(self.session_id);
+                    self.status_toast = format!(
+                        "手误容错：{}",
+                        if enabled { "开启" } else { "关闭" }
+                    );
+                    return;
+                }
                 _ => {}
             }
+        }
+
+        // Everything else runs through the exact production ServerDispatcher key path.
+        let Some((vk, ch, mods)) = crossterm_to_ipc_key(key) else {
+            return;
+        };
+        if vk == VK_DELETE && mods.ctrl() && !mods.alt() {
+            self.forget_highlighted();
             return;
         }
-        if alt {
+        let was_composing = self.session().is_composing();
+        let (Response::Key(kr), _) = self.dispatcher.handle(Request::KeyEvent {
+            session_id: self.session_id,
+            vk,
+            ch,
+            modifiers: mods,
+            is_key_up: false,
+        }) else {
+            return;
+        };
+
+        if let Some(text) = kr.commit_text {
+            self.document.push_str(&text);
+            self.status_toast = format!("上屏: {text}");
+        } else if was_composing && !self.session().is_composing() && vk == VK_ESCAPE {
+            self.status_toast = "已取消当前输入".into();
+        }
+
+        if kr.eaten || ctrl || alt {
             return;
         }
 
+        // Unconsumed key: simulate the host text editor (mirrors TSF pass-through + edit sink).
         match key.code {
-            KeyCode::F(1) | KeyCode::BackTab => {
-                // Switching modes commits unfinished raw buffer WITHOUT learning it as English
-                // and resets session context so subsequent Backspace cannot undo prior ZH memory.
-                if self.session.is_composing()
-                    && let Some(raw) = self.session.commit_raw_without_learning(engine)
-                {
-                    self.document.push_str(&raw);
+            KeyCode::Char(c) => self.document.push(c),
+            KeyCode::Enter => self.document.push('\n'),
+            KeyCode::Tab => self.document.push_str("    "),
+            KeyCode::Backspace => {
+                if let Some(deleted) = self.document.pop() {
+                    self.dispatcher.handle(Request::CommittedBackspace {
+                        session_id: self.session_id,
+                        deleted_utf16: deleted.len_utf16() as u32,
+                    });
                 }
-                let mode = self.session.toggle_input_mode(engine);
-                self.status_toast = match mode {
-                    InputMode::En => "已切换为：纯英文直出模式".into(),
-                    InputMode::Zh => "已切换为：全拼 + 中英混输模式".into(),
-                };
-                return;
-            }
-            KeyCode::F(2) => {
-                self.show_debug = !self.show_debug;
-                engine.config.include_trace = self.show_debug;
-                if self.show_debug && self.session.is_composing() {
-                    self.session.redecode(engine);
-                }
-                return;
-            }
-            KeyCode::F(3) => {
-                let next = if engine.config.dag.fuzzy.is_empty() {
-                    FuzzyFlags::COMMON
-                } else if engine.config.dag.fuzzy == FuzzyFlags::ALL {
-                    FuzzyFlags::NONE
-                } else {
-                    FuzzyFlags::ALL
-                };
-                engine.set_fuzzy(next);
-                self.session.redecode(engine);
-                self.status_toast = format!(
-                    "模糊音已切换为：{}",
-                    if next.is_empty() {
-                        "关闭"
-                    } else if next == FuzzyFlags::ALL {
-                        "全部 (含 l/n, f/h, r/l)"
-                    } else {
-                        "常用 (z/zh, c/ch, s/sh, an/ang, en/eng, in/ing...)"
-                    }
-                );
-                return;
-            }
-            KeyCode::F(4) => {
-                engine.config.dag.enable_typo_repair = !engine.config.dag.enable_typo_repair;
-                self.session.redecode(engine);
-                self.status_toast = format!(
-                    "手误容错：{}",
-                    if engine.config.dag.enable_typo_repair { "开启" } else { "关闭" }
-                );
-                return;
             }
             _ => {}
         }
+    }
 
-        // Direct English mode bypasses IME composition.
-        if self.session.input_mode() == InputMode::En {
-            match key.code {
-                KeyCode::Char(c) => {
-                    self.document.push(c);
-                    self.session.reset_context(engine);
-                    self.session.note_direct_char(c);
-                }
-                KeyCode::Enter => {
-                    self.document.push('\n');
-                    self.session.reset_context(engine);
-                }
-                KeyCode::Backspace => {
-                    if self.document.pop().is_some()
-                        && let Some(undone) = self.session.on_committed_backspace(1, engine)
-                    {
-                        self.status_toast = format!("已撤销上一轮记忆: 「{undone}」");
-                    }
-                }
-                KeyCode::Tab => {
-                    self.document.push_str("    ");
-                    self.session.reset_context(engine);
-                }
-                _ => {}
-            }
+    fn forget_highlighted(&mut self) {
+        if !self.session().is_composing() {
             return;
         }
-
-        // Composing vs Idle key routing.
-        if self.session.is_composing() {
-            match key.code {
-                KeyCode::Esc => {
-                    self.session.clear();
-                    self.status_toast = "已取消当前输入".into();
-                }
-                KeyCode::Backspace => {
-                    self.session.backspace(engine);
-                }
-                KeyCode::Home => self.session.move_cursor_home(),
-                KeyCode::End => self.session.move_cursor_end(),
-                KeyCode::Enter => {
-                    if let Some(raw) = self.session.commit_raw(engine) {
-                        self.document.push_str(&raw);
-                        self.status_toast = format!("原样上屏: {raw}");
-                    }
-                }
-                KeyCode::Char(' ') => {
-                    if let Some(text) = self.session.select_highlighted(engine) {
-                        self.document.push_str(&text);
-                        self.status_toast = format!("上屏: {text}");
-                    }
-                }
-                KeyCode::Char(d @ '0'..='9') => {
-                    // Continue digit entry only after a digit/code symbol (`utf-16`, `x86_64`,
-                    // `c++20`) or when no lexicon candidate exists (`RawAscii`-only like `mp3`).
-                    // Out-of-range digits during normal pinyin composition are ignored cleanly.
-                    let consumed = self.session.raw_input().len() - self.session.remaining_input().len();
-                    let prev_byte = self
-                        .session
-                        .cursor()
-                        .checked_sub(1)
-                        .filter(|&pos| pos >= consumed)
-                        .and_then(|pos| self.session.raw_input().as_bytes().get(pos).copied());
-                    let continue_digit_token = prev_byte.is_some_and(|b| {
-                        b.is_ascii_digit() || matches!(b, b'-' | b'_' | b'+' | b'#')
-                    }) || (self.session.candidates().len() == 1
-                        && self.session.candidates()[0].kind == CandidateKind::RawAscii);
-                    if continue_digit_token {
-                        self.session.push_char(d, engine);
-                    } else if d != '0' {
-                        let idx = (d as u8 - b'1') as usize;
-                        if idx < self.session.page_size()
-                            && idx < self.session.current_page_candidates().len()
-                            && let Some(text) = self.session.select_in_page(idx, engine)
-                        {
-                            self.document.push_str(&text);
-                            self.status_toast = format!("上屏: {text}");
-                        }
-                    }
-                }
-                KeyCode::PageUp => self.session.prev_page(),
-                KeyCode::PageDown | KeyCode::Char('=') => self.session.next_page(),
-                KeyCode::Char('-') => {
-                    // On page > 0, `-` pages back (MS Pinyin habit); on page 0 it enters `-` (`utf-8`).
-                    if self.session.page() > 0 {
-                        self.session.prev_page();
-                    } else {
-                        self.session.push_char('-', engine);
-                    }
-                }
-                KeyCode::Left | KeyCode::Up => self.session.move_highlight(-1),
-                KeyCode::Right | KeyCode::Down | KeyCode::Tab => self.session.move_highlight(1),
-                KeyCode::Delete => {
-                    if self.session.cursor() < self.session.raw_input().len() {
-                        self.session.delete_forward(engine);
-                    } else {
-                        self.forget_highlighted(engine);
-                    }
-                }
-                KeyCode::Char(c) if is_composing_char(c) => {
-                    self.session.push_char(c, engine);
-                }
-                KeyCode::Char(c) => {
-                    if let Some(text) = self.session.commit_complete(engine) {
-                        self.document.push_str(&text);
-                    }
-                    self.push_direct_zh_char(c, engine);
-                }
-                _ => {}
-            }
-        } else {
-            match key.code {
-                KeyCode::Char(c) if c.is_ascii_alphabetic() => {
-                    self.session.push_char(c, engine);
-                }
-                KeyCode::Char(c) => {
-                    self.push_direct_zh_char(c, engine);
-                }
-                KeyCode::Enter => {
-                    self.document.push('\n');
-                    self.session.reset_context(engine);
-                }
-                KeyCode::Backspace => {
-                    if self.document.pop().is_some()
-                        && let Some(undone) = self.session.on_committed_backspace(1, engine)
-                    {
-                        self.status_toast = format!("已撤销上一轮记忆: 「{undone}」");
-                    }
-                }
-                KeyCode::Tab => {
-                    self.document.push_str("    ");
-                    self.session.reset_context(engine);
-                }
-                _ => {}
-            }
-        }
-    }
-
-    fn forget_highlighted(&mut self, engine: &mut Engine) {
-        if let Some(word) = self.session.forget_highlighted(engine) {
+        let idx = self.session().highlighted_in_page();
+        let target = self
+            .session()
+            .current_page_candidates()
+            .get(idx)
+            .filter(|c| c.segments.len() == 1)
+            .map(|c| c.text.clone());
+        self.dispatcher.handle(Request::KeyEvent {
+            session_id: self.session_id,
+            vk: VK_DELETE,
+            ch: None,
+            modifiers: IpcMods(IpcMods::CTRL),
+            is_key_up: false,
+        });
+        if let Some(word) = target {
             self.status_toast = format!("已遗忘/降权: 「{word}」");
-        } else if self.session.is_composing() {
-            self.status_toast = "仅支持对单个词条忘词，请用 ←/→ 选中具体词条".into();
-        }
-    }
-
-    fn push_direct_zh_char(&mut self, c: char, engine: &mut Engine) {
-        if let Some(mapped) = self.session.map_punctuation(c) {
-            self.document.push_str(mapped);
-            self.session.reset_context(engine);
         } else {
-            self.document.push(c);
-            self.session.reset_context(engine);
-            self.session.note_direct_char(c);
+            self.status_toast = "仅支持对单个词条忘词，请用 ↑/↓/Tab 选中具体词条".into();
         }
     }
 }
 
-fn is_composing_char(c: char) -> bool {
-    c.is_ascii_alphabetic() || matches!(c, '\'' | '+' | '#' | '_')
+fn crossterm_to_ipc_key(key: KeyEvent) -> Option<(u16, Option<char>, IpcMods)> {
+    let mut bits = 0u8;
+    if key.modifiers.contains(KeyModifiers::SHIFT) || matches!(key.code, KeyCode::BackTab) {
+        bits |= IpcMods::SHIFT;
+    }
+    if key.modifiers.contains(KeyModifiers::CONTROL) {
+        bits |= IpcMods::CTRL;
+    }
+    if key.modifiers.contains(KeyModifiers::ALT) {
+        bits |= IpcMods::ALT;
+    }
+    if key.kind == KeyEventKind::Repeat {
+        bits |= IpcMods::KEY_REPEAT;
+    }
+    let mods = IpcMods(bits);
+    let (vk, ch) = match key.code {
+        KeyCode::Backspace => (VK_BACK, None),
+        KeyCode::Tab | KeyCode::BackTab => (VK_TAB, None),
+        KeyCode::Enter => (VK_RETURN, None),
+        KeyCode::Esc => (VK_ESCAPE, None),
+        KeyCode::PageUp => (VK_PRIOR, None),
+        KeyCode::PageDown => (VK_NEXT, None),
+        KeyCode::End => (VK_END, None),
+        KeyCode::Home => (VK_HOME, None),
+        KeyCode::Left => (VK_LEFT, None),
+        KeyCode::Up => (VK_UP, None),
+        KeyCode::Right => (VK_RIGHT, None),
+        KeyCode::Down => (VK_DOWN, None),
+        KeyCode::Delete => (VK_DELETE, None),
+        KeyCode::Char(c) => {
+            let vk = match c {
+                ' ' => VK_SPACE,
+                ',' | '<' => VK_OEM_COMMA,
+                '.' | '>' => VK_OEM_PERIOD,
+                '-' | '_' => VK_OEM_MINUS,
+                '=' | '+' => VK_OEM_PLUS,
+                'a'..='z' | 'A'..='Z' | '0'..='9' => c.to_ascii_uppercase() as u16,
+                _ => 0,
+            };
+            (vk, Some(c))
+        }
+        _ => return None,
+    };
+    Some((vk, ch, mods))
 }
 
 /// Counts wrapped visual rows for a line under character-aware wrapping (handling
@@ -398,30 +405,28 @@ fn visible_candidate_window(
     lo..hi
 }
 
-pub fn run_tui(engine: &mut Engine) -> io::Result<()> {
+pub fn run_tui(engine: Engine) -> io::Result<()> {
     let _guard = TerminalGuard::enter()?;
     let backend = CrosstermBackend::new(io::stdout());
     let mut terminal = Terminal::new(backend)?;
 
-    let mut app = TuiApp::new();
-    let saved_trace = engine.config.include_trace;
-    engine.config.include_trace = app.show_debug;
+    let mut app = TuiApp::new(engine);
+    app.dispatcher.engine_mut().config.include_trace = app.show_debug;
 
     let loop_res = (|| -> io::Result<()> {
         while !app.should_quit {
-            terminal.draw(|f| draw_ui(f, &app, engine))?;
+            terminal.draw(|f| draw_ui(f, &app))?;
             if let Event::Key(key) = event::read()? {
-                app.handle_key(key, engine);
+                app.handle_key(key);
             }
         }
         Ok(())
     })();
 
-    engine.config.include_trace = saved_trace;
     let _ = terminal.show_cursor();
     drop(_guard);
 
-    if let Err(e) = engine.compact_memory() {
+    if let Err(e) = app.dispatcher.engine_mut().compact_memory() {
         eprintln!("warning: failed to compact user memory WAL: {e}");
         if loop_res.is_ok() {
             return Err(e);
@@ -430,7 +435,9 @@ pub fn run_tui(engine: &mut Engine) -> io::Result<()> {
     loop_res
 }
 
-fn draw_ui(f: &mut ratatui::Frame<'_>, app: &TuiApp, engine: &Engine) {
+fn draw_ui(f: &mut ratatui::Frame<'_>, app: &TuiApp) {
+    let session = app.session();
+    let engine = app.engine();
     let area = f.area();
     let chunks = if app.show_debug {
         Layout::default()
@@ -454,7 +461,7 @@ fn draw_ui(f: &mut ratatui::Frame<'_>, app: &TuiApp, engine: &Engine) {
     };
 
     // 1. Document Editor Area with inline preedit and word/CJK-aware auto-scroll.
-    let mode_tag = match app.session.input_mode() {
+    let mode_tag = match session.input_mode() {
         InputMode::En => "EN 直出",
         InputMode::Zh => "全拼 + 中英混输",
     };
@@ -474,8 +481,8 @@ fn draw_ui(f: &mut ratatui::Frame<'_>, app: &TuiApp, engine: &Engine) {
         doc_lines.push(Line::default());
     }
     let last_line = doc_lines.last_mut().unwrap();
-    if app.session.is_composing() {
-        let preedit = app.session.preedit_display();
+    if session.is_composing() {
+        let preedit = session.preedit_display();
         last_line.spans.push(Span::styled(
             format!(" {preedit}"),
             Style::default()
@@ -508,11 +515,11 @@ fn draw_ui(f: &mut ratatui::Frame<'_>, app: &TuiApp, engine: &Engine) {
     f.render_widget(editor, chunks[0]);
 
     // 2. Candidate Bar with horizontal viewport tracking around highlighted item.
-    let preedit_line = if app.session.is_composing() {
-        let locked = app.session.locked_text();
-        let rem = app.session.remaining_input();
-        let consumed = app.session.raw_input().len() - rem.len();
-        let cursor_in_rem = app.session.cursor().saturating_sub(consumed).min(rem.len());
+    let preedit_line = if session.is_composing() {
+        let locked = session.locked_text();
+        let rem = session.remaining_input();
+        let consumed = session.raw_input().len() - rem.len();
+        let cursor_in_rem = session.cursor().saturating_sub(consumed).min(rem.len());
         let mut spans = vec![Span::styled(" 拼音: ", Style::default().fg(Color::DarkGray))];
         if !locked.is_empty() {
             spans.push(Span::styled(
@@ -540,13 +547,13 @@ fn draw_ui(f: &mut ratatui::Frame<'_>, app: &TuiApp, engine: &Engine) {
                 Style::default().fg(Color::Cyan).add_modifier(Modifier::BOLD),
             ));
         }
-        if app.session.page_count() > 0 {
+        if session.page_count() > 0 {
             spans.push(Span::styled(
                 format!(
                     "   [{}/{} 页 | {} 候选]",
-                    app.session.page() + 1,
-                    app.session.page_count(),
-                    app.session.candidates().len()
+                    session.page() + 1,
+                    session.page_count(),
+                    session.candidates().len()
                 ),
                 Style::default().fg(Color::DarkGray),
             ));
@@ -559,8 +566,8 @@ fn draw_ui(f: &mut ratatui::Frame<'_>, app: &TuiApp, engine: &Engine) {
         ))
     };
 
-    let cand_line = if app.session.is_composing() {
-        let page_cands = app.session.current_page_candidates();
+    let cand_line = if session.is_composing() {
+        let page_cands = session.current_page_candidates();
         let labels: Vec<String> = page_cands
             .iter()
             .enumerate()
@@ -574,14 +581,14 @@ fn draw_ui(f: &mut ratatui::Frame<'_>, app: &TuiApp, engine: &Engine) {
             })
             .collect();
         let cand_inner_w = chunks[1].width.saturating_sub(2) as usize;
-        let win = visible_candidate_window(&labels, app.session.highlighted_in_page(), cand_inner_w);
+        let win = visible_candidate_window(&labels, session.highlighted_in_page(), cand_inner_w);
 
         let mut spans: Vec<Span<'_>> = vec![Span::raw(" ")];
         if win.start > 0 {
             spans.push(Span::styled("‹ ", Style::default().fg(Color::DarkGray)));
         }
         for i in win.clone() {
-            let is_hl = i == app.session.highlighted_in_page();
+            let is_hl = i == session.highlighted_in_page();
             let style = if is_hl {
                 Style::default()
                     .bg(Color::Blue)
@@ -620,13 +627,13 @@ fn draw_ui(f: &mut ratatui::Frame<'_>, app: &TuiApp, engine: &Engine) {
         let stats = Line::from(vec![
             Span::styled(" 延迟: ", Style::default().fg(Color::DarkGray)),
             Span::styled(
-                format!("{} µs", app.session.last_elapsed_us()),
+                format!("{} µs", session.last_elapsed_us()),
                 Style::default().fg(Color::Green).add_modifier(Modifier::BOLD),
             ),
             Span::styled(
                 format!(
                     "  |  词图边数: {}  |  模糊音: {}  |  手误容错: {}  |  2-gram记忆: {}",
-                    app.session.last_lattice_edges(),
+                    session.last_lattice_edges(),
                     fuzzy_str,
                     if engine.config.dag.enable_typo_repair { "开" } else { "关" },
                     engine.memory().bigram_count(),
@@ -636,7 +643,7 @@ fn draw_ui(f: &mut ratatui::Frame<'_>, app: &TuiApp, engine: &Engine) {
         ]);
 
         let mut trace_parts = Vec::new();
-        for step in app.session.last_trace() {
+        for step in session.last_trace() {
             let lang = match step.lang {
                 Lang::Zh => "ZH",
                 Lang::En => "EN",
@@ -677,7 +684,7 @@ fn draw_ui(f: &mut ratatui::Frame<'_>, app: &TuiApp, engine: &Engine) {
 
     // 4. Footer Keybindings Help.
     let help = Paragraph::new(Line::from(Span::styled(
-        " Space/1-7 选词 | Enter 原文 | ←→ 高亮 | Ctrl+←→/Home/End 光标 | -/=/PgUp/PgDn 翻页 | Del/Ctrl+D 忘词 | F1 中英 | F2 遥测 | F3 模糊音 | F4 纠错 | Ctrl+L 清屏 | Ctrl+Q 退出 ",
+        " Space/1-7 选词 | Enter 原文 | ↑↓/Tab 高亮 | ←→/Home/End 光标 | ,/./PgUp/PgDn 翻页 | Ctrl+Del/Ctrl+D 忘词 | F1 中英 | F2 遥测 | F3 模糊音 | F4 纠错 | Ctrl+L 清屏 | Ctrl+Q 退出 ",
         Style::default().fg(Color::DarkGray),
     )))
     .block(Block::default().borders(Borders::ALL));
@@ -728,121 +735,120 @@ mod tests {
         KeyEvent::new(code, KeyModifiers::NONE)
     }
 
-    fn type_chars(app: &mut TuiApp, engine: &mut Engine, s: &str) {
+    fn type_chars(app: &mut TuiApp, s: &str) {
         for c in s.chars() {
-            app.handle_key(press(KeyCode::Char(c)), engine);
+            app.handle_key(press(KeyCode::Char(c)));
         }
     }
 
     #[test]
     fn tui_punctuation_paired_quotes_digits_and_unmapped_chars() {
-        let mut engine = test_engine();
-        let mut app = TuiApp::new();
+        let mut app = TuiApp::new(test_engine());
 
-        type_chars(&mut app, &mut engine, "nihao.");
-        assert!(!app.session.is_composing());
-        assert_eq!(app.document, "你好。");
+        // Under production default PageKeys::CommaPeriod, `.` pages while composing and
+        // non-paging punctuation (`!`) commits the phrase + mapped Chinese punctuation.
+        type_chars(&mut app, "nihao!");
+        assert!(!app.session().is_composing());
+        assert_eq!(app.document, "你好！");
 
-        // Unrecognized Ctrl chord ignored; unmapped ASCII chars pass through.
-        app.handle_key(KeyEvent::new(KeyCode::Char('a'), KeyModifiers::CONTROL), &mut engine);
-        type_chars(&mut app, &mut engine, "{}");
-        assert_eq!(app.document, "你好。{}");
+        // Idle `.` maps to `。`, unrecognized Ctrl chord is ignored, unmapped ASCII passes through.
+        type_chars(&mut app, ".");
+        app.handle_key(KeyEvent::new(KeyCode::Char('a'), KeyModifiers::CONTROL));
+        type_chars(&mut app, "{}");
+        assert_eq!(app.document, "你好！。{}");
 
         // Paired quotes alternate open/close across commits; decimals & times stay half-width.
-        app.handle_key(KeyEvent::new(KeyCode::Char('l'), KeyModifiers::CONTROL), &mut engine);
-        type_chars(&mut app, &mut engine, "\"nihao\"3.14 12:30");
+        app.handle_key(KeyEvent::new(KeyCode::Char('l'), KeyModifiers::CONTROL));
+        type_chars(&mut app, "\"nihao\"3.14 12:30");
         assert_eq!(app.document, "“你好”3.14 12:30");
     }
 
     #[test]
     fn tui_types_multidigit_tech_tokens_and_ignores_oob_digits_in_pinyin() {
-        let mut engine = test_engine();
-        let mut app = TuiApp::new();
+        let mut app = TuiApp::new(test_engine());
 
-        type_chars(&mut app, &mut engine, "zhichiutf-16bianma ");
+        type_chars(&mut app, "zhichiutf-16bianma ");
         assert_eq!(app.document, "支持utf-16编码");
 
-        app.handle_key(KeyEvent::new(KeyCode::Char('l'), KeyModifiers::CONTROL), &mut engine);
-        type_chars(&mut app, &mut engine, "x86_64");
-        app.handle_key(press(KeyCode::Enter), &mut engine);
+        app.handle_key(KeyEvent::new(KeyCode::Char('l'), KeyModifiers::CONTROL));
+        type_chars(&mut app, "x86_64");
+        app.handle_key(press(KeyCode::Enter));
         assert_eq!(app.document, "x86_64");
 
-        app.handle_key(KeyEvent::new(KeyCode::Char('l'), KeyModifiers::CONTROL), &mut engine);
-        type_chars(&mut app, &mut engine, "mp3");
-        app.handle_key(press(KeyCode::Enter), &mut engine);
+        app.handle_key(KeyEvent::new(KeyCode::Char('l'), KeyModifiers::CONTROL));
+        type_chars(&mut app, "mp3");
+        app.handle_key(press(KeyCode::Enter));
         assert_eq!(app.document, "mp3");
 
-        app.handle_key(KeyEvent::new(KeyCode::Char('l'), KeyModifiers::CONTROL), &mut engine);
-        type_chars(&mut app, &mut engine, "c++ ");
-        type_chars(&mut app, &mut engine, "chengxu ");
+        app.handle_key(KeyEvent::new(KeyCode::Char('l'), KeyModifiers::CONTROL));
+        type_chars(&mut app, "c++ ");
+        type_chars(&mut app, "chengxu ");
         assert_eq!(app.document, "C++程序");
 
         // Out-of-bounds digit keys (beyond candidate count or 8/9/0) must NOT pollute pinyin.
-        app.handle_key(KeyEvent::new(KeyCode::Char('l'), KeyModifiers::CONTROL), &mut engine);
-        type_chars(&mut app, &mut engine, "nihao");
-        let oob = app.session.current_page_candidates().len() + 1;
+        app.handle_key(KeyEvent::new(KeyCode::Char('l'), KeyModifiers::CONTROL));
+        type_chars(&mut app, "nihao");
+        let oob = app.session().current_page_candidates().len() + 1;
         if oob <= 7 {
-            app.handle_key(press(KeyCode::Char((b'0' + oob as u8) as char)), &mut engine);
+            app.handle_key(press(KeyCode::Char((b'0' + oob as u8) as char)));
         }
-        app.handle_key(press(KeyCode::Char('8')), &mut engine);
-        app.handle_key(press(KeyCode::Char('9')), &mut engine);
-        app.handle_key(press(KeyCode::Char('0')), &mut engine);
-        assert_eq!(app.session.raw_input(), "nihao");
-        app.handle_key(press(KeyCode::Char(' ')), &mut engine);
+        app.handle_key(press(KeyCode::Char('8')));
+        app.handle_key(press(KeyCode::Char('9')));
+        app.handle_key(press(KeyCode::Char('0')));
+        assert_eq!(app.session().raw_input(), "nihao");
+        app.handle_key(press(KeyCode::Char(' ')));
         assert_eq!(app.document, "你好");
     }
 
     #[test]
     fn tui_f1_switch_resets_context_without_polluting_memory_and_caps_ctrl_q_quits() {
-        let mut engine = test_engine();
-        let mut app = TuiApp::new();
+        let mut app = TuiApp::new(test_engine());
 
         // Composing F1 commits raw without learning.
-        type_chars(&mut app, &mut engine, "nihao");
-        app.handle_key(press(KeyCode::F(1)), &mut engine);
-        assert_eq!(app.session.input_mode(), InputMode::En);
-        assert_eq!(engine.memory().en_word_count(), 0);
+        type_chars(&mut app, "nihao");
+        app.handle_key(press(KeyCode::F(1)));
+        assert_eq!(app.session().input_mode(), InputMode::En);
+        assert_eq!(app.engine().memory().en_word_count(), 0);
 
         // Switch back to Zh, commit "你好", then idle F1 -> En and Backspace must NOT undo ZH memory.
-        app.handle_key(press(KeyCode::F(1)), &mut engine);
-        app.handle_key(KeyEvent::new(KeyCode::Char('l'), KeyModifiers::CONTROL), &mut engine);
-        type_chars(&mut app, &mut engine, "nihao ");
+        app.handle_key(press(KeyCode::F(1)));
+        app.handle_key(KeyEvent::new(KeyCode::Char('l'), KeyModifiers::CONTROL));
+        type_chars(&mut app, "nihao ");
         let nihao_syls = parse_pinyin_sequence("ni hao").unwrap();
-        assert!(engine.memory().zh_unigram_count(&nihao_syls, "你好") > 0.5);
+        assert!(app.engine().memory().zh_unigram_count(&nihao_syls, "你好") > 0.5);
 
-        app.handle_key(press(KeyCode::F(1)), &mut engine);
-        assert_eq!(app.session.input_mode(), InputMode::En);
-        app.handle_key(press(KeyCode::Backspace), &mut engine);
+        app.handle_key(press(KeyCode::F(1)));
+        assert_eq!(app.session().input_mode(), InputMode::En);
+        app.handle_key(press(KeyCode::Backspace));
         assert!(
-            engine.memory().zh_unigram_count(&nihao_syls, "你好") > 0.5,
+            app.engine().memory().zh_unigram_count(&nihao_syls, "你好") > 0.5,
             "idle F1 to En must reset context so subsequent Backspace does not undo ZH memory"
         );
 
         // Caps Lock Ctrl+Q must still quit.
-        app.handle_key(KeyEvent::new(KeyCode::Char('Q'), KeyModifiers::CONTROL), &mut engine);
+        app.handle_key(KeyEvent::new(KeyCode::Char('Q'), KeyModifiers::CONTROL));
         assert!(app.should_quit);
     }
 
     #[test]
     fn tui_mid_edit_cursor_and_wrapped_rows_boundaries() {
-        let mut engine = test_engine();
-        let mut app = TuiApp::new();
+        let mut app = TuiApp::new(test_engine());
 
         // Fix typo mid-preedit using Ctrl+Left, Home, End, and Delete.
-        type_chars(&mut app, &mut engine, "nhao");
-        app.handle_key(KeyEvent::new(KeyCode::Left, KeyModifiers::CONTROL), &mut engine);
-        app.handle_key(KeyEvent::new(KeyCode::Left, KeyModifiers::CONTROL), &mut engine);
-        app.handle_key(KeyEvent::new(KeyCode::Left, KeyModifiers::CONTROL), &mut engine);
-        app.handle_key(press(KeyCode::Char('i')), &mut engine);
-        assert_eq!(app.session.raw_input(), "nihao");
+        type_chars(&mut app, "nhao");
+        app.handle_key(KeyEvent::new(KeyCode::Left, KeyModifiers::CONTROL));
+        app.handle_key(KeyEvent::new(KeyCode::Left, KeyModifiers::CONTROL));
+        app.handle_key(KeyEvent::new(KeyCode::Left, KeyModifiers::CONTROL));
+        app.handle_key(press(KeyCode::Char('i')));
+        assert_eq!(app.session().raw_input(), "nihao");
 
-        app.handle_key(press(KeyCode::Home), &mut engine);
-        app.handle_key(press(KeyCode::Char('x')), &mut engine);
-        app.handle_key(press(KeyCode::Home), &mut engine);
-        app.handle_key(press(KeyCode::Delete), &mut engine);
-        app.handle_key(press(KeyCode::End), &mut engine);
-        assert_eq!(app.session.raw_input(), "nihao");
-        app.handle_key(press(KeyCode::Char(' ')), &mut engine);
+        app.handle_key(press(KeyCode::Home));
+        app.handle_key(press(KeyCode::Char('x')));
+        app.handle_key(press(KeyCode::Home));
+        app.handle_key(press(KeyCode::Delete));
+        app.handle_key(press(KeyCode::End));
+        assert_eq!(app.session().raw_input(), "nihao");
+        app.handle_key(press(KeyCode::Char(' ')));
         assert_eq!(app.document, "你好");
 
         // Exact-width ASCII token followed by another char must wrap to the next row.
@@ -867,30 +873,41 @@ mod tests {
 
     #[test]
     fn tui_backspace_undoes_last_commit_memory_and_punctuation_confirms_it() {
-        let mut engine = test_engine();
-        let mut app = TuiApp::new();
+        let mut app = TuiApp::new(test_engine());
 
         // Commit OOV English typo, then press Backspace -> memory rolled back immediately.
-        type_chars(&mut app, &mut engine, "daachrse");
-        app.handle_key(press(KeyCode::Enter), &mut engine);
+        type_chars(&mut app, "daachrse");
+        app.handle_key(press(KeyCode::Enter));
         assert_eq!(app.document, "daachrse");
-        assert!(engine.memory().en_unigram_count("daachrse") > 0.5);
+        assert!(app.engine().memory().en_unigram_count("daachrse") > 0.5);
 
-        app.handle_key(press(KeyCode::Backspace), &mut engine);
+        app.handle_key(press(KeyCode::Backspace));
         assert_eq!(app.document, "daachrs");
-        assert_eq!(engine.memory().en_unigram_count("daachrse"), 0.0);
-        assert!(app.status_toast.contains("daachrse"));
+        assert_eq!(app.engine().memory().en_unigram_count("daachrse"), 0.0);
 
         // Commit a good word followed by punctuation, then Backspace the punctuation:
         // the word before punctuation must stay learned.
-        app.handle_key(KeyEvent::new(KeyCode::Char('l'), KeyModifiers::CONTROL), &mut engine);
-        type_chars(&mut app, &mut engine, "nihao.");
-        assert_eq!(app.document, "你好。");
+        app.handle_key(KeyEvent::new(KeyCode::Char('l'), KeyModifiers::CONTROL));
+        type_chars(&mut app, "nihao!");
+        assert_eq!(app.document, "你好！");
         let nihao_syls = parse_pinyin_sequence("ni hao").unwrap();
-        assert!(engine.memory().zh_unigram_count(&nihao_syls, "你好") > 0.5);
+        assert!(app.engine().memory().zh_unigram_count(&nihao_syls, "你好") > 0.5);
 
-        app.handle_key(press(KeyCode::Backspace), &mut engine);
+        app.handle_key(press(KeyCode::Backspace));
         assert_eq!(app.document, "你好");
-        assert!(engine.memory().zh_unigram_count(&nihao_syls, "你好") > 0.5);
+        assert!(app.engine().memory().zh_unigram_count(&nihao_syls, "你好") > 0.5);
+    }
+
+    #[test]
+    fn tui_uses_production_comma_period_paging() {
+        let mut app = TuiApp::new(test_engine());
+        type_chars(&mut app, "zhishi");
+        assert!(app.session().candidates().len() >= 2);
+        // Typing `.` while composing stays in composition (paging) rather than committing `。`.
+        app.handle_key(press(KeyCode::Char('.')));
+        assert!(app.session().is_composing());
+        assert!(app.document.is_empty());
+        app.handle_key(press(KeyCode::Char(',')));
+        assert_eq!(app.session().page(), 0);
     }
 }

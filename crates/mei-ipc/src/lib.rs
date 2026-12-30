@@ -5,7 +5,7 @@
 
 use std::io::{self, Read, Write};
 
-pub const PROTOCOL_VERSION: u8 = 1;
+pub const PROTOCOL_VERSION: u8 = 2;
 pub const MAX_FRAME_LEN: usize = 64 * 1024;
 /// Candidates-per-page range shared by config, CLI flags and the menu (5 / 7 / 9).
 pub const MIN_CANDIDATES_PER_PAGE: usize = 5;
@@ -189,10 +189,9 @@ pub struct PreeditPayload {
     pub text: String,
     pub cursor_utf16: u32,
     pub locked_utf16: u32,
-    pub segment_spans_utf16: Vec<(u32, u32)>,
 }
 
-/// Outcome of handling (or testing) a single keyboard event.
+/// Outcome of handling a single keyboard event (executed exactly once per key).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct KeyResponse {
     pub eaten: bool,
@@ -203,9 +202,7 @@ pub struct KeyResponse {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Request {
-    CreateSession {
-        client_pid: u32,
-    },
+    CreateSession,
     DestroySession {
         session_id: u64,
     },
@@ -215,7 +212,6 @@ pub enum Request {
         ch: Option<char>,
         modifiers: KeyModifiers,
         is_key_up: bool,
-        test_only: bool,
     },
     UpdateCaretRect {
         session_id: u64,
@@ -272,7 +268,7 @@ impl Request {
     /// serves sessions created on the same connection.
     pub fn session_id(&self) -> Option<u64> {
         match *self {
-            Self::CreateSession { .. } => None,
+            Self::CreateSession => None,
             Self::DestroySession { session_id }
             | Self::KeyEvent { session_id, .. }
             | Self::UpdateCaretRect { session_id, .. }
@@ -334,7 +330,6 @@ pub struct CandidateWindowState {
     /// `true` only when `input_mode` was explicitly toggled (e.g. via `Shift`, tray menu,
     /// or taskbar indicator), signaling the UI to show the brief `中`/`英` mode toast.
     pub mode_changed: bool,
-    pub preedit_text: String,
     pub items: Vec<CandidateItem>,
     pub caret: CaretRect,
 }
@@ -348,7 +343,6 @@ impl Default for CandidateWindowState {
             highlighted: 0,
             input_mode: InputModeWire::Zh,
             mode_changed: false,
-            preedit_text: String::new(),
             items: Vec::new(),
             caret: CaretRect::default(),
         }
@@ -567,11 +561,7 @@ impl<'a> Decoder<'a> {
 
 pub fn encode_request(req: &Request) -> io::Result<Vec<u8>> {
     match req {
-        Request::CreateSession { client_pid } => {
-            let mut e = Encoder::new(1);
-            e.u32(*client_pid);
-            e.finish()
-        }
+        Request::CreateSession => Encoder::new(1).finish(),
         Request::DestroySession { session_id } => {
             let mut e = Encoder::new(2);
             e.u64(*session_id);
@@ -583,7 +573,6 @@ pub fn encode_request(req: &Request) -> io::Result<Vec<u8>> {
             ch,
             modifiers,
             is_key_up,
-            test_only,
         } => {
             let mut e = Encoder::new(3);
             e.u64(*session_id);
@@ -594,7 +583,6 @@ pub fn encode_request(req: &Request) -> io::Result<Vec<u8>> {
             }
             e.u8(modifiers.0);
             e.bool(*is_key_up);
-            e.bool(*test_only);
             e.finish()
         }
         Request::UpdateCaretRect { session_id, rect } => {
@@ -683,9 +671,7 @@ pub fn encode_request(req: &Request) -> io::Result<Vec<u8>> {
 pub fn decode_request(buf: &[u8]) -> io::Result<Request> {
     let (tag, mut d) = Decoder::new(buf)?;
     let req = match tag {
-        1 => Request::CreateSession {
-            client_pid: d.u32()?,
-        },
+        1 => Request::CreateSession,
         2 => Request::DestroySession {
             session_id: d.u64()?,
         },
@@ -700,14 +686,12 @@ pub fn decode_request(buf: &[u8]) -> io::Result<Request> {
             };
             let modifiers = KeyModifiers(d.u8()?);
             let is_key_up = d.bool()?;
-            let test_only = d.bool()?;
             Request::KeyEvent {
                 session_id,
                 vk,
                 ch,
                 modifiers,
                 is_key_up,
-                test_only,
             }
         }
         4 => Request::UpdateCaretRect {
@@ -786,13 +770,6 @@ pub fn encode_response(resp: &Response) -> io::Result<Vec<u8>> {
                     e.str(&p.text)?;
                     e.u32(p.cursor_utf16);
                     e.u32(p.locked_utf16);
-                    let n = u16::try_from(p.segment_spans_utf16.len())
-                        .map_err(|_| invalid_data("too many preedit spans"))?;
-                    e.u16(n);
-                    for &(s, end) in &p.segment_spans_utf16 {
-                        e.u32(s);
-                        e.u32(end);
-                    }
                 }
             }
             e.u8(kr.input_mode as u8);
@@ -846,16 +823,10 @@ pub fn decode_response(buf: &[u8]) -> io::Result<Response> {
                     let text = d.string()?;
                     let cursor_utf16 = d.u32()?;
                     let locked_utf16 = d.u32()?;
-                    let n = d.u16()? as usize;
-                    let mut segment_spans_utf16 = Vec::with_capacity(n.min(64));
-                    for _ in 0..n {
-                        segment_spans_utf16.push((d.u32()?, d.u32()?));
-                    }
                     Some(PreeditPayload {
                         text,
                         cursor_utf16,
                         locked_utf16,
-                        segment_spans_utf16,
                     })
                 }
                 _ => return Err(invalid_data("invalid Option<PreeditPayload> tag")),
@@ -909,7 +880,7 @@ mod tests {
     #[test]
     fn roundtrip_all_requests_and_responses() {
         let requests = vec![
-            Request::CreateSession { client_pid: 12345 },
+            Request::CreateSession,
             Request::DestroySession { session_id: 99 },
             Request::KeyEvent {
                 session_id: 7,
@@ -917,7 +888,6 @@ mod tests {
                 ch: Some('a'),
                 modifiers: KeyModifiers(KeyModifiers::SHIFT | KeyModifiers::CAPS_LOCK),
                 is_key_up: false,
-                test_only: true,
             },
             Request::KeyEvent {
                 session_id: 7,
@@ -925,7 +895,6 @@ mod tests {
                 ch: None,
                 modifiers: KeyModifiers::default(),
                 is_key_up: true,
-                test_only: false,
             },
             Request::UpdateCaretRect {
                 session_id: 7,
@@ -990,7 +959,6 @@ mod tests {
                     text: "直接 daziti".into(),
                     cursor_utf16: 9,
                     locked_utf16: 2,
-                    segment_spans_utf16: vec![(3, 5), (5, 9)],
                 }),
                 input_mode: InputModeWire::Zh,
             }),
