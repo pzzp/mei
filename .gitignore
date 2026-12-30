@@ -1,7 +1,12 @@
 /target
 /data/raw
 /data/compiled
+/experiments/mei-lm/data
+/experiments/mei-lm/out
+/experiments/mei-lm/work
+/experiments/mei-lm/eval_ime_bench
 *.wal
 *.meidict
 *.meilm
+*.gguf
 .DS_Store
