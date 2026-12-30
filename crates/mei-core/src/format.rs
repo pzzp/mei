@@ -4,8 +4,54 @@
 use bytemuck::{Pod, Zeroable};
 use crc32fast::Hasher;
 use memmap2::Mmap;
+use std::collections::{HashMap, HashSet};
 use std::fmt;
+use std::hash::BuildHasherDefault;
 use std::path::Path;
+
+/// Fast non-cryptographic hasher for hot-path maps/sets, mostly keyed by values that are
+/// already `hash_word` outputs (zero external crates).
+#[derive(Default)]
+pub(crate) struct FastHasher(u64);
+
+impl std::hash::Hasher for FastHasher {
+    #[inline]
+    fn finish(&self) -> u64 {
+        self.0
+    }
+
+    #[inline]
+    fn write(&mut self, bytes: &[u8]) {
+        let mut h = self.0;
+        for &b in bytes {
+            h = h.wrapping_mul(0x517c_c1b7_2722_0a95) ^ (b as u64);
+        }
+        self.0 = h;
+    }
+
+    #[inline]
+    fn write_u64(&mut self, i: u64) {
+        self.0 = self.0.wrapping_mul(0x517c_c1b7_2722_0a95) ^ i;
+    }
+
+    #[inline]
+    fn write_u32(&mut self, i: u32) {
+        self.0 = self.0.wrapping_mul(0x517c_c1b7_2722_0a95) ^ (i as u64);
+    }
+
+    #[inline]
+    fn write_u16(&mut self, i: u16) {
+        self.0 = self.0.wrapping_mul(0x517c_c1b7_2722_0a95) ^ (i as u64);
+    }
+
+    #[inline]
+    fn write_u8(&mut self, i: u8) {
+        self.0 = self.0.wrapping_mul(0x517c_c1b7_2722_0a95) ^ (i as u64);
+    }
+}
+
+pub(crate) type FastHashMap<K, V> = HashMap<K, V, BuildHasherDefault<FastHasher>>;
+pub(crate) type FastHashSet<K> = HashSet<K, BuildHasherDefault<FastHasher>>;
 
 #[cfg(not(target_endian = "little"))]
 compile_error!("mei-core binary images assume a little-endian host");

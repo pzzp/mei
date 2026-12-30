@@ -55,6 +55,8 @@ pub struct ZhEntry {
 pub struct EnEntry {
     pub word: String,
     pub code: String,
+    /// Relative frequency: `1.0` is the default weight of a curated entry (and the best
+    /// variant of a Rime per-code ranking); libime corpus frequencies map into `[0, 2]`.
     pub weight: f64,
 }
 

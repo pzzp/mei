@@ -427,9 +427,11 @@ impl EnDict {
             queue.push((root_n.children_off + rel, 1));
         }
 
-        // Visit at most 256 nodes to stay strictly sub-millisecond even on short prefixes.
+        // Visit at most `MAX_VISITED` nodes to stay strictly sub-millisecond even on short
+        // prefixes; queue entries beyond that are never visited, so they are never pushed.
+        const MAX_VISITED: usize = 256;
         let mut visited = 0usize;
-        while head < queue.len() && visited < 256 {
+        while head < queue.len() && visited < MAX_VISITED {
             let (idx, depth) = queue[head];
             head += 1;
             visited += 1;
@@ -444,7 +446,7 @@ impl EnDict {
             }
             if depth < max_extra_len {
                 let cc = n.child_bitmap.count_ones();
-                for rel in 0..cc {
+                for rel in 0..cc.min(MAX_VISITED.saturating_sub(queue.len()) as u32) {
                     queue.push((n.children_off + rel, depth + 1));
                 }
             }

@@ -460,6 +460,7 @@ where
 fn parse_en_body(body: &str, header: &YamlHeader, out: &mut Vec<EnEntry>) -> ParseStats {
     let mut stats = ParseStats::default();
     let mut parts: Vec<&str> = Vec::with_capacity(4);
+    let first_new = out.len();
 
     for raw_line in body.lines() {
         let line = raw_line.trim_end_matches('\r');
@@ -499,7 +500,25 @@ fn parse_en_body(body: &str, header: &YamlHeader, out: &mut Vec<EnEntry>) -> Par
         stats.entries += 1;
     }
 
+    normalize_per_code_weights(&mut out[first_new..]);
     stats
+}
+
+/// Rime weights only order the variants of one code (`sort: by_weight`, e.g. `Windows 999`
+/// vs `Windows 10  10`), so they are mapped into `EnEntry.weight` units by dividing by the
+/// best weight of the same (case-insensitive) code: the top variant gets the default `1.0`.
+fn normalize_per_code_weights(entries: &mut [EnEntry]) {
+    let mut max_by_code: HashMap<String, f64> = HashMap::new();
+    for e in entries.iter() {
+        let m = max_by_code.entry(e.code.to_ascii_lowercase()).or_insert(0.0);
+        *m = m.max(e.weight);
+    }
+    for e in entries.iter_mut() {
+        let m = max_by_code[&e.code.to_ascii_lowercase()];
+        if m > 0.0 {
+            e.weight /= m;
+        }
+    }
 }
 
 /// Parses a single English Rime `.dict.yaml` string in memory (does not resolve `import_tables`).
@@ -561,6 +580,7 @@ pub fn parse_cn_en_txt_str(content: &str) -> (Vec<EnEntry>, ParseStats) {
         stats.entries += 1;
     }
 
+    normalize_per_code_weights(&mut entries);
     (entries, stats)
 }
 
@@ -707,12 +727,17 @@ name: en_ext
 iPhone\tiPhone\t999
 .NET\tnet\t1
 C++\tC++
+Windows\tWindows\t999
+Windows 11\tWindows\t11
 ";
         let (en_entries, en_stats) = parse_en_yaml_str(en_yaml).unwrap();
-        assert_eq!(en_stats.entries, 3);
-        assert_eq!(en_entries[0], EnEntry { word: "iPhone".into(), code: "iPhone".into(), weight: 999.0 });
+        assert_eq!(en_stats.entries, 5);
+        // Rime weights only rank variants of one code: the best variant maps to `1.0`.
+        assert_eq!(en_entries[0], EnEntry { word: "iPhone".into(), code: "iPhone".into(), weight: 1.0 });
         assert_eq!(en_entries[1], EnEntry { word: ".NET".into(), code: "net".into(), weight: 1.0 });
         assert_eq!(en_entries[2], EnEntry { word: "C++".into(), code: "C++".into(), weight: 1.0 });
+        assert_eq!(en_entries[3].weight, 1.0);
+        assert!((en_entries[4].weight - 11.0 / 999.0).abs() < 1e-9);
 
         let cn_en = "# comment\nX光\txguang\n打call\tdacall\n";
         let (ce_entries, ce_stats) = parse_cn_en_txt_str(cn_en);
@@ -805,7 +830,7 @@ zhong\tzhong\t50
         assert_eq!(stats.skipped, 1);
         assert_eq!(entries[0].weight, 1.0);
         assert_eq!(entries[1].weight, 1.0);
-        assert_eq!(entries[2].weight, 5.5);
+        assert_eq!(entries[2].weight, 1.0);
     }
 
     #[test]

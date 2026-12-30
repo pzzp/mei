@@ -1,9 +1,9 @@
 //! Dynamic user memory with logical-clock exponential decay, 1-gram & 2-gram
 //! learning, automatic compound word creation, tombstones, and append-only WAL.
 
-use crate::format::{hash_word, log_add_exp};
+use crate::format::{hash_word, log_add_exp, FastHashMap, FastHashSet};
 use crate::syllable::{pack_syllable_initials, parse_pinyin_sequence, SyllableId};
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, HashSet};
 use std::ffi::{OsStr, OsString};
 use std::fs::{File, OpenOptions};
 use std::io::{self, BufRead, BufReader, Write};
@@ -98,7 +98,6 @@ pub(crate) struct MemoryEvalCache {
     pub(crate) m2: f32,
     pub(crate) bigram_weight: f32,
     pub(crate) ln_bigram_weight: f32,
-    pub(crate) has_bigrams: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -154,15 +153,15 @@ pub struct UserMemory {
     zh_unigrams: BTreeMap<Vec<SyllableId>, Vec<UserWordEntry>>,
     /// Secondary index by packed initials so newly learned Chinese words are
     /// immediately retrievable via jianpin.
-    zh_initials: HashMap<u64, Vec<(Vec<SyllableId>, String)>>,
+    zh_initials: FastHashMap<u64, Vec<(Vec<SyllableId>, String)>>,
     /// English user words keyed by ASCII lowercase string (BTreeMap gives fast prefix range).
     en_unigrams: BTreeMap<String, Vec<UserWordEntry>>,
     /// User 2-gram context transitions keyed by `(hash_word(prev), hash_word(curr))`.
-    bigrams: HashMap<(u64, u64), (String, String, DecayEntry)>,
+    bigrams: FastHashMap<(u64, u64), (String, String, DecayEntry)>,
     /// Decayed outgoing bigram mass `c_out(prev) = sum_{w'} c(prev, w')` keyed by `hash_word(prev)`.
-    bigram_out: HashMap<u64, DecayEntry>,
+    bigram_out: FastHashMap<u64, DecayEntry>,
     /// Deleted / demoted words keyed by `hash_word(word)`.
-    tombstones: HashSet<u64>,
+    tombstones: FastHashSet<u64>,
     tombstone_words: HashSet<String>,
     /// Unconfirmed last commit held for 1-turn rollback and deferred WAL append.
     pending_commit: Option<PendingCommit>,
@@ -197,11 +196,11 @@ impl UserMemory {
                 last_tick: 0,
             },
             zh_unigrams: BTreeMap::new(),
-            zh_initials: HashMap::new(),
+            zh_initials: FastHashMap::default(),
             en_unigrams: BTreeMap::new(),
-            bigrams: HashMap::new(),
-            bigram_out: HashMap::new(),
-            tombstones: HashSet::new(),
+            bigrams: FastHashMap::default(),
+            bigram_out: FastHashMap::default(),
+            tombstones: FastHashSet::default(),
             tombstone_words: HashSet::new(),
             pending_commit: None,
             wal_backlog: Vec::new(),
@@ -293,7 +292,6 @@ impl UserMemory {
             m2: self.cfg.bigram_prior,
             bigram_weight: self.cfg.bigram_cache_weight,
             ln_bigram_weight: self.cfg.bigram_cache_weight.ln(),
-            has_bigrams: !self.bigram_out.is_empty(),
         }
     }
 
@@ -326,7 +324,21 @@ impl UserMemory {
         (lm_score + ln_r).min(0.0)
     }
 
+    /// Decayed outgoing user-bigram mass `c_out(prev) = sum_{w'} c(prev, w')` (`0.0` if none).
+    /// Depends only on `prev`, so decoders compute it once per state, not per transition.
     #[inline]
+    pub(crate) fn bigram_out_mass(&self, prev_hash: u64) -> f32 {
+        if prev_hash == 0 {
+            return 0.0;
+        }
+        self.bigram_out
+            .get(&prev_hash)
+            .map_or(0.0, |e| self.decayed(e.score, e.last_tick))
+    }
+
+    /// `c_out` must be `bigram_out_mass(prev_hash)`.
+    #[inline]
+    #[allow(clippy::too_many_arguments)]
     pub(crate) fn adapt_transition_ln_cached(
         &self,
         cache: &MemoryEvalCache,
@@ -334,19 +346,13 @@ impl UserMemory {
         static_unigram_ln: f32,
         unigram_count: f32,
         prev_hash: u64,
+        c_out: f32,
         curr_hash: u64,
     ) -> (f32, f32) {
         let post_ln =
             self.adapt_unigram_ln_cached(cache, lm_score, static_unigram_ln, unigram_count);
         let unigram_delta = post_ln - lm_score;
 
-        if prev_hash == 0 || !cache.has_bigrams {
-            return (unigram_delta, 0.0);
-        }
-        let c_out = match self.bigram_out.get(&prev_hash) {
-            Some(e) => self.decayed(e.score, e.last_tick),
-            None => return (unigram_delta, 0.0),
-        };
         if c_out <= 0.0 {
             return (unigram_delta, 0.0);
         }
@@ -421,6 +427,7 @@ impl UserMemory {
             static_unigram_ln,
             unigram_count,
             prev_h,
+            self.bigram_out_mass(prev_h),
             hash_word(curr_word),
         )
     }
@@ -454,15 +461,15 @@ impl UserMemory {
     }
 
     /// Returns decayed user count `c(syllables, word)` (or `0.0` if absent/tombstoned).
+    /// Called for every lattice edge, so it looks up the (usually missing) entry first;
+    /// tombstoned words never keep entries (`apply_forget` removes them, bumps clear it).
     pub fn zh_unigram_count(&self, syllables: &[SyllableId], word: &str) -> f32 {
-        if self.is_tombstoned(word) {
-            return 0.0;
-        }
         let Some(entries) = self.zh_unigrams.get(syllables) else {
             return 0.0;
         };
         for e in entries {
             if e.word == word {
+                debug_assert!(!self.is_tombstoned(word));
                 return self.decayed(e.score, e.last_tick);
             }
         }
@@ -745,14 +752,17 @@ impl UserMemory {
     }
 
     /// Hands out the next persistence step without performing I/O: a full snapshot once
-    /// `compact_after_ops` is reached (or after a failed snapshot) and no commit is awaiting
-    /// rollback (a snapshot must not contain undoable state), otherwise an append of all
-    /// queued lines. Callers execute the job and pass it back to `restore_wal_job` on failure.
+    /// queued lines would reach `compact_after_ops` (or after a failed snapshot) and no
+    /// commit is awaiting rollback (a snapshot must not contain undoable state), otherwise
+    /// an append of all queued lines. With nothing queued it never rewrites the file, so
+    /// read-only owners (e.g. `mei-cli trace --wal`) leave a shared WAL untouched.
+    /// Callers execute the job and pass it back to `restore_wal_job` on failure.
     pub fn take_wal_job(&mut self) -> Option<WalJob> {
         let path = self.wal_path.clone()?;
         if self.pending_commit.is_none()
             && (self.snapshot_needed
-                || self.wal_ops + self.wal_backlog.len() >= self.cfg.compact_after_ops)
+                || (!self.wal_backlog.is_empty()
+                    && self.wal_ops + self.wal_backlog.len() >= self.cfg.compact_after_ops))
         {
             let text = self.snapshot_text();
             self.prune_decayed();
@@ -931,7 +941,7 @@ impl UserMemory {
     }
 
     fn record_bigram_prior(
-        bigrams: &HashMap<(u64, u64), (String, String, DecayEntry)>,
+        bigrams: &FastHashMap<(u64, u64), (String, String, DecayEntry)>,
         bigram_prev: &mut Vec<(String, String, Option<DecayEntry>)>,
         prev: &str,
         curr: &str,
@@ -945,7 +955,7 @@ impl UserMemory {
     }
 
     fn record_bigram_out_prior(
-        bigram_out: &HashMap<u64, DecayEntry>,
+        bigram_out: &FastHashMap<u64, DecayEntry>,
         bigram_out_prev: &mut Vec<(u64, Option<DecayEntry>)>,
         prev: &str,
     ) {

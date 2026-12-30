@@ -100,7 +100,8 @@ impl SyllableDag {
             let max_span = run_end - start;
             let out = &mut self.edges_from[start];
 
-            // 1. Exact full-pinyin syllables (lengths 1..=6) + Fuzzy equivalents.
+            // 1. Exact full-pinyin syllables (lengths 1..=6) + Fuzzy equivalents of every
+            //    span in both directions (`teng -> ten` and `ten -> teng`).
             let mut exact_flags = [false; 8];
             let mut fuzzy_buf = [SyllableId::ROOT; 8];
             for span in 1..=max_span.min(6) {
@@ -117,18 +118,16 @@ impl SyllableDag {
                         kind: EdgeKind::Exact,
                         penalty: 0.0,
                     });
-                    if !cfg.fuzzy.is_empty() {
-                        let n = fuzzy_equivalents(id, cfg.fuzzy, &mut fuzzy_buf);
-                        for &fid in &fuzzy_buf[..n] {
-                            out.push(SyllableEdge {
-                                start: start as u16,
-                                end: (start + span) as u16,
-                                range: SyllableRange::single(fid),
-                                kind: EdgeKind::Fuzzy,
-                                penalty: cfg.fuzzy_penalty,
-                            });
-                        }
-                    }
+                }
+                let n = fuzzy_equivalents(s, cfg.fuzzy, &mut fuzzy_buf);
+                for &fid in &fuzzy_buf[..n] {
+                    out.push(SyllableEdge {
+                        start: start as u16,
+                        end: (start + span) as u16,
+                        range: SyllableRange::single(fid),
+                        kind: EdgeKind::Fuzzy,
+                        penalty: cfg.fuzzy_penalty,
+                    });
                 }
             }
 

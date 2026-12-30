@@ -114,6 +114,9 @@ enum Commands {
         cases: PathBuf,
         #[arg(long = "ext")]
         ext_dicts: Vec<PathBuf>,
+        /// Optional user WAL replayed (read-only) so latency reflects a populated UserMemory.
+        #[arg(long)]
+        wal: Option<PathBuf>,
         #[arg(short, long)]
         verbose: bool,
     },
@@ -178,9 +181,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             data_dir,
             cases,
             ext_dicts,
+            wal,
             verbose,
         } => {
-            let mut engine = load_engine(&data_dir, None, &ext_dicts)?;
+            let mut engine = load_engine(&data_dir, wal.as_deref(), &ext_dicts)?;
             eval::run_eval(&mut engine, &cases, verbose)
         }
         Commands::Trace {

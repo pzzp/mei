@@ -10,52 +10,10 @@ use crate::syllable::{pack_initial_bytes, SyllableId};
 use crate::symbols::SymbolTable;
 use std::cell::RefCell;
 use std::cmp::Ordering;
-use std::collections::{BinaryHeap, HashMap, HashSet};
-use std::hash::{BuildHasherDefault, Hasher};
+use std::collections::BinaryHeap;
 use std::time::Instant;
 
-/// Fast non-cryptographic hasher for per-decode scratch maps/sets (zero external crates).
-#[derive(Default)]
-struct FastHasher(u64);
-
-impl Hasher for FastHasher {
-    #[inline]
-    fn finish(&self) -> u64 {
-        self.0
-    }
-
-    #[inline]
-    fn write(&mut self, bytes: &[u8]) {
-        let mut h = self.0;
-        for &b in bytes {
-            h = h.wrapping_mul(0x517c_c1b7_2722_0a95) ^ (b as u64);
-        }
-        self.0 = h;
-    }
-
-    #[inline]
-    fn write_u64(&mut self, i: u64) {
-        self.0 = self.0.wrapping_mul(0x517c_c1b7_2722_0a95) ^ i;
-    }
-
-    #[inline]
-    fn write_u32(&mut self, i: u32) {
-        self.0 = self.0.wrapping_mul(0x517c_c1b7_2722_0a95) ^ (i as u64);
-    }
-
-    #[inline]
-    fn write_u16(&mut self, i: u16) {
-        self.0 = self.0.wrapping_mul(0x517c_c1b7_2722_0a95) ^ (i as u64);
-    }
-
-    #[inline]
-    fn write_u8(&mut self, i: u8) {
-        self.0 = self.0.wrapping_mul(0x517c_c1b7_2722_0a95) ^ (i as u64);
-    }
-}
-
-type FastHashMap<K, V> = HashMap<K, V, BuildHasherDefault<FastHasher>>;
-type FastHashSet<K> = HashSet<K, BuildHasherDefault<FastHasher>>;
+use crate::format::{FastHashMap, FastHashSet};
 type DedupMap = FastHashMap<(u16, u16, u8, u64), (usize, bool)>;
 
 /// Reusable per-thread scratch storage eliminating steady-state `Vec`/`HashMap`
@@ -380,7 +338,7 @@ fn decode_with_workspace(
         &mut ws.prune_keep,
     );
     let lattice_edges = edges.len();
-    let init_ctx = PrevContext::from_history(prev_history, lex.lm);
+    let init_ctx = PrevContext::from_history(prev_history, lex.lm, memory);
 
     let nbest_paths = solve_nbest(eff_input, init_ctx, &edges, lex, memory, mem_cache, cfg, ws);
     let (candidates, top_trace) = mix_candidates(
@@ -1595,9 +1553,13 @@ struct PrevContext<'a> {
     tri_probs: &'a [i16],
     lang: Option<Lang>,
     explicit_en: bool,
+    /// Decayed user-bigram outgoing mass of this word (`UserMemory::bigram_out_mass`),
+    /// computed once per state instead of once per transition.
+    user_c_out: f32,
 }
 
 impl<'a> PrevContext<'a> {
+    #[allow(clippy::too_many_arguments)]
     fn from_word(
         word_hash: u64,
         lm_id: Option<u32>,
@@ -1605,6 +1567,7 @@ impl<'a> PrevContext<'a> {
         lang: Option<Lang>,
         explicit_en: bool,
         lm: Option<&'a StaticLm>,
+        memory: &UserMemory,
     ) -> Self {
         let (bg_base, bg_keys, bg_entries, backoff) = match (lm, lm_id) {
             (Some(lm), Some(pid)) => {
@@ -1633,12 +1596,17 @@ impl<'a> PrevContext<'a> {
             tri_probs,
             lang,
             explicit_en,
+            user_c_out: memory.bigram_out_mass(word_hash),
         }
     }
 
-    fn from_history(prev_history: &[(&str, Lang)], lm: Option<&'a StaticLm>) -> Self {
+    fn from_history(
+        prev_history: &[(&str, Lang)],
+        lm: Option<&'a StaticLm>,
+        memory: &UserMemory,
+    ) -> Self {
         let Some(&(w1, l1)) = prev_history.last() else {
-            return Self::from_word(0, None, None, None, false, None);
+            return Self::from_word(0, None, None, None, false, None, memory);
         };
         let h1 = if w1.is_empty() { 0 } else { hash_word(w1) };
         let lm_id1 = (h1 != 0)
@@ -1667,6 +1635,7 @@ impl<'a> PrevContext<'a> {
             Some(l1),
             l1 == Lang::En && w1.bytes().any(|b| !b.is_ascii_lowercase()),
             lm,
+            memory,
         )
     }
 }
@@ -1746,15 +1715,11 @@ fn eval_step_scores(
             .or_else(|| matched_bg.map(|(_, bg_ln)| prev.bg_backoff + bg_ln));
 
             if let Some(trans_ln) = matched_trans {
-                let c = e.lm_id.expect("n-gram hit implies e.lm_id is Some");
-                let lm_u = lm.unigram_ln(c);
-                let down_diff = (e.static_unigram_ln - lm_u).min(0.0);
-                let reading_adj = if e.lm_calibrated || e.char_count == 1 {
-                    down_diff
-                } else {
-                    0.35 * down_diff
-                };
-                (trans_ln, lm_u, reading_adj)
+                // An n-gram hit only replaces the transition term; the context-free static
+                // marginal and reading adjustment stay the edge's own (`finalize_edges`), so
+                // uncalibrated ext/user-dict scores never turn into a penalty exactly when
+                // context supports the word.
+                (trans_ln, e.uni_static_ln, e.uni_reading_adj)
             } else {
                 (
                     prev.bg_backoff + prev.backoff + e.uni_lm_score,
@@ -1798,6 +1763,7 @@ fn eval_step_scores(
         static_uni_ln,
         e.user_unigram_count,
         prev.word_hash,
+        prev.user_c_out,
         e.text_hash,
     );
 
@@ -1922,6 +1888,7 @@ fn solve_nbest(
                 st.lang,
                 st.explicit_en,
                 lex.lm,
+                memory,
             );
             for &edge_idx in outgoing {
                 let e = &edges[edge_idx];
@@ -2150,6 +2117,7 @@ fn build_path_trace(
             Some(e.lang),
             e.explicit_en_case,
             lex.lm,
+            memory,
         );
     }
     out
@@ -2405,6 +2373,7 @@ fn mix_candidates<'a>(
                     Some(e.lang),
                     e.explicit_en_case,
                     lex.lm,
+                    memory,
                 );
             }
             total
@@ -2685,7 +2654,7 @@ mod tests {
     };
     use crate::memory::MemoryConfig;
     use crate::syllable::{pack_syllable_initials, parse_pinyin_sequence};
-    use std::collections::BTreeMap;
+    use std::collections::{BTreeMap, HashMap};
 
     fn make_zh_dict(entries: &[(&str, &str, f32)], flags: u32) -> ZhDict {
         #[derive(Default)]
@@ -3002,6 +2971,41 @@ mod tests {
         // Pure English prefix completion input (no exact full match) still surfaces completions.
         let interf = decode("interfa", None, &lex, &mem, &cfg);
         assert_eq!(interf.candidates[0].text, "interface");
+    }
+
+    #[test]
+    fn ngram_hit_never_penalizes_uncalibrated_ext_word_supported_by_context() {
+        // `事实` (calibrated system word) vs `实施` (only in an uncalibrated extension dict
+        // with a compressed score, but in the LM with strong `开始 -> 实施` bigram support).
+        let zh = make_zh_dict(
+            &[("事实", "shi shi", -8.0), ("开始", "kai shi", -6.0)],
+            FLAG_LM_CALIBRATED,
+        );
+        let ext_zhs = [make_zh_dict(&[("实施", "shi shi", -15.0)], 0)];
+        let lm = make_lm(
+            &[
+                ("<unk>", -14.4, 0.0),
+                ("事实", -8.0, 0.0),
+                ("实施", -9.5, 0.0),
+                ("开始", -6.0, -0.3),
+            ],
+            &[("开始", "实施", -7.0)],
+        );
+        let lex = Lexicon {
+            sys_zh: &zh,
+            ext_zhs: &ext_zhs,
+            en: None,
+            lm: Some(&lm),
+            symbols: None,
+        };
+        let mem = UserMemory::in_memory(MemoryConfig::default());
+        let cfg = DecoderConfig::default();
+
+        assert_eq!(decode("shishi", None, &lex, &mem, &cfg).candidates[0].text, "事实");
+        assert_eq!(
+            decode("shishi", Some(("开始", Lang::Zh)), &lex, &mem, &cfg).candidates[0].text,
+            "实施"
+        );
     }
 
     #[test]

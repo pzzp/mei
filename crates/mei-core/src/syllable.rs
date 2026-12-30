@@ -322,13 +322,15 @@ fn split_initial_final(s: &str) -> (&str, &str) {
     }
 }
 
-/// Populates `out` with all valid fuzzy-equivalent syllables (excluding `id` itself)
-/// according to `flags`. Returns the number of entries written.
-pub fn fuzzy_equivalents(id: SyllableId, flags: FuzzyFlags, out: &mut [SyllableId; 8]) -> usize {
-    if flags.is_empty() {
+/// Populates `out` with all valid syllables reachable from the typed span `typed` (a valid
+/// syllable or not, e.g. `ten -> teng`, `teng -> ten`) by the enabled fuzzy rules, excluding
+/// `typed` itself. Returns the number of entries written.
+pub fn fuzzy_equivalents(typed: &str, flags: FuzzyFlags, out: &mut [SyllableId; 8]) -> usize {
+    if flags.is_empty() || typed.is_empty() {
         return 0;
     }
-    let (init, fin) = split_initial_final(id.as_str());
+    let self_id = lookup_exact(typed);
+    let (init, fin) = split_initial_final(typed);
 
     let mut alt_inits = [""; 3];
     let mut n_inits = 1usize;
@@ -402,7 +404,7 @@ pub fn fuzzy_equivalents(id: SyllableId, flags: FuzzyFlags, out: &mut [SyllableI
             buf[i.len()..len].copy_from_slice(f.as_bytes());
             if let Ok(cand) = std::str::from_utf8(&buf[..len])
                 && let Some(cand_id) = lookup_exact(cand)
-                && cand_id != id
+                && Some(cand_id) != self_id
                 && !out[..count].contains(&cand_id)
                 && count < out.len()
             {
@@ -468,14 +470,19 @@ mod tests {
 
     #[test]
     fn fuzzy_equivalents_handles_combined_rules() {
-        let zang = lookup_exact("zang").unwrap();
         let mut out = [SyllableId::ROOT; 8];
-        let n = fuzzy_equivalents(zang, FuzzyFlags::Z_ZH.union(FuzzyFlags::AN_ANG), &mut out);
+        let n = fuzzy_equivalents("zang", FuzzyFlags::Z_ZH.union(FuzzyFlags::AN_ANG), &mut out);
         let strs: Vec<&str> = out[..n].iter().map(|id| id.as_str()).collect();
         assert!(strs.contains(&"zhang"));
         assert!(strs.contains(&"zan"));
         assert!(strs.contains(&"zhan"));
         assert_eq!(n, 3);
+
+        // Typed spans that are not valid syllables map too (`ten -> teng`, `sua -> shua`).
+        let n = fuzzy_equivalents("ten", FuzzyFlags::EN_ENG, &mut out);
+        assert_eq!(out[..n].iter().map(|id| id.as_str()).collect::<Vec<_>>(), vec!["teng"]);
+        let n = fuzzy_equivalents("sua", FuzzyFlags::S_SH, &mut out);
+        assert_eq!(out[..n].iter().map(|id| id.as_str()).collect::<Vec<_>>(), vec!["shua"]);
     }
 
     #[test]
