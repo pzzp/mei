@@ -20,7 +20,7 @@ use windows::Win32::Security::{
     GetTokenInformation, TokenUser, PSECURITY_DESCRIPTOR, SECURITY_ATTRIBUTES, TOKEN_QUERY,
     TOKEN_USER,
 };
-use windows::Win32::Storage::FileSystem::PIPE_ACCESS_DUPLEX;
+use windows::Win32::Storage::FileSystem::{FILE_FLAG_FIRST_PIPE_INSTANCE, PIPE_ACCESS_DUPLEX};
 use windows::Win32::System::Pipes::{
     ConnectNamedPipe, CreateNamedPipeW, PIPE_READMODE_BYTE, PIPE_TYPE_BYTE,
     PIPE_UNLIMITED_INSTANCES, PIPE_WAIT,
@@ -28,11 +28,12 @@ use windows::Win32::System::Pipes::{
 use windows::Win32::System::Threading::{CreateMutexW, GetCurrentProcess, OpenProcessToken};
 use windows_core::{PCWSTR, PWSTR};
 
-/// Builds an SDDL allowing the user SID full access, AppContainer (`AC`) and LPAC
-/// (`S-1-15-2-2`) read/write, and Low Mandatory Integrity Label (`ML;;NW;;;LW`) so
-/// Low-IL / AppContainer apps (Win11 Notepad, Edge, Terminal) can write to the pipe.
+/// Builds an SDDL with the user SID as explicit owner (so clients can verify who serves the
+/// pipe), the user SID full access, AppContainer (`AC`) and LPAC (`S-1-15-2-2`) read/write,
+/// and Low Mandatory Integrity Label (`ML;;NW;;;LW`) so Low-IL / AppContainer apps
+/// (Win11 Notepad, Edge, Terminal) can write to the pipe.
 fn appcontainer_pipe_sddl(sid: &str) -> String {
-    format!("D:(A;;GA;;;{sid})(A;;GRGW;;;AC)(A;;GRGW;;;S-1-15-2-2)S:(ML;;NW;;;LW)")
+    format!("O:{sid}D:(A;;GA;;;{sid})(A;;GRGW;;;AC)(A;;GRGW;;;S-1-15-2-2)S:(ML;;NW;;;LW)")
 }
 
 fn to_wide(s: &str) -> Vec<u16> {
@@ -110,7 +111,9 @@ pub fn acquire_single_instance(sid: &str) -> io::Result<Option<SingleInstanceGua
     Ok(Some(SingleInstanceGuard(handle)))
 }
 
-fn create_appcontainer_pipe(pipe_name: &str, sid: &str) -> io::Result<HANDLE> {
+/// Creates one pipe instance. The very first instance uses `FILE_FLAG_FIRST_PIPE_INSTANCE`,
+/// so the server fails instead of silently joining a name pre-created by another process.
+fn create_appcontainer_pipe(pipe_name: &str, sid: &str, first_instance: bool) -> io::Result<HANDLE> {
     let sddl_w = to_wide(&appcontainer_pipe_sddl(sid));
     let mut sd = PSECURITY_DESCRIPTOR::default();
     unsafe {
@@ -129,10 +132,15 @@ fn create_appcontainer_pipe(pipe_name: &str, sid: &str) -> io::Result<HANDLE> {
         bInheritHandle: FALSE,
     };
     let pipe_w = to_wide(pipe_name);
+    let open_mode = if first_instance {
+        PIPE_ACCESS_DUPLEX | FILE_FLAG_FIRST_PIPE_INSTANCE
+    } else {
+        PIPE_ACCESS_DUPLEX
+    };
     let handle = unsafe {
         CreateNamedPipeW(
             PCWSTR(pipe_w.as_ptr()),
-            PIPE_ACCESS_DUPLEX,
+            open_mode,
             PIPE_TYPE_BYTE | PIPE_READMODE_BYTE | PIPE_WAIT,
             PIPE_UNLIMITED_INSTANCES,
             mei_ipc::MAX_FRAME_LEN as u32,
@@ -159,9 +167,16 @@ pub fn serve_forever(
     shutdown: Arc<AtomicBool>,
 ) {
     let pipe_name = mei_ipc::pipe_name_for_sid(&sid);
+    let mut first_instance = true;
     while !shutdown.load(Ordering::Acquire) {
-        let handle = match create_appcontainer_pipe(&pipe_name, &sid) {
+        let handle = match create_appcontainer_pipe(&pipe_name, &sid, first_instance) {
             Ok(h) => h,
+            Err(e) if first_instance => {
+                // Another process already owns our pipe name: serving would let it
+                // intercept keystrokes, so refuse to start (nothing is pending yet).
+                eprintln!("mei-server: pipe {pipe_name} is already owned by another process: {e}");
+                std::process::exit(1);
+            }
             Err(_) => {
                 if shutdown.load(Ordering::Acquire) {
                     break;
@@ -170,6 +185,7 @@ pub fn serve_forever(
                 continue;
             }
         };
+        first_instance = false;
 
         let connected = match unsafe { ConnectNamedPipe(handle, None) } {
             Ok(()) => true,
@@ -209,6 +225,18 @@ fn handle_client(
             Ok(r) => r,
             Err(_) => break,
         };
+        // A connection may only act on sessions it created (no cross-app reads or tampering).
+        if req
+            .session_id()
+            .is_some_and(|id| !owned_sessions.contains(&id))
+        {
+            if mei_ipc::write_response(&mut pipe, &Response::Error("unknown session".into()))
+                .is_err()
+            {
+                break;
+            }
+            continue;
+        }
         let destroyed_id = match req {
             Request::DestroySession { session_id } => Some(session_id),
             _ => None,

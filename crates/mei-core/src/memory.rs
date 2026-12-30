@@ -6,7 +6,7 @@ use crate::syllable::{pack_syllable_initials, parse_pinyin_sequence, SyllableId}
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::ffi::{OsStr, OsString};
 use std::fs::{File, OpenOptions};
-use std::io::{self, BufRead, BufReader, BufWriter, Write};
+use std::io::{self, BufRead, BufReader, Write};
 use std::ops::Bound;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -167,15 +167,19 @@ pub struct UserMemory {
     /// Unconfirmed last commit held for 1-turn rollback and deferred WAL append.
     pending_commit: Option<PendingCommit>,
     /// Confirmed WAL lines whose append has not yet succeeded (e.g. transient sharing
-    /// violation). Retried in order before any later line and subsumed by `compact()`.
+    /// Confirmed WAL lines not yet durably appended (queued by `confirm_last_commit` /
+    /// `forget_word`, or re-queued after a failed append). Persisted in order by the next
+    /// `WalJob` and subsumed by any snapshot.
     wal_backlog: Vec<String>,
+    /// Set after a failed snapshot job so the next `take_wal_job` rebuilds a full snapshot.
+    snapshot_needed: bool,
     wal_path: Option<PathBuf>,
     wal_ops: usize,
 }
 
 impl Drop for UserMemory {
     fn drop(&mut self) {
-        self.confirm_last_commit();
+        let _ = self.flush();
     }
 }
 
@@ -201,6 +205,7 @@ impl UserMemory {
             tombstone_words: HashSet::new(),
             pending_commit: None,
             wal_backlog: Vec::new(),
+            snapshot_needed: false,
             wal_path: None,
             wal_ops: 0,
         })
@@ -712,28 +717,75 @@ impl UserMemory {
         Some(commit_id)
     }
 
-    /// Closes the rollback window of any `pending_commit` and appends all confirmed WAL
-    /// lines (backlog first), triggering auto-compaction once `compact_after_ops` is reached.
-    /// On append failure the lines stay queued in `wal_backlog` and are retried by the next
-    /// `flush` (or subsumed by a successful `compact`), so no confirmed commit is lost.
+    /// Synchronously persists everything confirmed so far (for single-threaded owners such
+    /// as the CLI, tests, shutdown and `Drop`). Concurrent hosts should instead run
+    /// `take_wal_job` under their lock and `WalJob::execute` outside it.
+    /// On failure the job is re-queued, so no confirmed commit is lost.
     pub fn flush(&mut self) -> io::Result<()> {
-        if let Some(pending) = self.pending_commit.take() {
-            self.wal_backlog.extend(pending.wal_lines);
-        }
-        if self.wal_backlog.is_empty() {
+        self.confirm_last_commit();
+        let Some(job) = self.take_wal_job() else {
             return Ok(());
-        }
-        self.write_wal_backlog()?;
-        if self.wal_ops >= self.cfg.compact_after_ops {
-            self.compact()?;
+        };
+        if let Err(e) = job.execute() {
+            self.restore_wal_job(job);
+            return Err(e);
         }
         Ok(())
     }
 
-    /// Confirms the most recent `learn_commit` so subsequent backspaces cannot roll it back.
-    /// Disk failures are not lost: they remain in `wal_backlog` for the next `flush`.
+    /// Closes the rollback window of the most recent `learn_commit`, queueing its WAL lines
+    /// for persistence. Performs no I/O.
     pub fn confirm_last_commit(&mut self) {
-        let _ = self.flush();
+        let Some(pending) = self.pending_commit.take() else {
+            return;
+        };
+        if self.wal_path.is_some() {
+            self.wal_backlog.extend(pending.wal_lines);
+        }
+    }
+
+    /// Hands out the next persistence step without performing I/O: a full snapshot once
+    /// `compact_after_ops` is reached (or after a failed snapshot) and no commit is awaiting
+    /// rollback (a snapshot must not contain undoable state), otherwise an append of all
+    /// queued lines. Callers execute the job and pass it back to `restore_wal_job` on failure.
+    pub fn take_wal_job(&mut self) -> Option<WalJob> {
+        let path = self.wal_path.clone()?;
+        if self.pending_commit.is_none()
+            && (self.snapshot_needed
+                || self.wal_ops + self.wal_backlog.len() >= self.cfg.compact_after_ops)
+        {
+            let text = self.snapshot_text();
+            self.prune_decayed();
+            self.wal_backlog.clear();
+            self.wal_ops = 0;
+            self.snapshot_needed = false;
+            return Some(WalJob {
+                path,
+                kind: WalJobKind::Snapshot(text),
+            });
+        }
+        if self.wal_backlog.is_empty() {
+            return None;
+        }
+        let lines = std::mem::take(&mut self.wal_backlog);
+        self.wal_ops += lines.len();
+        Some(WalJob {
+            path,
+            kind: WalJobKind::Append(lines),
+        })
+    }
+
+    /// Re-queues a job whose `execute` failed: appended lines go back in front of newer
+    /// ones; a failed snapshot is rebuilt from current state by the next `take_wal_job`.
+    pub fn restore_wal_job(&mut self, job: WalJob) {
+        match job.kind {
+            WalJobKind::Append(mut lines) => {
+                self.wal_ops -= lines.len();
+                lines.append(&mut self.wal_backlog);
+                self.wal_backlog = lines;
+            }
+            WalJobKind::Snapshot(_) => self.snapshot_needed = true,
+        }
     }
 
     /// Reverts the pending `learn_commit` bit-for-bit ONLY if its `commit_id` matches,
@@ -911,15 +963,13 @@ impl UserMemory {
         if word.is_empty() {
             return;
         }
-        if let Some(pending) = self.pending_commit.take() {
-            self.wal_backlog.extend(pending.wal_lines);
-        }
+        self.confirm_last_commit();
         self.now_tick += 1;
         let tick = self.now_tick;
         self.apply_forget(word);
-
-        self.wal_backlog.push(format!("D\t{tick}\t{}", escape_tsv(word)));
-        let _ = self.flush();
+        if self.wal_path.is_some() {
+            self.wal_backlog.push(format!("D\t{tick}\t{}", escape_tsv(word)));
+        }
     }
 
     /// Shared state transition for both online `forget_word` and WAL replay `"D"`.
@@ -1101,39 +1151,57 @@ impl UserMemory {
         );
     }
 
-    /// Appends `wal_backlog` as complete `\n`-terminated records in a single write.
-    /// A partially failed write is truncated back so a torn record never precedes the retry.
-    fn write_wal_backlog(&mut self) -> io::Result<()> {
-        let Some(ref path) = self.wal_path else {
-            self.wal_backlog.clear();
-            return Ok(());
-        };
-        if let Some(parent) = path.parent()
-            && !parent.as_os_str().is_empty()
-        {
-            std::fs::create_dir_all(parent)?;
+    /// Serializes the current decayed state as a self-contained WAL snapshot (no I/O).
+    fn snapshot_text(&self) -> String {
+        use std::fmt::Write as _;
+        let now = self.now_tick;
+        let threshold = self.cfg.prune_threshold;
+        let mut out = String::new();
+        let _ = writeln!(out, "S\t{now}");
+        for (syls, entries) in &self.zh_unigrams {
+            let mut py_cache: Option<String> = None;
+            for e in entries {
+                let eff = self.decayed(e.score, e.last_tick);
+                if eff >= threshold && !self.is_tombstoned(&e.word) {
+                    let py = py_cache.get_or_insert_with(|| join_syllables(syls));
+                    let _ = writeln!(out, "U\t{now}\tZ\t{py}\t{}\t{eff:.4}", escape_tsv(&e.word));
+                }
+            }
         }
-        let total_len: usize = self.wal_backlog.iter().map(|l| l.len() + 1).sum();
-        let mut payload = String::with_capacity(total_len);
-        for line in &self.wal_backlog {
-            payload.push_str(line);
-            payload.push('\n');
+        for (key, entries) in &self.en_unigrams {
+            for e in entries {
+                let eff = self.decayed(e.score, e.last_tick);
+                if eff >= threshold && !self.is_tombstoned(&e.word) {
+                    let _ = writeln!(
+                        out,
+                        "U\t{now}\tE\t{}\t{}\t{eff:.4}",
+                        escape_tsv(key),
+                        escape_tsv(&e.word)
+                    );
+                }
+            }
         }
-        let mut file = OpenOptions::new().create(true).append(true).open(path)?;
-        let start_len = file.metadata()?.len();
-        if let Err(e) = file.write_all(payload.as_bytes()) {
-            let _ = file.set_len(start_len);
-            return Err(e);
+        for (&(h1, h2), (prev, curr, e)) in &self.bigrams {
+            let eff = self.decayed(e.score, e.last_tick);
+            if eff >= threshold && !self.tombstones.contains(&h1) && !self.tombstones.contains(&h2)
+            {
+                let _ = writeln!(
+                    out,
+                    "B\t{now}\t{}\t{}\t{eff:.4}",
+                    escape_tsv(prev),
+                    escape_tsv(curr)
+                );
+            }
         }
-        self.wal_ops += self.wal_backlog.len();
-        self.wal_backlog.clear();
-        Ok(())
+        for word in &self.tombstone_words {
+            let _ = writeln!(out, "D\t{now}\t{}", escape_tsv(word));
+        }
+        out
     }
 
-    /// Prunes decayed entries from memory and rewrites the WAL as a compact snapshot atomically.
-    /// Disk write and atomic replacement complete before in-memory tables or `pending_commit`
-    /// are mutated, so I/O failure never loses the latest unconfirmed commit.
-    pub fn compact(&mut self) -> io::Result<()> {
+    /// Applies decay up to `now_tick` and drops entries below `prune_threshold` or
+    /// tombstoned, matching exactly what `snapshot_text` serializes.
+    fn prune_decayed(&mut self) {
         let now = self.now_tick;
         let threshold = self.cfg.prune_threshold;
         let half_life = self.cfg.half_life_ticks;
@@ -1145,82 +1213,6 @@ impl UserMemory {
                 score * 0.5f32.powf(dt / half_life)
             }
         };
-
-        if let Some(ref path) = self.wal_path {
-            if let Some(parent) = path.parent()
-                && !parent.as_os_str().is_empty()
-            {
-                std::fs::create_dir_all(parent)?;
-            }
-            static TMP_COUNTER: AtomicU64 = AtomicU64::new(0);
-            let seq = TMP_COUNTER.fetch_add(1, Ordering::Relaxed);
-            let mut tmp_name = path
-                .file_name()
-                .map(OsStr::to_os_string)
-                .unwrap_or_else(|| OsString::from("user.wal"));
-            tmp_name.push(format!(".{}.{seq}.tmp", std::process::id()));
-            let tmp_path = path.with_file_name(tmp_name);
-
-            let write_result = (|| -> io::Result<()> {
-                let file = File::create(&tmp_path)?;
-                let mut w = BufWriter::new(file);
-                writeln!(w, "S\t{now}")?;
-
-                for (syls, entries) in &self.zh_unigrams {
-                    let mut py_cache: Option<String> = None;
-                    for e in entries {
-                        let eff = decay(e.score, e.last_tick);
-                        if eff >= threshold && !self.is_tombstoned(&e.word) {
-                            let py = py_cache.get_or_insert_with(|| join_syllables(syls));
-                            writeln!(w, "U\t{now}\tZ\t{py}\t{}\t{eff:.4}", escape_tsv(&e.word))?;
-                        }
-                    }
-                }
-                for (key, entries) in &self.en_unigrams {
-                    for e in entries {
-                        let eff = decay(e.score, e.last_tick);
-                        if eff >= threshold && !self.is_tombstoned(&e.word) {
-                            writeln!(
-                                w,
-                                "U\t{now}\tE\t{}\t{}\t{eff:.4}",
-                                escape_tsv(key),
-                                escape_tsv(&e.word)
-                            )?;
-                        }
-                    }
-                }
-                for (&(h1, h2), (prev, curr, e)) in &self.bigrams {
-                    let eff = decay(e.score, e.last_tick);
-                    if eff >= threshold
-                        && !self.tombstones.contains(&h1)
-                        && !self.tombstones.contains(&h2)
-                    {
-                        writeln!(
-                            w,
-                            "B\t{now}\t{}\t{}\t{eff:.4}",
-                            escape_tsv(prev),
-                            escape_tsv(curr)
-                        )?;
-                    }
-                }
-                for word in &self.tombstone_words {
-                    writeln!(w, "D\t{now}\t{}", escape_tsv(word))?;
-                }
-                w.into_inner().map_err(io::Error::from)?.sync_all()?;
-                Ok(())
-            })();
-
-            if let Err(e) = write_result {
-                let _ = std::fs::remove_file(&tmp_path);
-                return Err(e);
-            }
-            if let Err(e) = std::fs::rename(&tmp_path, path) {
-                let _ = std::fs::remove_file(&tmp_path);
-                return Err(e);
-            }
-        }
-
-        // Disk replacement succeeded (or in-memory mode): prune in-memory tables and reset state.
         let tombstones = &self.tombstones;
         for entries in self.zh_unigrams.values_mut() {
             for e in entries.iter_mut() {
@@ -1255,8 +1247,23 @@ impl UserMemory {
             e.score >= threshold && !tombstones.contains(&h1) && !tombstones.contains(&h2)
         });
         self.recompute_totals();
+    }
+
+    /// Synchronously prunes decayed entries and rewrites the WAL as a compact snapshot.
+    /// The disk replacement completes before in-memory tables or `pending_commit` are
+    /// mutated, so I/O failure never loses the latest unconfirmed commit.
+    pub fn compact(&mut self) -> io::Result<()> {
+        if let Some(path) = self.wal_path.clone() {
+            WalJob {
+                path,
+                kind: WalJobKind::Snapshot(self.snapshot_text()),
+            }
+            .execute()?;
+        }
+        self.prune_decayed();
         self.pending_commit = None;
         self.wal_backlog.clear();
+        self.snapshot_needed = false;
         self.wal_ops = 0;
         Ok(())
     }
@@ -1374,6 +1381,71 @@ impl UserMemory {
         }
         self.recompute_totals();
         Ok(complete_len)
+    }
+}
+
+/// One persistence step handed out by `UserMemory::take_wal_job`. Owns its data, so
+/// `execute` runs without access to (or any lock on) the originating `UserMemory`.
+pub struct WalJob {
+    path: PathBuf,
+    kind: WalJobKind,
+}
+
+enum WalJobKind {
+    /// Complete records appended to the WAL.
+    Append(Vec<String>),
+    /// Full snapshot atomically replacing the WAL.
+    Snapshot(String),
+}
+
+impl WalJob {
+    /// Performs the file I/O. Appends are written as `\n`-terminated records in one write
+    /// and truncated back on failure so a torn record never precedes the retry; snapshots
+    /// go through temp file + `sync_all` + rename.
+    pub fn execute(&self) -> io::Result<()> {
+        if let Some(parent) = self.path.parent()
+            && !parent.as_os_str().is_empty()
+        {
+            std::fs::create_dir_all(parent)?;
+        }
+        match &self.kind {
+            WalJobKind::Append(lines) => {
+                let total_len: usize = lines.iter().map(|l| l.len() + 1).sum();
+                let mut payload = String::with_capacity(total_len);
+                for line in lines {
+                    payload.push_str(line);
+                    payload.push('\n');
+                }
+                let mut file = OpenOptions::new().create(true).append(true).open(&self.path)?;
+                let start_len = file.metadata()?.len();
+                if let Err(e) = file.write_all(payload.as_bytes()) {
+                    let _ = file.set_len(start_len);
+                    return Err(e);
+                }
+                Ok(())
+            }
+            WalJobKind::Snapshot(text) => {
+                static TMP_COUNTER: AtomicU64 = AtomicU64::new(0);
+                let seq = TMP_COUNTER.fetch_add(1, Ordering::Relaxed);
+                let mut tmp_name = self
+                    .path
+                    .file_name()
+                    .map(OsStr::to_os_string)
+                    .unwrap_or_else(|| OsString::from("user.wal"));
+                tmp_name.push(format!(".{}.{seq}.tmp", std::process::id()));
+                let tmp_path = self.path.with_file_name(tmp_name);
+                let write_result = (|| -> io::Result<()> {
+                    let mut file = File::create(&tmp_path)?;
+                    file.write_all(text.as_bytes())?;
+                    file.sync_all()
+                })();
+                if let Err(e) = write_result.and_then(|()| std::fs::rename(&tmp_path, &self.path)) {
+                    let _ = std::fs::remove_file(&tmp_path);
+                    return Err(e);
+                }
+                Ok(())
+            }
+        }
     }
 }
 
@@ -1868,6 +1940,58 @@ mod tests {
         assert!(mem.undo_commit(id), "failed compact must not drop pending_commit");
         assert_eq!(mem.zh_unigram_count(&s, "测试"), 0.0);
 
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn wal_jobs_never_snapshot_undoable_commits_and_rebuild_failed_snapshots() {
+        let dir = std::env::temp_dir().join(format!("mei_wal_jobs_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let blocked = dir.join("blocked_is_dir");
+        std::fs::create_dir_all(&blocked).unwrap();
+        let wal = dir.join("user.wal");
+        let cfg = MemoryConfig {
+            compact_after_ops: 2,
+            ..MemoryConfig::default()
+        };
+        let learn = |mem: &mut UserMemory, word: &str, py: &str| {
+            mem.learn_commit(
+                None,
+                &[LearnedSegment {
+                    word: word.into(),
+                    lang: Lang::Zh,
+                    syllables: parse_pinyin_sequence(py).unwrap(),
+                }],
+                false,
+            );
+        };
+
+        let mut mem = UserMemory::open(&wal, cfg.clone()).unwrap();
+        learn(&mut mem, "测试", "ce shi");
+        learn(&mut mem, "输入", "shu ru");
+        // Compaction is due, but `输入` is still undoable: the job must not snapshot it.
+        mem.take_wal_job().expect("测试 is queued").execute().unwrap();
+        assert!(mem.undo_last_commit());
+
+        // A failed snapshot job is rebuilt from current state on the next take.
+        learn(&mut mem, "词一", "ci yi");
+        mem.confirm_last_commit();
+        mem.wal_path = Some(blocked.clone());
+        let job = mem.take_wal_job().expect("snapshot due");
+        assert!(job.execute().is_err());
+        mem.restore_wal_job(job);
+        mem.wal_path = Some(wal.clone());
+        mem.take_wal_job().expect("snapshot rebuilt").execute().unwrap();
+        drop(mem);
+
+        let reopened = UserMemory::open(&wal, cfg).unwrap();
+        let count = |word: &str, py: &str| {
+            reopened.zh_unigram_count(&parse_pinyin_sequence(py).unwrap(), word)
+        };
+        assert!(count("测试", "ce shi") > 0.5);
+        assert_eq!(count("输入", "shu ru"), 0.0);
+        assert!(count("词一", "ci yi") > 0.5);
+        drop(reopened);
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

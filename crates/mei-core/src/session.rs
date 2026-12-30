@@ -7,7 +7,7 @@ use crate::decoder::{
 };
 use crate::dict::{EnDict, ZhDict};
 use crate::lm::StaticLm;
-use crate::memory::{Lang, LearnedSegment, UserMemory};
+use crate::memory::{Lang, LearnedSegment, UserMemory, WalJob};
 use crate::syllable::{lookup_exact, lookup_prefix_range, FuzzyFlags};
 use crate::symbols::SymbolTable;
 use std::io;
@@ -138,6 +138,15 @@ impl Engine {
 
     pub fn flush_memory(&mut self) -> io::Result<()> {
         self.memory.flush()
+    }
+
+    /// See `UserMemory::take_wal_job` (for hosts persisting outside their engine lock).
+    pub fn take_wal_job(&mut self) -> Option<WalJob> {
+        self.memory.take_wal_job()
+    }
+
+    pub fn restore_wal_job(&mut self, job: WalJob) {
+        self.memory.restore_wal_job(job);
     }
 
     pub fn compact_memory(&mut self) -> io::Result<()> {
@@ -388,14 +397,11 @@ impl Session {
         self.last_was_digit = false;
     }
 
-    /// Handles window focus loss: clears active composition, flushes pending WAL lines to
-    /// disk immediately, closes the rollback window, and clears this session's context.
+    /// Handles window focus loss: clears active composition, closes the rollback window,
+    /// and clears this session's context (persistence is left to the memory's owner).
     pub fn on_focus_lost(&mut self, engine: &mut Engine) {
         self.clear();
-        let _ = engine.flush_memory();
-        self.recent_commit = None;
-        self.committed_history.clear();
-        self.last_was_digit = false;
+        self.reset_context(engine);
     }
 
     /// Notifies this session that the user deleted `deleted_chars` Unicode scalar values

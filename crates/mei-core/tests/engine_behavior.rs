@@ -1481,7 +1481,7 @@ fn low_prob_long_sentence_truncates_secondary_and_ranks_valid_prefixes() {
 }
 
 #[test]
-fn multi_session_isolation_commit_id_guard_and_focus_lost_flush() {
+fn multi_session_isolation_commit_id_guard_and_focus_lost_confirm() {
     let dir = std::env::temp_dir().join(format!("mei_multi_sess_{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
     let wal = dir.join("user.wal");
@@ -1532,7 +1532,7 @@ fn multi_session_isolation_commit_id_guard_and_focus_lost_flush() {
     assert_eq!(engine.memory().zh_unigram_count(&xie_syls, "写"), 0.0);
 
     // Session A commits "银行", starts composing "zhong", then loses focus:
-    // composition clears, WAL flushes immediately to disk, and rollback window closes.
+    // composition clears and the rollback window closes (commit is confirmed for persistence).
     for c in "yinhang".chars() {
         sess_a.push_char(c, &engine);
     }
@@ -1547,10 +1547,11 @@ fn multi_session_isolation_commit_id_guard_and_focus_lost_flush() {
     assert_eq!(sess_a.on_committed_backspace(1, &mut engine), None);
 
     let yinhang_syls = parse_pinyin_sequence("yin hang").unwrap();
+    engine.flush_memory().unwrap();
     let reopened = UserMemory::open(&wal, MemoryConfig::default()).unwrap();
     assert!(
         reopened.zh_unigram_count(&yinhang_syls, "银行") > 0.5,
-        "on_focus_lost must flush pending commit immediately to WAL"
+        "commit confirmed by focus loss must be persisted by the owner's flush"
     );
 
     let _ = std::fs::remove_dir_all(&dir);

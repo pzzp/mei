@@ -1,13 +1,13 @@
 //! Per-user Named Pipe IPC client connecting `mei_tsf.dll` to `mei-server.exe`.
 //!
 //! All failures degrade gracefully (`None`) so host applications never hang or lose
-//! keyboard input if `mei-server.exe` is unavailable or restarts mid-session.
+//! keyboard input if `mei-server.exe` is unavailable, stalls, or restarts mid-session:
+//! every request/response exchange is bounded by `IPC_TIMEOUT` via overlapped I/O.
 
 use std::ffi::OsString;
-use std::fs::File;
+use std::io::{self, Read, Write};
 use std::mem::size_of;
 use std::os::windows::ffi::{OsStrExt, OsStringExt};
-use std::os::windows::io::{FromRawHandle, RawHandle};
 use std::path::PathBuf;
 use std::thread;
 use std::time::{Duration, Instant};
@@ -17,18 +17,26 @@ use mei_ipc::{
     Request, Response,
 };
 use windows::Win32::Foundation::{
-    CloseHandle, GENERIC_READ, GENERIC_WRITE, HANDLE, HLOCAL, LocalFree,
+    CloseHandle, ERROR_IO_PENDING, GENERIC_READ, GENERIC_WRITE, HANDLE, HLOCAL, LocalFree,
+    WAIT_OBJECT_0,
 };
-use windows::Win32::Security::Authorization::ConvertSidToStringSidW;
-use windows::Win32::Security::{GetTokenInformation, TOKEN_QUERY, TOKEN_USER, TokenUser};
+use windows::Win32::Security::Authorization::{
+    ConvertSidToStringSidW, GetSecurityInfo, SE_KERNEL_OBJECT,
+};
+use windows::Win32::Security::{
+    GetTokenInformation, OWNER_SECURITY_INFORMATION, PSECURITY_DESCRIPTOR, PSID, TOKEN_QUERY,
+    TOKEN_USER, TokenUser,
+};
 use windows::Win32::Storage::FileSystem::{
-    CreateFileW, FILE_FLAGS_AND_ATTRIBUTES, FILE_SHARE_MODE, OPEN_EXISTING,
+    CreateFileW, FILE_FLAG_OVERLAPPED, FILE_SHARE_MODE, OPEN_EXISTING, ReadFile,
+    SECURITY_IDENTIFICATION, SECURITY_SQOS_PRESENT, WriteFile,
 };
+use windows::Win32::System::IO::{CancelIoEx, GetOverlappedResult, OVERLAPPED};
 use windows::Win32::System::LibraryLoader::GetModuleFileNameW;
 use windows::Win32::System::Pipes::WaitNamedPipeW;
 use windows::Win32::System::Threading::{
-    CREATE_NO_WINDOW, CreateProcessW, GetCurrentProcess, GetCurrentProcessId, OpenProcessToken,
-    PROCESS_INFORMATION, STARTUPINFOW,
+    CREATE_NO_WINDOW, CreateEventW, CreateProcessW, GetCurrentProcess, GetCurrentProcessId,
+    OpenProcessToken, PROCESS_INFORMATION, STARTUPINFOW, WaitForSingleObject,
 };
 use windows_core::{PCWSTR, PWSTR};
 
@@ -38,11 +46,102 @@ const PIPE_WAIT_MS: u32 = 150;
 const SPAWN_COOLDOWN: Duration = Duration::from_secs(5);
 const POST_SPAWN_RETRIES: usize = 3;
 const POST_SPAWN_RETRY_DELAY: Duration = Duration::from_millis(50);
+/// Upper bound for one request/response exchange on the host's UI thread. Normal
+/// round trips take well under 2 ms; on timeout the connection is dropped and the
+/// key passes through to the host.
+const IPC_TIMEOUT: Duration = Duration::from_millis(500);
+
+/// Overlapped (asynchronous) pipe handle whose reads and writes give up at `deadline`.
+struct PipeConn {
+    handle: HANDLE,
+    event: HANDLE,
+    deadline: Instant,
+}
+
+impl PipeConn {
+    fn io(&mut self, buf_ptr: *mut u8, len: usize, write: bool) -> io::Result<usize> {
+        let mut ov = OVERLAPPED {
+            hEvent: self.event,
+            ..Default::default()
+        };
+        let started = unsafe {
+            if write {
+                WriteFile(
+                    self.handle,
+                    Some(std::slice::from_raw_parts(buf_ptr, len)),
+                    None,
+                    Some(&mut ov),
+                )
+            } else {
+                ReadFile(
+                    self.handle,
+                    Some(std::slice::from_raw_parts_mut(buf_ptr, len)),
+                    None,
+                    Some(&mut ov),
+                )
+            }
+        };
+        if let Err(e) = started
+            && e.code() != ERROR_IO_PENDING.to_hresult()
+        {
+            return Err(io::Error::other(e));
+        }
+        let remaining_ms = self
+            .deadline
+            .saturating_duration_since(Instant::now())
+            .as_millis() as u32;
+        let mut transferred = 0u32;
+        if unsafe { WaitForSingleObject(self.event, remaining_ms) } != WAIT_OBJECT_0 {
+            unsafe {
+                let _ = CancelIoEx(self.handle, Some(&ov));
+                // Wait for the cancellation so `ov` and the buffer are no longer in use.
+                let _ = GetOverlappedResult(self.handle, &ov, &mut transferred, true);
+            }
+            return Err(io::Error::new(io::ErrorKind::TimedOut, "mei-server IPC timeout"));
+        }
+        unsafe { GetOverlappedResult(self.handle, &ov, &mut transferred, false) }
+            .map_err(io::Error::other)?;
+        Ok(transferred as usize)
+    }
+}
+
+impl Read for PipeConn {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        self.io(buf.as_mut_ptr(), buf.len(), false)
+    }
+}
+
+impl Write for PipeConn {
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        self.io(buf.as_ptr().cast_mut(), buf.len(), true)
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
+    }
+}
+
+impl Drop for PipeConn {
+    fn drop(&mut self) {
+        unsafe {
+            let _ = CloseHandle(self.handle);
+            let _ = CloseHandle(self.event);
+        }
+    }
+}
+
+/// One bounded request/response exchange.
+fn exchange(pipe: &mut PipeConn, req: &Request) -> io::Result<Response> {
+    pipe.deadline = Instant::now() + IPC_TIMEOUT;
+    mei_ipc::write_request(pipe, req)?;
+    mei_ipc::read_response(pipe)
+}
 
 /// Persistent per-TSF-instance IPC client for `mei-server.exe`.
 pub struct IpcClient {
     pipe_name_wide: Option<Vec<u16>>,
-    pipe: Option<File>,
+    user_sid: Option<String>,
+    pipe: Option<PipeConn>,
     session_id: Option<u64>,
     last_spawn_attempt: Option<Instant>,
     ui_less: bool,
@@ -53,6 +152,7 @@ impl Default for IpcClient {
     fn default() -> Self {
         Self {
             pipe_name_wide: None,
+            user_sid: None,
             pipe: None,
             session_id: None,
             last_spawn_attempt: None,
@@ -74,11 +174,7 @@ impl IpcClient {
         let req = build_req(session_id);
         let pipe = self.pipe.as_mut()?;
 
-        if mei_ipc::write_request(pipe, &req).is_err() {
-            self.disconnect();
-            return None;
-        }
-        match mei_ipc::read_response(pipe) {
+        match exchange(pipe, &req) {
             Ok(Response::Error(_)) => {
                 self.session_id = None;
                 None
@@ -219,10 +315,7 @@ impl IpcClient {
     /// Cleanly destroys the active server session (if any) and closes the pipe handle.
     pub fn destroy_session(&mut self) {
         if let (Some(mut pipe), Some(session_id)) = (self.pipe.take(), self.session_id.take()) {
-            let req = Request::DestroySession { session_id };
-            if mei_ipc::write_request(&mut pipe, &req).is_ok() {
-                let _ = mei_ipc::read_response(&mut pipe);
-            }
+            let _ = exchange(&mut pipe, &Request::DestroySession { session_id });
         } else {
             self.disconnect();
         }
@@ -248,11 +341,7 @@ impl IpcClient {
         let req = Request::CreateSession { client_pid };
         let pipe = self.pipe.as_mut()?;
 
-        if mei_ipc::write_request(pipe, &req).is_err() {
-            self.disconnect();
-            return None;
-        }
-        match mei_ipc::read_response(pipe) {
+        match exchange(pipe, &req) {
             Ok(Response::SessionCreated {
                 session_id,
                 input_mode,
@@ -264,9 +353,7 @@ impl IpcClient {
                         session_id,
                         ui_less: true,
                     };
-                    if mei_ipc::write_request(pipe, &ui_req).is_err()
-                        || mei_ipc::read_response(pipe).is_err()
-                    {
+                    if exchange(pipe, &ui_req).is_err() {
                         self.disconnect();
                         return None;
                     }
@@ -287,11 +374,13 @@ impl IpcClient {
             let mut wide: Vec<u16> = name.encode_utf16().collect();
             wide.push(0);
             self.pipe_name_wide = Some(wide);
+            self.user_sid = Some(sid);
         }
         let pipe_wide = self.pipe_name_wide.as_deref()?;
+        let user_sid = self.user_sid.as_deref()?;
 
-        if let Some(file) = open_pipe_with_wait(pipe_wide) {
-            self.pipe = Some(file);
+        if let Some(conn) = open_pipe_with_wait(pipe_wide, user_sid) {
+            self.pipe = Some(conn);
             return Some(());
         }
 
@@ -310,8 +399,8 @@ impl IpcClient {
 
         for _ in 0..POST_SPAWN_RETRIES {
             thread::sleep(POST_SPAWN_RETRY_DELAY);
-            if let Some(file) = open_pipe_with_wait(pipe_wide) {
-                self.pipe = Some(file);
+            if let Some(conn) = open_pipe_with_wait(pipe_wide, user_sid) {
+                self.pipe = Some(conn);
                 return Some(());
             }
         }
@@ -320,7 +409,10 @@ impl IpcClient {
     }
 }
 
-fn try_create_pipe_file(pipe_wide: &[u16]) -> Option<File> {
+/// Opens the pipe for overlapped I/O with identification-only impersonation (the server
+/// can never act as this client), and accepts it only if the pipe is owned by this user,
+/// so a squatter that pre-created the name cannot receive keystrokes.
+fn try_open_pipe(pipe_wide: &[u16], user_sid: &str) -> Option<PipeConn> {
     let handle = unsafe {
         CreateFileW(
             PCWSTR(pipe_wide.as_ptr()),
@@ -328,7 +420,7 @@ fn try_create_pipe_file(pipe_wide: &[u16]) -> Option<File> {
             FILE_SHARE_MODE(0),
             None,
             OPEN_EXISTING,
-            FILE_FLAGS_AND_ATTRIBUTES(0),
+            FILE_FLAG_OVERLAPPED | SECURITY_SQOS_PRESENT | SECURITY_IDENTIFICATION,
             None,
         )
     }
@@ -336,15 +428,58 @@ fn try_create_pipe_file(pipe_wide: &[u16]) -> Option<File> {
     if handle.is_invalid() {
         return None;
     }
-    Some(unsafe { File::from_raw_handle(handle.0 as RawHandle) })
+    let event = match unsafe { CreateEventW(None, true, false, PCWSTR::null()) } {
+        Ok(ev) => ev,
+        Err(_) => {
+            let _ = unsafe { CloseHandle(handle) };
+            return None;
+        }
+    };
+    let conn = PipeConn {
+        handle,
+        event,
+        deadline: Instant::now(),
+    };
+    (pipe_owner_sid(handle)?.as_str() == user_sid).then_some(conn)
 }
 
-fn open_pipe_with_wait(pipe_wide: &[u16]) -> Option<File> {
-    if let Some(file) = try_create_pipe_file(pipe_wide) {
-        return Some(file);
+fn pipe_owner_sid(handle: HANDLE) -> Option<String> {
+    let mut owner = PSID::default();
+    let mut sd = PSECURITY_DESCRIPTOR::default();
+    let status = unsafe {
+        GetSecurityInfo(
+            handle,
+            SE_KERNEL_OBJECT,
+            OWNER_SECURITY_INFORMATION,
+            Some(&mut owner),
+            None,
+            None,
+            None,
+            Some(&mut sd),
+        )
+    };
+    if status.is_err() {
+        return None;
+    }
+    let mut sid_pwstr = PWSTR::null();
+    let sid = unsafe { ConvertSidToStringSidW(owner, &mut sid_pwstr) }
+        .ok()
+        .and_then(|()| unsafe { sid_pwstr.to_string() }.ok());
+    unsafe {
+        if !sid_pwstr.is_null() {
+            let _ = LocalFree(Some(HLOCAL(sid_pwstr.0.cast())));
+        }
+        let _ = LocalFree(Some(HLOCAL(sd.0)));
+    }
+    sid
+}
+
+fn open_pipe_with_wait(pipe_wide: &[u16], user_sid: &str) -> Option<PipeConn> {
+    if let Some(conn) = try_open_pipe(pipe_wide, user_sid) {
+        return Some(conn);
     }
     if unsafe { WaitNamedPipeW(PCWSTR(pipe_wide.as_ptr()), PIPE_WAIT_MS) }.as_bool() {
-        return try_create_pipe_file(pipe_wide);
+        return try_open_pipe(pipe_wide, user_sid);
     }
     None
 }

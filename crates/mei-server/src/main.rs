@@ -251,15 +251,22 @@ fn run_windows() -> Result<(), Box<dyn std::error::Error>> {
 
     let mut config = ServerConfig::load(&config_path);
     if let Some(ps) = args.page_size {
-        config.page_size = ps.clamp(1, mei_ipc::MAX_CANDIDATES_PER_PAGE);
+        config.page_size = ps.clamp(mei_ipc::MIN_CANDIDATES_PER_PAGE, mei_ipc::MAX_CANDIDATES_PER_PAGE);
     }
 
     let engine = load_engine(&data_dir, &wal_path, &auto_exts, &args.ext_dicts)?;
-    let dispatcher = Arc::new(Mutex::new(ServerDispatcher::with_config(engine, config)));
+    let dispatcher = Arc::new(Mutex::new(ServerDispatcher::with_config(
+        engine,
+        config,
+        Some(config_path.clone()),
+    )));
     let shutdown = Arc::new(AtomicBool::new(false));
+    let wal_io = Arc::new(Mutex::new(()));
+    spawn_wal_writer(Arc::clone(&dispatcher), Arc::clone(&wal_io), Arc::clone(&shutdown))?;
 
     let window = ui_win::CandidateWindow::create(
         Arc::clone(&dispatcher),
+        Arc::clone(&wal_io),
         Arc::clone(&shutdown),
         config_path,
     )?;
@@ -274,10 +281,62 @@ fn run_windows() -> Result<(), Box<dyn std::error::Error>> {
     ui_win::run_message_loop(window);
 
     shutdown.store(true, Ordering::Release);
+    let _io = wal_io.lock().unwrap_or_else(|e| e.into_inner());
     let _ = dispatcher
         .lock()
         .unwrap_or_else(|e| e.into_inner())
         .shutdown();
+    Ok(())
+}
+
+/// Polling interval of the WAL writer, and its back-off after a failed write.
+#[cfg(windows)]
+const WAL_WRITE_INTERVAL: std::time::Duration = std::time::Duration::from_millis(500);
+#[cfg(windows)]
+const WAL_RETRY_BACKOFF: std::time::Duration = std::time::Duration::from_secs(5);
+
+/// Single background writer of `user.wal`: takes each persistence job under the dispatcher
+/// lock (cheap, no I/O) and executes it outside, so no keystroke ever waits on disk or fsync.
+/// Holding `wal_io` across take + execute keeps jobs ordered with the synchronous flushes at
+/// shutdown (lock order everywhere: `wal_io` -> `dispatcher`).
+#[cfg(windows)]
+fn spawn_wal_writer(
+    dispatcher: std::sync::Arc<std::sync::Mutex<mei_server::dispatcher::ServerDispatcher>>,
+    wal_io: std::sync::Arc<std::sync::Mutex<()>>,
+    shutdown: std::sync::Arc<std::sync::atomic::AtomicBool>,
+) -> std::io::Result<()> {
+    use std::sync::atomic::Ordering;
+    std::thread::Builder::new()
+        .name("mei-wal-writer".into())
+        .spawn(move || {
+            let mut wait = WAL_WRITE_INTERVAL;
+            loop {
+                std::thread::sleep(wait);
+                if shutdown.load(Ordering::Acquire) {
+                    break;
+                }
+                let _io = wal_io.lock().unwrap_or_else(|e| e.into_inner());
+                let job = dispatcher
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .engine_mut()
+                    .take_wal_job();
+                let Some(job) = job else {
+                    continue;
+                };
+                wait = match job.execute() {
+                    Ok(()) => WAL_WRITE_INTERVAL,
+                    Err(_) => {
+                        dispatcher
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner())
+                            .engine_mut()
+                            .restore_wal_job(job);
+                        WAL_RETRY_BACKOFF
+                    }
+                };
+            }
+        })?;
     Ok(())
 }
 

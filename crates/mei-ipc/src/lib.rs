@@ -7,6 +7,8 @@ use std::io::{self, Read, Write};
 
 pub const PROTOCOL_VERSION: u8 = 1;
 pub const MAX_FRAME_LEN: usize = 64 * 1024;
+/// Candidates-per-page range shared by config, CLI flags and the menu (5 / 7 / 9).
+pub const MIN_CANDIDATES_PER_PAGE: usize = 5;
 pub const MAX_CANDIDATES_PER_PAGE: usize = 9;
 
 /// Marker placed in `SendInput` `dwExtraInfo` of the synthetic digit key injected when a
@@ -263,6 +265,29 @@ pub enum Request {
         x: i32,
         y: i32,
     },
+}
+
+impl Request {
+    /// Session this request acts on (`None` only for `CreateSession`). The server only
+    /// serves sessions created on the same connection.
+    pub fn session_id(&self) -> Option<u64> {
+        match *self {
+            Self::CreateSession { .. } => None,
+            Self::DestroySession { session_id }
+            | Self::KeyEvent { session_id, .. }
+            | Self::UpdateCaretRect { session_id, .. }
+            | Self::FocusChanged { session_id, .. }
+            | Self::CommittedBackspace { session_id, .. }
+            | Self::ContextReset { session_id }
+            | Self::SetInputMode { session_id, .. }
+            | Self::ForgetCandidate { session_id, .. }
+            | Self::SetUiLess { session_id, .. }
+            | Self::GetCandidates { session_id }
+            | Self::GetMenuState { session_id }
+            | Self::ExecuteMenuCommand { session_id, .. }
+            | Self::OpenMenu { session_id, .. } => Some(session_id),
+        }
+    }
 }
 
 /// Compact active candidate page returned to TSF UI-less clients (`ITfCandidateListUIElement`).

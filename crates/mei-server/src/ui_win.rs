@@ -187,6 +187,7 @@ impl CandidateWindow {
     /// and the system tray configuration icon.
     pub fn create(
         dispatcher: Arc<Mutex<ServerDispatcher>>,
+        wal_io: Arc<Mutex<()>>,
         shutdown: Arc<AtomicBool>,
         config_path: PathBuf,
     ) -> io::Result<Self> {
@@ -371,6 +372,7 @@ impl CandidateWindow {
                 last_target_hwnd,
                 shared_state,
                 dispatcher,
+                wal_io,
                 shutdown,
                 config_path,
                 tray_menu_open: Cell::new(false),
@@ -540,6 +542,9 @@ struct WindowState {
     last_target_hwnd: Arc<AtomicIsize>,
     shared_state: Arc<Mutex<CandidateWindowState>>,
     dispatcher: Arc<Mutex<ServerDispatcher>>,
+    /// Serializes synchronous WAL flushes with the background WAL writer
+    /// (lock order: `wal_io` -> `dispatcher`).
+    wal_io: Arc<Mutex<()>>,
     shutdown: Arc<AtomicBool>,
     config_path: PathBuf,
     tray_menu_open: Cell<bool>,
@@ -551,6 +556,7 @@ struct WindowState {
 impl WindowState {
     fn flush_shutdown(&self) {
         self.shutdown.store(true, Ordering::Release);
+        let _io = self.wal_io.lock().unwrap_or_else(|e| e.into_inner());
         let _ = self
             .dispatcher
             .lock()
@@ -559,6 +565,7 @@ impl WindowState {
     }
 
     fn flush_memory(&self) {
+        let _io = self.wal_io.lock().unwrap_or_else(|e| e.into_inner());
         let _ = self
             .dispatcher
             .lock()
@@ -1284,7 +1291,6 @@ fn execute_menu_command(state: &WindowState, hwnd: HWND, cmd: u32) {
     }
 
     if changed {
-        let _ = cfg.save(&state.config_path);
         let next_ui = state
             .dispatcher
             .lock()

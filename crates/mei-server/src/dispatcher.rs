@@ -13,6 +13,7 @@ use mei_ipc::{
     KeyModifiers, KeyResponse, MenuStateWire, PageKeysWire, PreeditPayload, Request, Response,
 };
 use std::collections::HashMap;
+use std::path::PathBuf;
 
 // Standard Windows Virtual-Key codes (winuser.h), kept as plain constants so
 // `dispatcher.rs` compiles and tests identically on Linux and Windows.
@@ -97,6 +98,8 @@ pub struct ServerDispatcher {
     active_session: Option<u64>,
     next_session_id: u64,
     config: ServerConfig,
+    /// Where `apply_config` persists the configuration (`None` in tests).
+    config_path: Option<PathBuf>,
     /// Global synchronized input mode (`Zh` pinyin composition vs `En` direct keyboard pass-through),
     /// matching default Windows 11 Microsoft Pinyin behavior across windows and sessions.
     input_mode: InputMode,
@@ -114,11 +117,18 @@ impl ServerDispatcher {
                 page_size,
                 ..ServerConfig::default()
             },
+            None,
         )
     }
 
-    pub fn with_config(mut engine: Engine, mut config: ServerConfig) -> Self {
-        config.page_size = config.page_size.clamp(1, mei_ipc::MAX_CANDIDATES_PER_PAGE);
+    pub fn with_config(
+        mut engine: Engine,
+        mut config: ServerConfig,
+        config_path: Option<PathBuf>,
+    ) -> Self {
+        config.page_size = config
+            .page_size
+            .clamp(mei_ipc::MIN_CANDIDATES_PER_PAGE, mei_ipc::MAX_CANDIDATES_PER_PAGE);
         engine.config.dag.fuzzy = config.fuzzy;
         Self {
             engine,
@@ -126,6 +136,7 @@ impl ServerDispatcher {
             active_session: None,
             next_session_id: 1,
             config,
+            config_path,
             input_mode: InputMode::Zh,
             armed_click: None,
         }
@@ -158,15 +169,14 @@ impl ServerDispatcher {
     }
 
     /// Updates global input mode across all active sessions and returns a UI snapshot
-    /// with `mode_changed` set when the mode actually changed.
+    /// with `mode_changed` set when the mode actually changed. Never discards text: an
+    /// in-progress composition keeps composing until committed (only the keyboard Shift
+    /// toggle additionally commits the raw letters first, like Microsoft Pinyin).
     pub fn set_global_input_mode(&mut self, mode: InputMode) -> CandidateWindowState {
         let changed = self.input_mode != mode;
         self.input_mode = mode;
         for cs in self.sessions.values_mut() {
             cs.bare_shift_pending = false;
-            if mode == InputMode::En && cs.session.is_composing() {
-                cs.session.clear();
-            }
             cs.session.set_input_mode(mode, &mut self.engine);
         }
         let mut ui = self
@@ -197,9 +207,15 @@ impl ServerDispatcher {
         &self.config
     }
 
-    /// Applies updated configuration live to the engine and all active sessions.
+    /// Applies updated configuration live to the engine and all active sessions, and
+    /// persists it (single owner of the configuration file).
     pub fn apply_config(&mut self, mut config: ServerConfig) -> Option<CandidateWindowState> {
-        config.page_size = config.page_size.clamp(1, mei_ipc::MAX_CANDIDATES_PER_PAGE);
+        config.page_size = config
+            .page_size
+            .clamp(mei_ipc::MIN_CANDIDATES_PER_PAGE, mei_ipc::MAX_CANDIDATES_PER_PAGE);
+        if let Some(path) = &self.config_path {
+            let _ = config.save(path);
+        }
         let needs_redecode = self.config.fuzzy != config.fuzzy;
         self.engine.config.dag.fuzzy = config.fuzzy;
         for cs in self.sessions.values_mut() {
@@ -232,7 +248,6 @@ impl ServerDispatcher {
             return None;
         }
         cs.session.forget_in_page(index_in_page, &mut self.engine)?;
-        let _ = self.engine.flush_memory();
         Some(self.build_ui_state(session_id))
     }
 
@@ -527,13 +542,7 @@ impl ServerDispatcher {
                 InputMode::Zh => InputMode::En,
                 InputMode::En => InputMode::Zh,
             };
-            self.input_mode = new_mode;
-            for other in self.sessions.values_mut() {
-                other.bare_shift_pending = false;
-                other.session.set_input_mode(new_mode, &mut self.engine);
-            }
-            let mut ui = self.build_ui_state(session_id);
-            ui.mode_changed = true;
+            let ui = self.set_global_input_mode(new_mode);
             return (
                 Response::Key(KeyResponse {
                     eaten: true,
@@ -573,12 +582,15 @@ impl ServerDispatcher {
             && !modifiers.alt()
             && !modifiers.win()
         {
-            let cs = self.sessions.get_mut(&session_id).unwrap();
-            let mode = mode_to_wire(cs.session.input_mode());
-            if !test_only {
-                let next = !cs.session.full_width_punct();
-                cs.session.set_full_width_punct(next);
-            }
+            let mode = mode_to_wire(self.sessions[&session_id].session.input_mode());
+            // Global setting with one source of truth (menu checkmark, new windows, config file).
+            let ui = if test_only {
+                None
+            } else {
+                let mut cfg = self.config.clone();
+                cfg.full_width_punct = !cfg.full_width_punct;
+                self.apply_config(cfg)
+            };
             return (
                 Response::Key(KeyResponse {
                     eaten: true,
@@ -586,7 +598,7 @@ impl ServerDispatcher {
                     preedit: self.build_preedit(session_id),
                     input_mode: mode,
                 }),
-                None,
+                ui,
             );
         }
 
@@ -1158,6 +1170,10 @@ mod tests {
     use mei_dictc::{build_zh_dict, ZhBuildOptions, ZhEntry};
 
     fn make_dispatcher() -> ServerDispatcher {
+        make_dispatcher_with_page_size(7)
+    }
+
+    fn make_dispatcher_with_page_size(page_size: usize) -> ServerDispatcher {
         let entries = vec![
             ZhEntry {
                 word: "你好".into(),
@@ -1189,7 +1205,7 @@ mod tests {
             UserMemory::in_memory(MemoryConfig::default()),
             DecoderConfig::default(),
         );
-        ServerDispatcher::new(engine, 7)
+        ServerDispatcher::new(engine, page_size)
     }
 
     fn send_key(
@@ -1266,6 +1282,45 @@ mod tests {
             "click must select candidate 1, raw before={raw_before:?} after={raw_after:?}"
         );
         assert_ne!(raw_after, format!("{raw_before}1"));
+    }
+
+    #[test]
+    fn menu_mode_switch_keeps_composition_and_punct_toggle_is_global() {
+        let mut d = make_dispatcher();
+        let (Response::SessionCreated { session_id: s1, .. }, _) =
+            d.handle(Request::CreateSession { client_pid: 40 })
+        else {
+            panic!();
+        };
+
+        // Ctrl+. flips the one global setting: menu state, live sessions and new sessions.
+        assert!(d.menu_state().full_width_punct);
+        send_key(&mut d, s1, VK_OEM_PERIOD, Some('.'), KeyModifiers(KeyModifiers::CTRL));
+        assert!(!d.menu_state().full_width_punct);
+        assert!(!d.sessions[&s1].session.full_width_punct());
+        let (Response::SessionCreated { session_id: s2, .. }, _) =
+            d.handle(Request::CreateSession { client_pid: 41 })
+        else {
+            panic!();
+        };
+        assert!(!d.sessions[&s2].session.full_width_punct());
+
+        // Language-bar / menu mode switch never discards an in-progress composition.
+        for c in "nihao".chars() {
+            send_key(&mut d, s1, c.to_ascii_uppercase() as u16, Some(c), KeyModifiers::default());
+        }
+        d.set_global_input_mode(InputMode::En);
+        assert!(d.sessions[&s1].session.is_composing());
+        let (kr, _) = send_key(&mut d, s1, VK_SPACE, Some(' '), KeyModifiers::default());
+        assert_eq!(kr.commit_text.as_deref(), Some("你好"));
+        let (k_a, _) = send_key(&mut d, s1, b'A' as u16, Some('a'), KeyModifiers::default());
+        assert!(!k_a.eaten, "after the composition ends, En mode passes keys through");
+    }
+
+    #[test]
+    fn page_size_uses_one_shared_range() {
+        let d = make_dispatcher_with_page_size(3);
+        assert_eq!(usize::from(d.menu_state().page_size), mei_ipc::MIN_CANDIDATES_PER_PAGE);
     }
 
     #[test]
@@ -1474,7 +1529,7 @@ mod tests {
             page_size: 5,
             ..ServerConfig::default()
         };
-        let mut d = ServerDispatcher::with_config(engine, cfg);
+        let mut d = ServerDispatcher::with_config(engine, cfg, None);
         let (Response::SessionCreated { session_id: sid, .. }, _) =
             d.handle(Request::CreateSession { client_pid: 1 })
         else {

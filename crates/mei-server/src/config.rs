@@ -92,7 +92,7 @@ impl ServerConfig {
                 }
                 "page_size" => {
                     if let Ok(n) = val.parse::<usize>() {
-                        cfg.page_size = n.clamp(5, 9);
+                        cfg.page_size = n.clamp(mei_ipc::MIN_CANDIDATES_PER_PAGE, mei_ipc::MAX_CANDIDATES_PER_PAGE);
                     }
                 }
                 "fuzzy" => match val.to_ascii_lowercase().as_str() {
@@ -131,7 +131,7 @@ impl ServerConfig {
              # 中文全角标点: true / false\n\
              full_width_punct = {}\n",
             self.page_keys.as_str(),
-            self.page_size.clamp(5, 9),
+            self.page_size.clamp(mei_ipc::MIN_CANDIDATES_PER_PAGE, mei_ipc::MAX_CANDIDATES_PER_PAGE),
             fuzzy,
             self.full_width_punct,
         )
