@@ -777,6 +777,11 @@ impl Session {
             self.clear();
             return Some(committed);
         }
+        if cand.kind == CandidateKind::RawAscii {
+            // The raw candidate is the verbatim remaining buffer: same contract as `Enter`,
+            // including the `is_learnable_en_token` guard on English learning.
+            return self.commit_raw(engine);
+        }
 
         let prev_offset = self.consumed_offset;
         let mut next_offset = prev_offset + cand.consumed_bytes;

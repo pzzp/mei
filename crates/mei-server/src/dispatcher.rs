@@ -100,6 +100,10 @@ pub struct ServerDispatcher {
     /// Global synchronized input mode (`Zh` pinyin composition vs `En` direct keyboard pass-through),
     /// matching default Windows 11 Microsoft Pinyin behavior across windows and sessions.
     input_mode: InputMode,
+    /// `(session_id, index_in_page)` armed by a popup click. The click reaches the host as a
+    /// synthetic digit key (only the TSF client can edit the document), and this marker makes
+    /// that digit select the candidate even when the buffer ends with a tech-token tail.
+    armed_click: Option<(u64, usize)>,
 }
 
 impl ServerDispatcher {
@@ -123,6 +127,7 @@ impl ServerDispatcher {
             next_session_id: 1,
             config,
             input_mode: InputMode::Zh,
+            armed_click: None,
         }
     }
 
@@ -253,6 +258,17 @@ impl ServerDispatcher {
             cs.session.on_focus_lost(&mut self.engine);
         }
         self.engine.flush_memory()
+    }
+
+    /// Persists confirmed user memory without touching live sessions (e.g. on
+    /// `WM_QUERYENDSESSION`, where the user may still cancel the shutdown).
+    pub fn flush_memory(&mut self) -> std::io::Result<()> {
+        self.engine.flush_memory()
+    }
+
+    /// Arms the next digit key of the active session as a click on `index_in_page`.
+    pub fn arm_candidate_click(&mut self, index_in_page: usize) {
+        self.armed_click = self.active_session.map(|sid| (sid, index_in_page));
     }
 
     /// Destroys all sessions belonging to a disconnected client pipe / PID.
@@ -446,6 +462,16 @@ impl ServerDispatcher {
             return (Response::Error("unknown session".into()), None);
         }
         self.active_session = Some(session_id);
+        // Any executed key-down consumes the click marker, so a click whose synthetic
+        // digit never arrived cannot hijack a later real digit.
+        let clicked_idx = if is_key_up || test_only {
+            None
+        } else {
+            self.armed_click
+                .take()
+                .filter(|&(sid, _)| sid == session_id)
+                .map(|(_, idx)| idx)
+        };
 
         // 1. Bare Shift tap detection (Shift down -> Shift up with no intervening key).
         if is_shift_vk(vk) {
@@ -566,7 +592,7 @@ impl ServerDispatcher {
 
         let composing = self.sessions[&session_id].session.is_composing();
         if composing {
-            self.handle_composing_key(session_id, vk, ch, modifiers, test_only)
+            self.handle_composing_key(session_id, vk, ch, modifiers, test_only, clicked_idx)
         } else {
             self.handle_idle_key(session_id, vk, ch, modifiers, test_only)
         }
@@ -689,6 +715,7 @@ impl ServerDispatcher {
         ch: Option<char>,
         modifiers: KeyModifiers,
         test_only: bool,
+        clicked_idx: Option<usize>,
     ) -> (Response, Option<CandidateWindowState>) {
         let mode_w = mode_to_wire(self.sessions[&session_id].session.input_mode());
 
@@ -945,12 +972,14 @@ impl ServerDispatcher {
                 return Self::eaten_test(mode_w);
             }
             let cs = self.sessions.get_mut(&session_id).unwrap();
-            let continue_digit = cs
-                .session
-                .raw_input()
-                .as_bytes()
-                .last()
-                .is_some_and(|b| b.is_ascii_digit() || matches!(b, b'-' | b'+' | b'_' | b'#'));
+            let clicked = c != '0' && clicked_idx == Some((c as u8 - b'1') as usize);
+            let continue_digit = !clicked
+                && cs
+                    .session
+                    .raw_input()
+                    .as_bytes()
+                    .last()
+                    .is_some_and(|b| b.is_ascii_digit() || matches!(b, b'-' | b'+' | b'_' | b'#'));
             if continue_digit {
                 cs.session.push_char(c, &self.engine);
                 return self.finish_composing_response(session_id, None);
@@ -1197,6 +1226,46 @@ mod tests {
             panic!("expected KeyResponse");
         };
         (kr, ui)
+    }
+
+    #[test]
+    fn candidate_click_selects_even_after_tech_token_tail() {
+        let mut d = make_dispatcher();
+        let (Response::SessionCreated { session_id: sid, .. }, _) =
+            d.handle(Request::CreateSession { client_pid: 150 })
+        else {
+            panic!();
+        };
+        let digit = |c: char| (c as u16, Some(c));
+        for c in "ni-".chars() {
+            let vk = if c == '-' { VK_OEM_MINUS } else { c.to_ascii_uppercase() as u16 };
+            send_key(&mut d, sid, vk, Some(c), KeyModifiers::default());
+        }
+
+        // A real digit after a tech-token tail continues the token (`ni-1`).
+        let (vk1, ch1) = digit('1');
+        send_key(&mut d, sid, vk1, ch1, KeyModifiers::default());
+        assert!(d.sessions[&sid].session.raw_input().ends_with("-1"));
+
+        // An armed click whose synthetic digit is preempted by another key-down is dropped.
+        d.arm_candidate_click(0);
+        send_key(&mut d, sid, VK_OEM_MINUS, Some('-'), KeyModifiers::default());
+        let (vk2, ch2) = digit('2');
+        send_key(&mut d, sid, vk2, ch2, KeyModifiers::default());
+        assert!(d.sessions[&sid].session.raw_input().ends_with("-1-2"));
+
+        // A popup click arrives as the synthetic digit `idx + 1` and must select, not append.
+        let raw_before = d.sessions[&sid].session.raw_input().to_string();
+        d.arm_candidate_click(0);
+        let (vk3, ch3) = digit('1');
+        let (kr, _) = send_key(&mut d, sid, vk3, ch3, KeyModifiers::default());
+        assert!(kr.eaten);
+        let raw_after = d.sessions[&sid].session.raw_input().to_string();
+        assert!(
+            kr.commit_text.is_some() || d.sessions[&sid].session.remaining_input().len() < raw_before.len(),
+            "click must select candidate 1, raw before={raw_before:?} after={raw_after:?}"
+        );
+        assert_ne!(raw_after, format!("{raw_before}1"));
     }
 
     #[test]

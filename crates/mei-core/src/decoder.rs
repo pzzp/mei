@@ -748,13 +748,18 @@ fn collect_en_edges<'a>(
                     };
                     let short_pen =
                         en_short_penalty(span_len, explicit_en_case, whole_input, user_count, cfg);
+                    // Typed uppercase is an explicit casing signal: an all-lowercase dictionary
+                    // form (`hello`, `rust`) yields to the typed spelling (`Hello`, `Rust`),
+                    // while an intrinsically cased form (`GitHub`, `iPhone`) keeps priority.
+                    let word_is_cased = word.bytes().any(|b| b.is_ascii_uppercase());
+                    let case_pen = if has_upper && !word_is_cased { -0.15 } else { 0.0 };
                     lattice.insert(
                         start,
                         end,
                         word,
                         Lang::En,
                         &[],
-                        base_ln,
+                        base_ln + case_pen,
                         short_pen,
                         user_count,
                         explicit_en_case,
@@ -772,13 +777,14 @@ fn collect_en_edges<'a>(
                             } else {
                                 0.0
                             };
+                            let typed_pen = if word_is_cased { -0.15 } else { 0.0 };
                             lattice.insert(
                                 start,
                                 end,
                                 typed,
                                 Lang::En,
                                 &[],
-                                base_ln - 0.15,
+                                base_ln + typed_pen,
                                 0.0,
                                 uc,
                                 true,

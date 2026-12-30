@@ -557,6 +557,14 @@ impl WindowState {
             .unwrap_or_else(|e| e.into_inner())
             .shutdown();
     }
+
+    fn flush_memory(&self) {
+        let _ = self
+            .dispatcher
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .flush_memory();
+    }
 }
 
 fn select_font_family(dwrite: &IDWriteFactory) -> &'static str {
@@ -1750,6 +1758,11 @@ unsafe extern "system" fn wnd_proc(
             let state = unsafe { &*ptr };
             hide_candidate_menu(state);
             if let Some((idx, _)) = hit_test_candidate(state, lparam) {
+                state
+                    .dispatcher
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .arm_candidate_click(idx);
                 send_synthetic_digit(idx);
             }
             LRESULT(0)
@@ -1779,7 +1792,9 @@ unsafe extern "system" fn wnd_proc(
             LRESULT(0)
         }
         WM_QUERYENDSESSION => {
-            unsafe { &*ptr }.flush_shutdown();
+            // Only persist here: the user may still cancel the shutdown, so the server must
+            // keep serving. Stopping happens on `WM_ENDSESSION(TRUE)` / `WM_CLOSE`.
+            unsafe { &*ptr }.flush_memory();
             LRESULT(1)
         }
         WM_ENDSESSION => {

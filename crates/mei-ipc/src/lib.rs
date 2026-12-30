@@ -9,8 +9,9 @@ pub const PROTOCOL_VERSION: u8 = 1;
 pub const MAX_FRAME_LEN: usize = 64 * 1024;
 pub const MAX_CANDIDATES_PER_PAGE: usize = 9;
 
-/// Marker placed in `SendInput` `dwExtraInfo` when the server popup triggers a
-/// candidate selection click, so `mei-tsf` treats it identically to a normal digit key.
+/// Marker placed in `SendInput` `dwExtraInfo` of the synthetic digit key injected when a
+/// popup candidate is clicked. The click itself is armed server-side
+/// (`ServerDispatcher::arm_candidate_click`), so that digit always selects the candidate.
 pub const SYNTHETIC_CLICK_EXTRA_INFO: usize = 0x4D45_4931; // "MEI1"
 
 /// Shared command IDs for the Windows taskbar `中`/`英` right-click menu.

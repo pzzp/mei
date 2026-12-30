@@ -166,6 +166,9 @@ pub struct UserMemory {
     tombstone_words: HashSet<String>,
     /// Unconfirmed last commit held for 1-turn rollback and deferred WAL append.
     pending_commit: Option<PendingCommit>,
+    /// Confirmed WAL lines whose append has not yet succeeded (e.g. transient sharing
+    /// violation). Retried in order before any later line and subsumed by `compact()`.
+    wal_backlog: Vec<String>,
     wal_path: Option<PathBuf>,
     wal_ops: usize,
 }
@@ -197,6 +200,7 @@ impl UserMemory {
             tombstones: HashSet::new(),
             tombstone_words: HashSet::new(),
             pending_commit: None,
+            wal_backlog: Vec::new(),
             wal_path: None,
             wal_ops: 0,
         })
@@ -207,11 +211,17 @@ impl UserMemory {
     }
 
     /// Loads an existing WAL file (if present) and attaches it for future appends.
+    /// A torn tail (final record without `\n`, e.g. power loss mid-append) is ignored
+    /// and truncated so later appends never merge into it.
     pub fn open<P: AsRef<Path>>(path: P, cfg: MemoryConfig) -> io::Result<Self> {
         let mut mem = Self::try_in_memory(cfg)?;
         let p = path.as_ref().to_path_buf();
         if p.exists() {
-            mem.replay_wal(&p)?;
+            let complete_len = mem.replay_wal(&p)?;
+            let file = OpenOptions::new().write(true).open(&p)?;
+            if file.metadata()?.len() > complete_len {
+                file.set_len(complete_len)?;
+            }
         }
         mem.wal_path = Some(p);
         Ok(mem)
@@ -702,25 +712,26 @@ impl UserMemory {
         Some(commit_id)
     }
 
-    /// Explicitly flushes any unconfirmed `pending_commit` WAL lines to disk, triggers
-    /// auto-compaction once `compact_after_ops` is reached, and closes the rollback window.
-    /// If appending to the WAL fails, `pending_commit` is preserved so the caller can retry.
+    /// Closes the rollback window of any `pending_commit` and appends all confirmed WAL
+    /// lines (backlog first), triggering auto-compaction once `compact_after_ops` is reached.
+    /// On append failure the lines stay queued in `wal_backlog` and are retried by the next
+    /// `flush` (or subsumed by a successful `compact`), so no confirmed commit is lost.
     pub fn flush(&mut self) -> io::Result<()> {
-        let Some(pending) = self.pending_commit.take() else {
-            return Ok(());
-        };
-        if let Err(e) = self.write_wal_lines(&pending.wal_lines) {
-            self.pending_commit = Some(pending);
-            return Err(e);
+        if let Some(pending) = self.pending_commit.take() {
+            self.wal_backlog.extend(pending.wal_lines);
         }
+        if self.wal_backlog.is_empty() {
+            return Ok(());
+        }
+        self.write_wal_backlog()?;
         if self.wal_ops >= self.cfg.compact_after_ops {
             self.compact()?;
         }
         Ok(())
     }
 
-    /// Confirms the most recent `learn_commit`, flushing its deferred WAL lines to disk
-    /// and finalizing it so subsequent backspaces cannot roll it back.
+    /// Confirms the most recent `learn_commit` so subsequent backspaces cannot roll it back.
+    /// Disk failures are not lost: they remain in `wal_backlog` for the next `flush`.
     pub fn confirm_last_commit(&mut self) {
         let _ = self.flush();
     }
@@ -900,16 +911,15 @@ impl UserMemory {
         if word.is_empty() {
             return;
         }
-        self.confirm_last_commit();
-        self.pending_commit = None;
+        if let Some(pending) = self.pending_commit.take() {
+            self.wal_backlog.extend(pending.wal_lines);
+        }
         self.now_tick += 1;
         let tick = self.now_tick;
         self.apply_forget(word);
 
-        let line = format!("D\t{tick}\t{}", escape_tsv(word));
-        if self.write_wal_lines(&[line]).is_ok() && self.wal_ops >= self.cfg.compact_after_ops {
-            let _ = self.compact();
-        }
+        self.wal_backlog.push(format!("D\t{tick}\t{}", escape_tsv(word)));
+        let _ = self.flush();
     }
 
     /// Shared state transition for both online `forget_word` and WAL replay `"D"`.
@@ -1091,11 +1101,11 @@ impl UserMemory {
         );
     }
 
-    fn write_wal_lines(&mut self, lines: &[String]) -> io::Result<()> {
-        if lines.is_empty() {
-            return Ok(());
-        }
+    /// Appends `wal_backlog` as complete `\n`-terminated records in a single write.
+    /// A partially failed write is truncated back so a torn record never precedes the retry.
+    fn write_wal_backlog(&mut self) -> io::Result<()> {
         let Some(ref path) = self.wal_path else {
+            self.wal_backlog.clear();
             return Ok(());
         };
         if let Some(parent) = path.parent()
@@ -1103,15 +1113,20 @@ impl UserMemory {
         {
             std::fs::create_dir_all(parent)?;
         }
-        let total_len: usize = lines.iter().map(|l| l.len() + 1).sum();
+        let total_len: usize = self.wal_backlog.iter().map(|l| l.len() + 1).sum();
         let mut payload = String::with_capacity(total_len);
-        for line in lines {
+        for line in &self.wal_backlog {
             payload.push_str(line);
             payload.push('\n');
         }
         let mut file = OpenOptions::new().create(true).append(true).open(path)?;
-        file.write_all(payload.as_bytes())?;
-        self.wal_ops += lines.len();
+        let start_len = file.metadata()?.len();
+        if let Err(e) = file.write_all(payload.as_bytes()) {
+            let _ = file.set_len(start_len);
+            return Err(e);
+        }
+        self.wal_ops += self.wal_backlog.len();
+        self.wal_backlog.clear();
         Ok(())
     }
 
@@ -1241,21 +1256,27 @@ impl UserMemory {
         });
         self.recompute_totals();
         self.pending_commit = None;
+        self.wal_backlog.clear();
         self.wal_ops = 0;
         Ok(())
     }
 
-    fn replay_wal(&mut self, path: &Path) -> io::Result<()> {
+    /// Replays all complete (`\n`-terminated) records and returns their total byte length.
+    /// A final record without `\n` is a torn append and is skipped: e.g. `D\t5\t输入法`
+    /// cut to `D\t5\t输入` would otherwise tombstone a different word.
+    fn replay_wal(&mut self, path: &Path) -> io::Result<u64> {
         let file = File::open(path)?;
         let mut reader = BufReader::new(file);
         let mut buf = Vec::new();
         let mut snapshot_tick: Option<u64> = None;
+        let mut complete_len = 0u64;
         loop {
             buf.clear();
             let n = reader.read_until(b'\n', &mut buf)?;
-            if n == 0 {
+            if n == 0 || buf.last() != Some(&b'\n') {
                 break;
             }
+            complete_len += n as u64;
             while matches!(buf.last(), Some(b'\n' | b'\r')) {
                 buf.pop();
             }
@@ -1352,7 +1373,7 @@ impl UserMemory {
             }
         }
         self.recompute_totals();
-        Ok(())
+        Ok(complete_len)
     }
 }
 

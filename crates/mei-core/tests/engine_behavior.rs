@@ -745,6 +745,21 @@ fn select_in_page_bounds_and_commit_raw_pinyin_guard() {
     assert_eq!(session.commit_raw(&mut engine).as_deref(), Some("woshishui"));
     assert_eq!(engine.memory().en_word_count(), 0);
 
+    // Selecting the RawAscii candidate (Space / punctuation / click) obeys the same guard.
+    for c in "woshishui".chars() {
+        session.push_char(c, &engine);
+    }
+    let raw_idx = session
+        .candidates()
+        .iter()
+        .position(|c| c.kind == CandidateKind::RawAscii)
+        .expect("raw candidate must be present");
+    assert_eq!(
+        session.select_global(raw_idx, &mut engine).as_deref(),
+        Some("woshishui")
+    );
+    assert_eq!(engine.memory().en_word_count(), 0);
+
     // Pure digits must NOT be learned as English either.
     for c in "12345".chars() {
         session.push_char(c, &engine);
@@ -834,6 +849,69 @@ fn wal_recovers_truncated_tail_and_replays_jianpin_tombstone_clear() {
         .collect();
     assert_eq!(entries.len(), 1, "compact must not leave stray temp files");
 
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn wal_torn_tail_on_utf8_boundary_is_ignored_and_failed_appends_are_retried() {
+    let dir = std::env::temp_dir().join(format!("mei_wal_torn_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let wal = dir.join("user.wal");
+    let shuru = parse_pinyin_sequence("shu ru").unwrap();
+    let ceshi = parse_pinyin_sequence("ce shi").unwrap();
+    let learn = |mem: &mut UserMemory, word: &str, syls: &[SyllableId]| {
+        mem.learn_commit(
+            None,
+            &[LearnedSegment {
+                word: word.into(),
+                lang: Lang::Zh,
+                syllables: syls.to_vec(),
+            }],
+            false,
+        );
+    };
+
+    // `D\t3\t输入法` torn after `输入` (valid UTF-8, no trailing `\n`): power loss mid-append.
+    std::fs::write(
+        &wal,
+        "S\t0\nU\t1\tZ\tshu ru\t输入\t1.0\nD\t3\t输入".as_bytes(),
+    )
+    .unwrap();
+    {
+        let mut mem = UserMemory::open(&wal, MemoryConfig::default()).unwrap();
+        assert!(!mem.is_tombstoned("输入"), "torn record must not forget another word");
+        assert!(mem.zh_unigram_count(&shuru, "输入") > 0.5);
+        learn(&mut mem, "测试", &ceshi);
+    }
+    let reopened = UserMemory::open(&wal, MemoryConfig::default()).unwrap();
+    assert!(!reopened.is_tombstoned("输入"));
+    assert!(
+        reopened.zh_unigram_count(&ceshi, "测试") > 0.5,
+        "record appended after a torn tail must stay readable"
+    );
+    drop(reopened);
+
+    // A failed append (read-only WAL) keeps confirmed commits queued until the next flush.
+    let mut mem = UserMemory::open(&wal, MemoryConfig::default()).unwrap();
+    let set_readonly = |ro: bool| {
+        let mut perms = std::fs::metadata(&wal).unwrap().permissions();
+        perms.set_readonly(ro);
+        std::fs::set_permissions(&wal, perms).unwrap();
+    };
+    set_readonly(true);
+    learn(&mut mem, "词一", &parse_pinyin_sequence("ci yi").unwrap());
+    assert!(mem.flush().is_err());
+    learn(&mut mem, "词二", &parse_pinyin_sequence("ci er").unwrap());
+    set_readonly(false);
+    mem.flush().unwrap();
+    drop(mem);
+
+    let final_mem = UserMemory::open(&wal, MemoryConfig::default()).unwrap();
+    assert!(final_mem.zh_unigram_count(&parse_pinyin_sequence("ci yi").unwrap(), "词一") > 0.5);
+    assert!(final_mem.zh_unigram_count(&parse_pinyin_sequence("ci er").unwrap(), "词二") > 0.5);
+    assert!(final_mem.zh_unigram_count(&ceshi, "测试") > 0.5);
+    drop(final_mem);
     let _ = std::fs::remove_dir_all(&dir);
 }
 
@@ -2440,4 +2518,27 @@ fn lowercase_en_prefix_does_not_hijack_chinese_and_keeps_legitimate_en_completio
         "learned English prefix Rank-1 must still keep 你看看 reachable: {:?}",
         nikk_after_learn.candidates.iter().map(|c| &c.text).collect::<Vec<_>>()
     );
+}
+
+#[test]
+fn typed_uppercase_wins_over_lowercase_dict_form_but_not_intrinsic_casing() {
+    let zh = build_test_zh_dict_with_flags(&[("和", "he", -5.12)], FLAG_LM_CALIBRATED);
+    let en = build_test_en_dict(&[("hello", -9.35), ("rust", -9.30), ("GitHub", -9.52)]);
+    let engine = Engine::new(
+        zh,
+        Some(en),
+        None,
+        UserMemory::in_memory(MemoryConfig::default()),
+        DecoderConfig::default(),
+    );
+
+    // Lowercase dictionary forms yield to the user's explicit casing.
+    assert_eq!(engine.decode_raw("Hello", None).candidates[0].text, "Hello");
+    assert_eq!(engine.decode_raw("HELLO", None).candidates[0].text, "HELLO");
+    assert_eq!(engine.decode_raw("Rust", None).candidates[0].text, "Rust");
+    assert_eq!(engine.decode_raw("hello", None).candidates[0].text, "hello");
+
+    // Intrinsically cased brand forms keep priority over approximate typed casing.
+    assert_eq!(engine.decode_raw("Github", None).candidates[0].text, "GitHub");
+    assert_eq!(engine.decode_raw("github", None).candidates[0].text, "GitHub");
 }
