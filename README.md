@@ -22,7 +22,9 @@
 - `crates/mei-server/` — Windows 单用户本地守护进程（单实例独占 `UserMemory`、AppContainer 兼容 Named Pipe、Direct2D/DirectWrite 浮动候选栏 UI）。
 - `crates/mei-tsf/` — 薄 Windows TSF COM DLL（`ITfTextInputProcessorEx`、`ITfKeyEventSink`、`ITfCompositionSink`、`ITfThreadMgrEventSink`、`ITfDisplayAttributeProvider`、`DllRegisterServer`）。
 - `scripts/windows/` — Windows 管理员安装/注册脚本（`install.ps1` / `uninstall.ps1`）。
-- `eval/cases.json` — 覆盖日常整句、多音字、简拼、模糊音、手误纠错、中英混输与纯中文防误切的 122 条离线评测用例。
+- `eval/cases.json` — 覆盖日常整句、多音字、简拼、模糊音、手误纠错、中英混输与纯中文防误切的 126 条离线评测用例。
+- `experiments/mei-lm/` — 输入法专用超轻语言模型（`Mei-Qwen3-36M`）预训练、GGUF 导出与 71 题语境消歧基准实验（详见 [`REPORT.md`](experiments/mei-lm/REPORT.md)）。
+- `docs/neural-lm-architecture.md` — 新一代纯神经语言模型（`f = g + h` 字节同步解码、L3 常驻 `10M` 蒸馏压缩、长上下文与无卡 `kNN-LM` 个性化）架构方案与落地计划。
 
 ## 快速上手
 
