@@ -2,6 +2,7 @@
 /data/raw
 /data/compiled
 /experiments/mei-lm/data
+/experiments/mei-lm/data_*
 /experiments/mei-lm/out
 /experiments/mei-lm/work
 /experiments/mei-lm/eval_ime_bench
@@ -9,4 +10,6 @@
 *.meidict
 *.meilm
 *.gguf
+__pycache__/
+*.pyc
 .DS_Store

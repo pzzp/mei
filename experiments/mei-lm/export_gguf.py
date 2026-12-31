@@ -18,7 +18,7 @@ def main() -> None:
     ap = argparse.ArgumentParser()
     ap.add_argument("--hf-dir", type=Path, required=True)
     ap.add_argument("--out-dir", type=Path, required=True)
-    ap.add_argument("--name", type=str, default="mei-qwen3-38m")
+    ap.add_argument("--name", type=str, default="mei-qwen3-10m")
     ap.add_argument(
         "--llama-dir",
         type=Path,
@@ -26,6 +26,7 @@ def main() -> None:
             "/root/.gemini/antigravity-cli/brain/106d61b7-a0b4-4d3d-8e29-f4aff935f342/scratch/qwen_bench/llama.cpp"
         ),
     )
+    ap.add_argument("--skip-quantize", action="store_true", default=False)
     args = ap.parse_args()
 
     sys.path.insert(0, str(args.llama_dir))
@@ -53,6 +54,9 @@ def main() -> None:
     )
     converter.write()
     print(f"Wrote F16 GGUF: {f16_path} ({f16_path.stat().st_size / 1e6:.2f} MB)")
+
+    if args.skip_quantize:
+        return
 
     bin_dir = args.llama_dir / "build" / "bin"
     quantize_bin = bin_dir / "llama-quantize"

@@ -1,9 +1,11 @@
 #!/usr/bin/env python3
-"""Parallel document-shuffled tokenization of train_docs.txt / val_docs.txt into uint16 .bin shards."""
+"""Parallel document-shuffled tokenization of train_buckets / val_docs.txt into uint16 .bin shards."""
 
 from __future__ import annotations
 
+import argparse
 import json
+import os
 import random
 import time
 from concurrent.futures import ProcessPoolExecutor
@@ -13,8 +15,6 @@ import numpy as np
 import sentencepiece as spm
 
 BASE_DIR = Path(__file__).resolve().parent
-DATA_DIR = BASE_DIR / "data"
-TOK_MODEL = BASE_DIR / "out" / "tokenizer" / "tokenizer.model"
 
 RS = "\x1e"
 BOS_ID = 1
@@ -43,14 +43,20 @@ def _encode_chunk(docs: list[str]) -> bytes:
     return arr.tobytes()
 
 
-def tokenize_buckets(src_paths: list[Path], dst_path: Path, shuffle_docs: bool, workers: int = 10) -> int:
+def tokenize_buckets(
+    src_paths: list[Path],
+    dst_path: Path,
+    tok_model: Path,
+    shuffle_docs: bool,
+    workers: int = 8,
+) -> int:
     t0 = time.time()
     rng = random.Random(42)
     total_tokens = 0
     total_docs = 0
 
     with (
-        ProcessPoolExecutor(max_workers=workers, initializer=_init_worker, initargs=(str(TOK_MODEL),)) as ex,
+        ProcessPoolExecutor(max_workers=workers, initializer=_init_worker, initargs=(str(tok_model),)) as ex,
         open(dst_path, "wb", buffering=8 * 1024 * 1024) as out_f,
     ):
         for bi, src_path in enumerate(src_paths):
@@ -77,12 +83,30 @@ def tokenize_buckets(src_paths: list[Path], dst_path: Path, shuffle_docs: bool, 
 
 
 def main() -> None:
-    n_val = tokenize_buckets([DATA_DIR / "val_docs.txt"], DATA_DIR / "val.bin", shuffle_docs=False, workers=8)
-    buckets = sorted((DATA_DIR / "train_buckets").glob("bucket_*.txt"))
-    assert buckets, "No train_buckets/bucket_*.txt found; run prepare_data.py first"
-    n_train = tokenize_buckets(buckets, DATA_DIR / "train.bin", shuffle_docs=True, workers=10)
-    with open(DATA_DIR / "token_stats.json", "w", encoding="utf-8") as f:
-        json.dump({"train_tokens": n_train, "val_tokens": n_val}, f, indent=2)
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--data-dir", type=Path, default=BASE_DIR / "data_v2")
+    ap.add_argument("--tok-model", type=Path, default=BASE_DIR / "out" / "tokenizer_12k" / "tokenizer.model")
+    ap.add_argument("--workers", type=int, default=min(10, os.cpu_count() or 4))
+    args = ap.parse_args()
+
+    n_val = tokenize_buckets(
+        [args.data_dir / "val_docs.txt"],
+        args.data_dir / "val.bin",
+        args.tok_model,
+        shuffle_docs=False,
+        workers=max(1, min(8, args.workers)),
+    )
+    buckets = sorted((args.data_dir / "train_buckets").glob("bucket_*.txt"))
+    assert buckets, f"No train_buckets/bucket_*.txt found in {args.data_dir}; run prepare_data.py first"
+    n_train = tokenize_buckets(
+        buckets,
+        args.data_dir / "train.bin",
+        args.tok_model,
+        shuffle_docs=True,
+        workers=max(1, args.workers),
+    )
+    with open(args.data_dir / "token_stats.json", "w", encoding="utf-8") as f:
+        json.dump({"train_tokens": n_train, "val_tokens": n_val, "tok_model": str(args.tok_model)}, f, indent=2)
 
 
 if __name__ == "__main__":
