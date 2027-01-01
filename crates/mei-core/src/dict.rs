@@ -1,9 +1,9 @@
 //! Zero-copy read-only Chinese (`ZhDict`) and English (`EnDict`) dictionaries.
 
 use crate::format::{
-    dequantize_ln, en_char_to_bit, EnTrieNode, FormatError, InitialEntry, MappedImage, Posting,
-    ZhTrieNode, EN_ALPHABET_SIZE, FLAG_EXTENSION_DICT, FLAG_LM_CALIBRATED, MAGIC_EN_DICT,
-    MAGIC_ZH_DICT,
+    dequantize_ln, en_char_to_bit, hash_word, log_add_exp, EnTrieNode, FastHashMap, FormatError,
+    InitialEntry, MappedImage, Posting, ZhTrieNode, EN_ALPHABET_SIZE, FLAG_EXTENSION_DICT,
+    FLAG_LM_CALIBRATED, MAGIC_EN_DICT, MAGIC_ZH_DICT,
 };
 use crate::syllable::{SyllableId, SyllableRange, SYLLABLE_COUNT};
 use std::path::Path;
@@ -28,6 +28,9 @@ pub struct ZhDict {
     /// O(1) direct lookup table for root children (`root_children[syl.0] == child_node_idx`,
     /// `0` when absent since root itself is `0` and all children have `idx >= 1`).
     root_children: Box<[u32; SYLLABLE_COUNT + 1]>,
+    /// Exact marginalized `ln P(word) = logsumexp_r ln P(word, r)` across readings for
+    /// multi-reading words (`FLAG_LM_CALIBRATED`), recovering `ln P(reading | word)` without `StaticLm`.
+    polyphone_marginal_ln: FastHashMap<u64, f32>,
 }
 
 impl ZhDict {
@@ -87,7 +90,36 @@ impl ZhDict {
                 return Err(FormatError::InvalidSection("zh initial posting offset out of bounds"));
             }
         }
-        for p in postings.iter().chain(init_postings.iter()) {
+        let calibrated = (image.flags() & FLAG_LM_CALIBRATED) != 0;
+        let mut first_ln_by_hash: FastHashMap<u64, f32> = FastHashMap::default();
+        let mut polyphone_marginal_ln: FastHashMap<u64, f32> = FastHashMap::default();
+        for p in postings {
+            if p.str_len == 0 {
+                return Err(FormatError::InvalidSection("zh posting string empty"));
+            }
+            let s_end = (p.str_off as usize).saturating_add(p.str_len as usize);
+            let Ok(w) = strings
+                .get(p.str_off as usize..s_end)
+                .ok_or(())
+                .and_then(|b| std::str::from_utf8(b).map_err(|_| ()))
+            else {
+                return Err(FormatError::InvalidSection("zh posting string invalid"));
+            };
+            if calibrated {
+                let h = hash_word(w);
+                let p_ln = dequantize_ln(p.log_prob_q);
+                if let Some(&first_ln) = first_ln_by_hash.get(&h) {
+                    polyphone_marginal_ln
+                        .entry(h)
+                        .and_modify(|sum| *sum = log_add_exp(*sum, p_ln))
+                        .or_insert_with(|| log_add_exp(first_ln, p_ln));
+                } else {
+                    first_ln_by_hash.insert(h, p_ln);
+                }
+            }
+        }
+        drop(first_ln_by_hash);
+        for p in init_postings {
             if p.str_len == 0 {
                 return Err(FormatError::InvalidSection("zh posting string empty"));
             }
@@ -96,6 +128,7 @@ impl ZhDict {
                 return Err(FormatError::InvalidSection("zh posting string invalid"));
             }
         }
+
         let mut root_children = Box::new([0u32; SYLLABLE_COUNT + 1]);
         let r_start = nodes[0].children_off as usize;
         let r_end = r_start + nodes[0].children_len as usize;
@@ -105,6 +138,7 @@ impl ZhDict {
         Ok(Self {
             image,
             root_children,
+            polyphone_marginal_ln,
         })
     }
 
@@ -116,6 +150,11 @@ impl ZhDict {
     #[inline]
     pub fn is_lm_calibrated(&self) -> bool {
         (self.image.flags() & FLAG_LM_CALIBRATED) != 0
+    }
+
+    #[inline]
+    pub fn polyphone_marginal_ln(&self, word_hash: u64) -> Option<f32> {
+        self.polyphone_marginal_ln.get(&word_hash).copied()
     }
 
     #[inline]

@@ -11,7 +11,8 @@ use crate::emoji_win::{EmojiPicker, record_target_foreground};
 use mei_core::session::InputMode;
 use mei_core::syllable::FuzzyFlags;
 use mei_ipc::{
-    CandidateItem, CandidateWindowState, InputModeWire, MAX_CANDIDATES_PER_PAGE, menu_cmd,
+    CandidateItem, CandidateWindowState, InputModeWire, LmBackendWire, MAX_CANDIDATES_PER_PAGE,
+    menu_cmd,
 };
 use std::cell::{Cell, RefCell};
 use std::ffi::c_void;
@@ -63,14 +64,14 @@ use windows::Win32::UI::Shell::{
 use windows::Win32::UI::WindowsAndMessaging::{
     AppendMenuW, CS_DROPSHADOW, CreatePopupMenu, CreateWindowExW, DefWindowProcW, DestroyMenu,
     DestroyWindow, DispatchMessageW, GWLP_USERDATA, GetCursorPos, GetMessageW, GetWindowLongPtrW,
-    HMENU, HWND_TOPMOST, IDC_ARROW, KillTimer, LoadCursorW, MA_NOACTIVATE, MF_CHECKED, MF_POPUP,
-    MF_SEPARATOR, MF_STRING, MF_UNCHECKED, MSG, PostMessageW, PostQuitMessage, RegisterClassExW,
-    SW_HIDE, SW_SHOWNORMAL, SWP_NOACTIVATE, SWP_NOOWNERZORDER, SWP_SHOWWINDOW, SetForegroundWindow,
-    SetTimer, SetWindowLongPtrW, SetWindowPos, ShowWindow, TPM_NONOTIFY, TPM_RETURNCMD,
-    TPM_RIGHTBUTTON, TrackPopupMenuEx, TranslateMessage, WM_APP, WM_CLOSE, WM_DESTROY,
-    WM_DPICHANGED, WM_ENDSESSION, WM_ERASEBKGND, WM_LBUTTONDOWN, WM_MOUSEACTIVATE, WM_MOUSEMOVE,
-    WM_NCDESTROY, WM_NULL, WM_PAINT, WM_QUERYENDSESSION, WM_RBUTTONUP, WM_TIMER, WNDCLASSEXW,
-    WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
+    HMENU, HWND_TOPMOST, IDC_ARROW, KillTimer, LoadCursorW, MA_NOACTIVATE, MF_CHECKED, MF_GRAYED,
+    MF_POPUP, MF_SEPARATOR, MF_STRING, MF_UNCHECKED, MSG, PostMessageW, PostQuitMessage,
+    RegisterClassExW, SW_HIDE, SW_SHOWNORMAL, SWP_NOACTIVATE, SWP_NOOWNERZORDER, SWP_SHOWWINDOW,
+    SetForegroundWindow, SetTimer, SetWindowLongPtrW, SetWindowPos, ShowWindow, TPM_NONOTIFY,
+    TPM_RETURNCMD, TPM_RIGHTBUTTON, TrackPopupMenuEx, TranslateMessage, WM_APP, WM_CLOSE,
+    WM_DESTROY, WM_DPICHANGED, WM_ENDSESSION, WM_ERASEBKGND, WM_LBUTTONDOWN, WM_MOUSEACTIVATE,
+    WM_MOUSEMOVE, WM_NCDESTROY, WM_NULL, WM_PAINT, WM_QUERYENDSESSION, WM_RBUTTONUP, WM_TIMER,
+    WNDCLASSEXW, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
 };
 use windows_core::{BOOL, PCWSTR};
 use windows_numerics::Vector2;
@@ -1100,8 +1101,15 @@ impl RenderState {
 }
 
 fn append_menu_item(hmenu: HMENU, id: usize, label: &str, checked: bool) {
+    append_menu_item_ex(hmenu, id, label, checked, true);
+}
+
+fn append_menu_item_ex(hmenu: HMENU, id: usize, label: &str, checked: bool, enabled: bool) {
     let w = to_wide(label);
-    let flags = MF_STRING | if checked { MF_CHECKED } else { MF_UNCHECKED };
+    let mut flags = MF_STRING | if checked { MF_CHECKED } else { MF_UNCHECKED };
+    if !enabled {
+        flags |= MF_GRAYED;
+    }
     unsafe {
         let _ = AppendMenuW(hmenu, flags, id, PCWSTR(w.as_ptr()));
     }
@@ -1217,54 +1225,22 @@ fn show_candidate_menu(state: &WindowState, idx: usize, item: &CandidateItem) {
 /// Executes a `menu_cmd::*` command triggered either from the native Windows 11 taskbar
 /// `ITfLangBarItemButton` menu or from the fallback Win32 popup menu.
 fn execute_menu_command(state: &WindowState, hwnd: HWND, cmd: u32) {
-    let mut cfg = state
-        .dispatcher
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .config()
-        .clone();
-
-    let mut changed = true;
     match cmd {
-        menu_cmd::MODE_ZH => {
-            changed = false;
-            let next_ui = state
-                .dispatcher
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .set_global_input_mode(InputMode::Zh);
-            apply_ui_state(state, hwnd, next_ui);
-        }
-        menu_cmd::MODE_EN => {
-            changed = false;
-            let next_ui = state
-                .dispatcher
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .set_global_input_mode(InputMode::En);
-            apply_ui_state(state, hwnd, next_ui);
-        }
         menu_cmd::OPEN_EMOJI => {
-            changed = false;
             if let Some(ref picker) = state.emoji_picker {
                 picker.show();
             }
         }
-        menu_cmd::PAGE_COMMA_PERIOD => cfg.page_keys = PageKeys::CommaPeriod,
-        menu_cmd::PAGE_MINUS_EQUAL => cfg.page_keys = PageKeys::MinusEqual,
-        menu_cmd::PAGE_BOTH => cfg.page_keys = PageKeys::Both,
-        menu_cmd::SIZE_5 => cfg.page_size = 5,
-        menu_cmd::SIZE_7 => cfg.page_size = 7,
-        menu_cmd::SIZE_9 => cfg.page_size = 9,
-        menu_cmd::FUZZY_NONE => cfg.fuzzy = FuzzyFlags::NONE,
-        menu_cmd::FUZZY_COMMON => cfg.fuzzy = FuzzyFlags::COMMON,
-        menu_cmd::FUZZY_ALL => cfg.fuzzy = FuzzyFlags::ALL,
-        menu_cmd::FULL_PUNCT => cfg.full_width_punct = !cfg.full_width_punct,
         menu_cmd::OPEN_CONFIG_DIR => {
-            changed = false;
             if let Some(dir) = state.config_path.parent() {
                 let _ = std::fs::create_dir_all(dir.join("dicts"));
                 if !state.config_path.exists() {
+                    let cfg = state
+                        .dispatcher
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .config()
+                        .clone();
                     let _ = cfg.save(&state.config_path);
                 }
                 let open_w = to_wide("open");
@@ -1281,23 +1257,18 @@ fn execute_menu_command(state: &WindowState, hwnd: HWND, cmd: u32) {
                 }
             }
         }
-        menu_cmd::EXIT => {
-            changed = false;
-            unsafe {
-                let _ = PostMessageW(Some(hwnd), WM_CLOSE, WPARAM(0), LPARAM(0));
+        menu_cmd::EXIT => unsafe {
+            let _ = PostMessageW(Some(hwnd), WM_CLOSE, WPARAM(0), LPARAM(0));
+        },
+        _ => {
+            let next_ui = state
+                .dispatcher
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .apply_menu_command(cmd);
+            if let Some(ui) = next_ui {
+                apply_ui_state(state, hwnd, ui);
             }
-        }
-        _ => changed = false,
-    }
-
-    if changed {
-        let next_ui = state
-            .dispatcher
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .apply_config(cfg);
-        if let Some(ui) = next_ui {
-            apply_ui_state(state, hwnd, ui);
         }
     }
 }
@@ -1308,9 +1279,9 @@ fn show_popup_menu(state: &WindowState, hwnd: HWND, x: i32, y: i32) {
     if state.tray_menu_open.get() {
         return;
     }
-    let (cfg, cur_mode) = {
+    let (cfg, cur_mode, ms) = {
         let d = state.dispatcher.lock().unwrap_or_else(|e| e.into_inner());
-        (d.config().clone(), d.input_mode())
+        (d.config().clone(), d.input_mode(), d.menu_state())
     };
 
     let Ok(root) = (unsafe { CreatePopupMenu() }) else {
@@ -1380,6 +1351,28 @@ fn show_popup_menu(state: &WindowState, hwnd: HWND, x: i32, y: i32) {
             cfg.fuzzy == FuzzyFlags::ALL,
         );
         append_submenu(root, sub_fuzzy, "模糊音");
+    }
+
+    if let Ok(sub_lm) = unsafe { CreatePopupMenu() } {
+        append_menu_item(
+            sub_lm,
+            menu_cmd::LM_NGRAM as usize,
+            "3-gram 统计模型 (默认)",
+            ms.lm_backend == LmBackendWire::Ngram,
+        );
+        let neural_label = if ms.neural_available {
+            "Mei-15M 神经语言模型"
+        } else {
+            "Mei-15M 神经语言模型 (未安装 zh_neural.gguf)"
+        };
+        append_menu_item_ex(
+            sub_lm,
+            menu_cmd::LM_NEURAL as usize,
+            neural_label,
+            ms.lm_backend == LmBackendWire::Neural,
+            ms.neural_available,
+        );
+        append_submenu(root, sub_lm, "语言模型");
     }
 
     append_separator(root);

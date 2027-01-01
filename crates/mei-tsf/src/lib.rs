@@ -1,5 +1,7 @@
 //! Thin Windows Text Services Framework (TSF) COM in-process DLL for Mei IME.
 
+mod span_tracker;
+
 #[cfg(windows)]
 mod display_attr;
 #[cfg(windows)]

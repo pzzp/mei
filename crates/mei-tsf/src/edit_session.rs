@@ -18,102 +18,11 @@ use windows::Win32::UI::TextServices::{
 };
 use windows_core::{BOOL, Interface, Result, implement};
 
+use crate::span_tracker::CommittedSpan;
 use crate::{catch_unwind_res, dll_add_ref, dll_release, lock_or_recover};
 
 /// Sentinel `TfGuidAtom` value (`#define TF_INVALID_GUIDATOM ((TfGuidAtom)0)`).
 pub const TF_INVALID_GUIDATOM: u32 = 0;
-
-/// UTF-16 ACP extent of the most recent non-composing commit in the active `ITfContext`,
-/// shared between `ITfKeyEventSink` (`VK_BACK`) and `ITfTextEditSink::OnEndEdit` so both
-/// paths deduplicate through one monotonic `reported_deleted` counter.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) struct CommittedSpan {
-    pub start_acp: i32,
-    pub end_acp: i32,
-    pub doc_len: i32,
-    pub reported_deleted: i32,
-    pub awaiting_own_end_edit: bool,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum EndEditAction {
-    None,
-    CommittedBackspace(u32),
-    ContextReset,
-}
-
-impl CommittedSpan {
-    /// Classifies an external `ITfTextEditSink::OnEndEdit` observation against the active
-    /// committed span and advances/clears `slot` atomically.
-    pub(crate) fn on_end_edit(
-        slot: &mut Option<Self>,
-        text_changed: bool,
-        chg_extent: Option<(i32, i32)>,
-        cur_acp: i32,
-        cur_len: i32,
-        new_doc_len: i32,
-    ) -> EndEditAction {
-        let Some(span) = slot.as_mut() else {
-            return EndEditAction::None;
-        };
-
-        // Ignore the host's own async `OnEndEdit` echoing our just-finished commit.
-        if span.awaiting_own_end_edit
-            && cur_len == 0
-            && cur_acp == span.end_acp
-            && new_doc_len == span.doc_len
-        {
-            span.awaiting_own_end_edit = false;
-            return EndEditAction::None;
-        }
-        span.awaiting_own_end_edit = false;
-
-        let expected_acp = span.end_acp - span.reported_deleted;
-        let expected_doc_len = span.doc_len - span.reported_deleted;
-        if !text_changed
-            && cur_len == 0
-            && ((cur_acp == expected_acp && new_doc_len == expected_doc_len)
-                || (span.reported_deleted > 0
-                    && cur_acp == span.end_acp
-                    && new_doc_len == span.doc_len))
-        {
-            return EndEditAction::None;
-        }
-
-        let actual_deleted = span.end_acp - cur_acp;
-        let doc_shrink = span.doc_len - new_doc_len;
-        let is_pure_deletion = text_changed
-            && cur_len == 0
-            && actual_deleted > 0
-            && doc_shrink == actual_deleted
-            && match chg_extent {
-                Some((min_start, max_len)) if max_len == 0 => {
-                    if cur_acp >= span.start_acp {
-                        min_start >= span.start_acp
-                    } else {
-                        min_start == cur_acp
-                    }
-                }
-                _ => false,
-            };
-
-        if is_pure_deletion {
-            let extra = (actual_deleted - span.reported_deleted).max(0) as u32;
-            span.reported_deleted = span.reported_deleted.max(actual_deleted);
-            if cur_acp <= span.start_acp {
-                *slot = None;
-            }
-            return if extra > 0 {
-                EndEditAction::CommittedBackspace(extra)
-            } else {
-                EndEditAction::None
-            };
-        }
-
-        *slot = None;
-        EndEditAction::ContextReset
-    }
-}
 
 #[implement(ITfEditSession)]
 pub struct ApplyKeyEditSession {
@@ -181,29 +90,22 @@ impl ApplyKeyEditSession {
             };
 
             if self.preedit.is_none() {
-                let span = if !utf16.is_empty()
+                let mut slot = lock_or_recover(&self.committed_span);
+                if !utf16.is_empty()
                     && let Ok(span_len) = i32::try_from(utf16.len())
                     && let Some((end_acp, doc_len)) =
                         query_commit_acp(&self.context, ec, &end_range)
-                    && end_acp >= span_len
                 {
-                    Some(CommittedSpan {
-                        start_acp: end_acp - span_len,
-                        end_acp,
-                        doc_len,
-                        reported_deleted: 0,
-                        awaiting_own_end_edit: true,
-                    })
+                    CommittedSpan::record_commit(&mut slot, end_acp, doc_len, span_len);
                 } else {
-                    None
-                };
-                *lock_or_recover(&self.committed_span) = span;
+                    *slot = None;
+                }
             }
         }
 
         // 2. Render active inline preedit (creating composition if needed).
         if let Some(ref preedit) = self.preedit {
-            *lock_or_recover(&self.committed_span) = None;
+            CommittedSpan::normalize_for_composition(&mut lock_or_recover(&self.committed_span), false);
             let utf16: Vec<u16> = preedit.text.encode_utf16().collect();
             let total_utf16 = utf16.len() as u32;
 
@@ -277,7 +179,7 @@ impl ApplyKeyEditSession {
         if self.commit_text.is_none()
             && let Some(comp) = lock_or_recover(&self.composition).take()
         {
-            *lock_or_recover(&self.committed_span) = None;
+            CommittedSpan::normalize_for_composition(&mut lock_or_recover(&self.committed_span), true);
             if let Ok(range) = unsafe { comp.GetRange() } {
                 if let Ok(prop) = unsafe { self.context.GetProperty(&GUID_PROP_ATTRIBUTE) } {
                     let _ = unsafe { prop.Clear(ec, &range) };
@@ -366,141 +268,4 @@ fn query_commit_acp(context: &ITfContext, ec: u32, end_range: &ITfRange) -> Opti
     unsafe { doc_end_acp.GetExtent(&mut doc_len, &mut doc_cch) }.ok()?;
 
     (end_acp >= 0 && doc_len >= end_acp).then_some((end_acp, doc_len))
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    fn span(start: i32, end: i32, doc_len: i32) -> Option<CommittedSpan> {
-        Some(CommittedSpan {
-            start_acp: start,
-            end_acp: end,
-            doc_len,
-            reported_deleted: 0,
-            awaiting_own_end_edit: false,
-        })
-    }
-
-    #[test]
-    fn on_end_edit_tracks_chromium_split_text_and_selection_backspaces() {
-        let mut s = span(3, 5, 5);
-
-        // 1st Backspace: OnTextChange([4, 4]) followed by OnSelectionChange([4, 4]).
-        assert_eq!(
-            CommittedSpan::on_end_edit(&mut s, true, Some((4, 0)), 4, 0, 4),
-            EndEditAction::CommittedBackspace(1)
-        );
-        assert!(s.is_some());
-        assert_eq!(
-            CommittedSpan::on_end_edit(&mut s, false, None, 4, 0, 4),
-            EndEditAction::None
-        );
-        assert!(s.is_some());
-
-        // 2nd Backspace: OnTextChange([3, 3]) finishes the span; OnSelectionChange is a no-op.
-        assert_eq!(
-            CommittedSpan::on_end_edit(&mut s, true, Some((3, 0)), 3, 0, 3),
-            EndEditAction::CommittedBackspace(1)
-        );
-        assert!(s.is_none());
-        assert_eq!(
-            CommittedSpan::on_end_edit(&mut s, false, None, 3, 0, 3),
-            EndEditAction::None
-        );
-    }
-
-    #[test]
-    fn on_end_edit_deduplicates_key_sink_backspace_and_handles_surrogate_extra() {
-        let mut s = span(3, 5, 5);
-        // Key sink already reported 1 UTF-16 deletion synchronously.
-        s.as_mut().unwrap().reported_deleted = 1;
-        // Host fires OnEndEdit for that 1 UTF-16 deletion -> must NOT double-report.
-        assert_eq!(
-            CommittedSpan::on_end_edit(&mut s, true, Some((4, 0)), 4, 0, 4),
-            EndEditAction::None
-        );
-        assert!(s.is_some());
-
-        // If a single Backspace actually deleted 2 UTF-16 units (surrogate pair), report the +1 delta.
-        let mut s2 = span(3, 5, 5);
-        s2.as_mut().unwrap().reported_deleted = 1;
-        assert_eq!(
-            CommittedSpan::on_end_edit(&mut s2, true, Some((3, 0)), 3, 0, 3),
-            EndEditAction::CommittedBackspace(1)
-        );
-        assert!(s2.is_none());
-    }
-
-    #[test]
-    fn on_end_edit_handles_ctrl_backspace_and_ctrl_z_multi_char_deletion() {
-        // Delete exact committed word [3, 5].
-        let mut s = span(3, 5, 5);
-        assert_eq!(
-            CommittedSpan::on_end_edit(&mut s, true, Some((3, 0)), 3, 0, 3),
-            EndEditAction::CommittedBackspace(2)
-        );
-        assert!(s.is_none());
-
-        // Ctrl+Backspace deleting across start_acp ([2, 5] after committing [3, 5]).
-        let mut s2 = span(3, 5, 5);
-        assert_eq!(
-            CommittedSpan::on_end_edit(&mut s2, true, Some((2, 0)), 2, 0, 2),
-            EndEditAction::CommittedBackspace(3)
-        );
-        assert!(s2.is_none());
-    }
-
-    #[test]
-    fn on_end_edit_rejects_unrelated_deletion_mouse_click_and_forward_delete() {
-        // Mouse click moves caret away without text change -> ContextReset.
-        let mut s = span(10, 12, 20);
-        assert_eq!(
-            CommittedSpan::on_end_edit(&mut s, false, None, 2, 0, 20),
-            EndEditAction::ContextReset
-        );
-        assert!(s.is_none());
-
-        // Unrelated deletion far earlier in the doc (doc shrank by 1, not 10) -> ContextReset.
-        let mut s2 = span(10, 12, 20);
-        assert_eq!(
-            CommittedSpan::on_end_edit(&mut s2, true, Some((2, 0)), 2, 0, 19),
-            EndEditAction::ContextReset
-        );
-        assert!(s2.is_none());
-
-        // Forward Delete after the committed word (caret stays at 12, doc shrinks 20 -> 19) -> ContextReset.
-        let mut s3 = span(10, 12, 20);
-        assert_eq!(
-            CommittedSpan::on_end_edit(&mut s3, true, Some((12, 0)), 12, 0, 19),
-            EndEditAction::ContextReset
-        );
-        assert!(s3.is_none());
-
-        // Async own-commit echo is ignored once without clearing the span.
-        let mut s4 = Some(CommittedSpan {
-            start_acp: 3,
-            end_acp: 5,
-            doc_len: 5,
-            reported_deleted: 0,
-            awaiting_own_end_edit: true,
-        });
-        assert_eq!(
-            CommittedSpan::on_end_edit(&mut s4, true, Some((3, 2)), 5, 0, 5),
-            EndEditAction::None
-        );
-        assert!(!s4.unwrap().awaiting_own_end_edit);
-    }
-
-    #[test]
-    fn on_end_edit_tolerates_chromium_diff_shift_on_adjacent_duplicate_char() {
-        // Document "营建|建" (committed "营建" at [0, 2], doc_len 3); backspacing "建" leaves
-        // "营|建" (caret at 1, doc_len 2), while prefix/suffix diff places change at [2, 2].
-        let mut s = span(0, 2, 3);
-        assert_eq!(
-            CommittedSpan::on_end_edit(&mut s, true, Some((2, 0)), 1, 0, 2),
-            EndEditAction::CommittedBackspace(1)
-        );
-        assert!(s.is_some());
-    }
 }

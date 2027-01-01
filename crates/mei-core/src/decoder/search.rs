@@ -91,7 +91,7 @@ pub(super) struct StepScores {
 
 #[derive(Clone, Copy)]
 pub(super) struct PrevContext<'a> {
-    word_hash: u64,
+    pub(super) word_hash: u64,
     lm_id: Option<u32>,
     bg_id: Option<u32>,
     backoff: f32,
@@ -101,11 +101,11 @@ pub(super) struct PrevContext<'a> {
     bg_entries: &'a [LmBigram],
     tri_keys: &'a [u64],
     tri_probs: &'a [i16],
-    lang: Option<Lang>,
-    explicit_en: bool,
+    pub(super) lang: Option<Lang>,
+    pub(super) explicit_en: bool,
     /// Decayed user-bigram outgoing mass of this word (`UserMemory::bigram_out_mass`),
     /// computed once per state instead of once per transition.
-    user_c_out: f32,
+    pub(super) user_c_out: f32,
 }
 
 impl<'a> PrevContext<'a> {
@@ -193,7 +193,11 @@ impl<'a> PrevContext<'a> {
 /// Evaluates context-free `(unigram_lm_score, static_uni_ln, reading_adj)` for a single edge.
 /// Shared by `eval_step_scores` (backoff path) and `eval_edge_unigram_score` (pruning + backward suffix).
 #[inline]
-pub(super) fn eval_unigram_components(e: &WordEdge<'_>, lm: Option<&StaticLm>) -> (f32, f32, f32) {
+pub(super) fn eval_unigram_components(
+    e: &WordEdge<'_>,
+    lm: Option<&StaticLm>,
+    sys_zh: &crate::dict::ZhDict,
+) -> (f32, f32, f32) {
     match (e.lang, lm) {
         (Lang::Zh, Some(lm)) => {
             // Probabilistic mixture `P_mix = 0.85 * P_lm + 0.15 * P_dict` in natural-log
@@ -218,6 +222,14 @@ pub(super) fn eval_unigram_components(e: &WordEdge<'_>, lm: Option<&StaticLm>) -
                     0.0
                 };
                 (mix_u + oov_len_adj, mix_u, 0.0)
+            }
+        }
+        (Lang::Zh, None) if e.lm_calibrated => {
+            if let Some(marginal_ln) = sys_zh.polyphone_marginal_ln(e.text_hash) {
+                let down_diff = (e.static_unigram_ln - marginal_ln).min(0.0);
+                (marginal_ln, marginal_ln, down_diff)
+            } else {
+                (e.static_unigram_ln, e.static_unigram_ln, 0.0)
             }
         }
         _ => (e.static_unigram_ln, e.static_unigram_ln, 0.0),
@@ -288,7 +300,8 @@ pub(super) fn eval_step_scores(
             };
             (trans, e.static_unigram_ln, 0.0)
         }
-        (_, None) => (e.static_unigram_ln, e.static_unigram_ln, 0.0),
+        (Lang::Zh, None) => (e.uni_lm_score, e.uni_static_ln, e.uni_reading_adj),
+        (Lang::En, None) => (e.static_unigram_ln, e.static_unigram_ln, 0.0),
     };
 
     // Default IME state is Chinese (`Lang::Zh`), so entering an implicit lowercase English word
@@ -352,6 +365,37 @@ pub(super) fn solve_nbest(
     cfg: &DecoderConfig,
     ws: &mut DecodeWorkspace,
 ) -> Vec<DecodedPath> {
+    solve_nbest_pool(
+        input,
+        init_ctx,
+        edges,
+        lex,
+        memory,
+        mem_cache,
+        cfg,
+        ws,
+        cfg.beam_width,
+        6,
+        cfg.nbest_sentences.saturating_add(4),
+        256,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(super) fn solve_nbest_pool(
+    input: &str,
+    init_ctx: PrevContext<'_>,
+    edges: &[WordEdge<'_>],
+    lex: &Lexicon<'_>,
+    memory: &UserMemory,
+    mem_cache: &MemoryEvalCache,
+    cfg: &DecoderConfig,
+    ws: &mut DecodeWorkspace,
+    beam_width: usize,
+    arc_keep: usize,
+    extract_limit: usize,
+    max_expansions: usize,
+) -> Vec<DecodedPath> {
     let bytes = input.as_bytes();
     let len = bytes.len();
 
@@ -401,9 +445,9 @@ pub(super) fn solve_nbest(
         if layers[pos].is_empty() {
             continue;
         }
-        if layers[pos].len() > cfg.beam_width {
+        if layers[pos].len() > beam_width {
             layers[pos].sort_unstable_by(|a, b| b.best_g.total_cmp(&a.best_g));
-            layers[pos].truncate(cfg.beam_width);
+            layers[pos].truncate(beam_width);
         }
 
         let mut edge_start = pos;
@@ -498,9 +542,9 @@ pub(super) fn solve_nbest(
         ws.suffix_h.clear();
         return Vec::new();
     }
-    if layers[target_pos].len() > cfg.beam_width {
+    if layers[target_pos].len() > beam_width {
         layers[target_pos].sort_unstable_by(|a, b| b.best_g.total_cmp(&a.best_g));
-        layers[target_pos].truncate(cfg.beam_width);
+        layers[target_pos].truncate(beam_width);
     }
 
     let heap = &mut ws.heap;
@@ -525,9 +569,8 @@ pub(super) fn solve_nbest(
     let mut seen_texts: FastHashSet<String> = FastHashSet::default();
     let mut expansions = 0usize;
 
-    let extract_limit = cfg.nbest_sentences.saturating_add(4);
     while let Some(node) = heap.pop() {
-        if paths.len() >= extract_limit || expansions >= 256 {
+        if paths.len() >= extract_limit || expansions >= max_expansions {
             break;
         }
         expansions += 1;
@@ -569,7 +612,7 @@ pub(super) fn solve_nbest(
                 let fb = layers[b.prev_pos as usize][b.prev_state as usize].best_g + b.step_score;
                 fb.total_cmp(&fa)
             });
-            let keep = (sorted_arcs.len() - start).min(6);
+            let keep = (sorted_arcs.len() - start).min(arc_keep);
             sorted_arcs.truncate(start + keep);
             let st = &mut layers[pos][state_idx];
             st.sorted_off = start as u32;

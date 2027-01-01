@@ -1,0 +1,484 @@
+{
+  "cases": [
+    {
+      "id": "nt_01a",
+      "category": "neutral_tail",
+      "context": "孩子最近上课总是眯着眼睛看黑板，放学回家写作业也把头埋得很低，昨天专门带他去眼科医院做了散瞳验光，所以目前最让我担心的还是他的",
+      "prev_words": ["他", "的"],
+      "input": "shili",
+      "expected": ["视力"]
+    },
+    {
+      "id": "nt_01b",
+      "category": "neutral_tail",
+      "context": "下周就要打全国锦标赛总决赛了，这名对手今年刚拿过两次世界冠军，进攻和防守几乎没有任何短板，所以目前最让我担心的还是他的",
+      "prev_words": ["他", "的"],
+      "input": "shili",
+      "expected": ["实力"]
+    },
+    {
+      "id": "nt_02a",
+      "category": "neutral_tail",
+      "context": "解这道高等数学微积分压轴题其实并不复杂，只要先对被积函数做一次三角换元，再直接套用课本第三章推导出来的那个",
+      "prev_words": ["的", "那个"],
+      "input": "gongshi",
+      "expected": ["公式"]
+    },
+    {
+      "id": "nt_02b",
+      "category": "neutral_tail",
+      "context": "经过长达八个小时的闭门磋商，谈判双方代表终于在关税和知识产权核心条款上消除了分歧，现场正式宣布了双方达成的那个",
+      "prev_words": ["的", "那个"],
+      "input": "gongshi",
+      "expected": ["共识"]
+    },
+    {
+      "id": "nt_03a",
+      "category": "neutral_tail",
+      "context": "为了保证本年度高级职称评审公开透明，人事部门把全部拟录用候选人的名单贴在院内公告栏里，大家都在密切关注刚刚开始的这轮",
+      "prev_words": ["的", "这轮"],
+      "input": "gongshi",
+      "expected": ["公示"]
+    },
+    {
+      "id": "nt_03b",
+      "category": "neutral_tail",
+      "context": "下半场足球比赛刚开始不到五分钟，客队就连续换上两名速度型边锋利用边路传中冲击主队禁区，大家都在密切关注刚刚开始的这轮",
+      "prev_words": ["的", "这轮"],
+      "input": "gongshi",
+      "expected": ["攻势"]
+    },
+    {
+      "id": "nt_04a",
+      "category": "neutral_tail",
+      "context": "修改完底层网络模块的C++源码和头文件之后，构建服务器在清理缓存重新打包时突然报错退出，后台日志完整记录了刚才发生的这一次",
+      "prev_words": ["这", "一次"],
+      "input": "bianyi",
+      "expected": ["编译"]
+    },
+    {
+      "id": "nt_04b",
+      "category": "neutral_tail",
+      "context": "在长期的自然选择压力和高强度紫外线照射环境下，培养皿中流感病毒表面的刺突蛋白基因序列出现了碱基替换，实验报告完整记录了刚才发生的这一次",
+      "prev_words": ["这", "一次"],
+      "input": "bianyi",
+      "expected": ["变异"]
+    },
+    {
+      "id": "nt_05a",
+      "category": "neutral_tail",
+      "context": "根据我国宪法与民法典关于公民基本自由的规定，每一位年满十八周岁的成年公民都依法享有选举、被选举和财产继承资格，法律条文里专门用了一整节来界定这项",
+      "prev_words": ["界定", "这项"],
+      "input": "quanli",
+      "expected": ["权利"]
+    },
+    {
+      "id": "nt_05b",
+      "category": "neutral_tail",
+      "context": "为了从源头上防止腐败现象滋生并规范政府部门的行政审批流程，任何公职人员签发强制许可都必须接受纪检监察机关的外部监督，法律条文里专门用了一整节来界定这项",
+      "prev_words": ["界定", "这项"],
+      "input": "quanli",
+      "expected": ["权力"]
+    },
+    {
+      "id": "nt_06a",
+      "category": "neutral_tail",
+      "context": "我们在零下十五度的东北高速路段对这款纯电动轿车做了满载续航实测，车载电脑从满电出发直到电量耗尽自动停靠服务区，完整回顾并记录了这一段",
+      "prev_words": ["这", "一段"],
+      "input": "licheng",
+      "expected": ["里程"]
+    },
+    {
+      "id": "nt_06b",
+      "category": "neutral_tail",
+      "context": "纪念馆展厅里的三百多张珍贵历史老照片，按年代顺序展现了中国载人航天事业从白手起家艰苦创业到空间站长期驻留的奋斗岁月，完整回顾并记录了这一段",
+      "prev_words": ["这", "一段"],
+      "input": "licheng",
+      "expected": ["历程"]
+    },
+    {
+      "id": "nt_07a",
+      "category": "neutral_tail",
+      "context": "中央气象台在台风登陆前十二个小时就连续推送了红色暴雨通知，要求沿海低洼村镇立刻转移群众并加固防洪堤坝，所以绝对不能忽视当时的这个",
+      "prev_words": ["的", "这个"],
+      "input": "yujing",
+      "expected": ["预警"]
+    },
+    {
+      "id": "nt_07b",
+      "category": "neutral_tail",
+      "context": "在做古汉语诗词翻译和自然语言歧义消解的时候，同一个多义词在不同历史时期和前后段落里往往表达截然相反的含义，所以绝对不能忽视当时的这个",
+      "prev_words": ["的", "这个"],
+      "input": "yujing",
+      "expected": ["语境"]
+    },
+    {
+      "id": "nt_08a",
+      "category": "neutral_tail",
+      "context": "调查记者走访了十几个受灾村庄，在专题报道里详细讲述了老支书冒雨转移全村独居老人的感人事迹，很多读者都被报道里提到的这个",
+      "prev_words": ["的", "这个"],
+      "input": "shili",
+      "expected": ["事例"]
+    },
+    {
+      "id": "nt_08b",
+      "category": "neutral_tail",
+      "context": "这本Python异步编程入门教程写得非常通俗易懂，作者在讲解协程并发调度的时候专门给出了一段二十行的代码片段，初学者可以直接运行书里提供的这个",
+      "prev_words": ["的", "这个"],
+      "input": "shili",
+      "expected": ["示例"]
+    },
+    {
+      "id": "nt_09a",
+      "category": "neutral_tail",
+      "context": "开源社区维护者昨天在GitHub代码仓库上发布了最新的内核驱动安全补丁，为了查清内存泄漏的真正根因，系统架构师打开编辑器逐行审查了仓库里的",
+      "prev_words": ["里", "的"],
+      "input": "yuanma",
+      "expected": ["源码"]
+    },
+    {
+      "id": "nt_09b",
+      "category": "neutral_tail",
+      "context": "在计算机组成原理课讲授有符号整数二进制编码时，老师先在黑板上写出了正负零存在双重表示缺陷的符号加绝对值表示法，要求同学们对比补码、反码与课本里的",
+      "prev_words": ["里", "的"],
+      "input": "yuanma",
+      "expected": ["原码"]
+    },
+    {
+      "id": "nt_10a",
+      "category": "neutral_tail",
+      "context": "无论犯罪嫌疑人在庭审现场如何百般抵赖，高清监控录像和银行转账流水凭证都已经完整摆在合议庭审判席前，任何人都无法篡改已经查明的这一",
+      "prev_words": ["的", "这一"],
+      "input": "shishi",
+      "expected": ["事实"]
+    },
+    {
+      "id": "nt_10b",
+      "category": "neutral_tail",
+      "context": "考古学家对照新出土的战国竹简与司马迁史记中的本纪记载，证实了当年那场诸侯会盟的确切年份与兵力部署，历史学界终于考证清楚了尘封千年的这一",
+      "prev_words": ["的", "这一"],
+      "input": "shishi",
+      "expected": ["史实"]
+    },
+    {
+      "id": "nt_11a",
+      "category": "neutral_tail",
+      "context": "儿童心理发育门诊通常采用韦氏量表和图形推理积木，从工作记忆、空间想象与逻辑归纳三个维度做标准化测试，从而科学评估受试者目前的",
+      "prev_words": ["目前", "的"],
+      "input": "zhilishuiping",
+      "expected": ["智力水平"]
+    },
+    {
+      "id": "nt_11b",
+      "category": "neutral_tail",
+      "context": "国务院考核组深入基层街道调研环保网格化改革与政务服务数字化转型成效，结合群众满意度和河道水质监测指标，全面评估当地政府目前的",
+      "prev_words": ["目前", "的"],
+      "input": "zhilishuiping",
+      "expected": ["治理水平"]
+    },
+    {
+      "id": "nt_12a",
+      "category": "neutral_tail",
+      "context": "为了提升新学期的课堂教学质量，校长在暑假期间专门组织特级名师开展集体备课与教案研讨培训，并在教职工大会上妥善安排好了高三年级所有的",
+      "prev_words": ["所有", "的"],
+      "input": "jiaoshi",
+      "expected": ["教师"]
+    },
+    {
+      "id": "nt_12b",
+      "category": "neutral_tail",
+      "context": "趁着暑假学生离校的窗口期，学校后勤基建处把一号教学楼破损的课桌椅、护眼灯管和多媒体投影仪全部翻新了一遍，彻底整修好了高三年级所有的",
+      "prev_words": ["所有", "的"],
+      "input": "jiaoshi",
+      "expected": ["教室"]
+    },
+    {
+      "id": "cp_01a",
+      "category": "cross_punct_pair",
+      "context": "儿子最近上课总是眯着眼睛看黑板，连坐在第一排都看不清老师写的粉笔字，眼科医生做完散瞳验光后告诉家长，",
+      "prev_words": [],
+      "input": "tadeshiliyouwenti",
+      "expected": ["他的视力有问题"]
+    },
+    {
+      "id": "cp_01b",
+      "category": "cross_punct_pair",
+      "context": "这名外援前锋转会身价高达三千万欧元，结果连续十场联赛颗粒无收还屡次踢飞单刀空门，球迷和体育评论员都开始质疑，",
+      "prev_words": [],
+      "input": "tadeshiliyouwenti",
+      "expected": ["他的实力有问题"]
+    },
+    {
+      "id": "cp_02a",
+      "category": "cross_punct_pair",
+      "context": "期末微积分考试最后一道大题专门考查定积分的分部换元推导，数学老师在黑板上用红粉笔把核心定理圈了出来并反复强调，",
+      "prev_words": [],
+      "input": "zhegegongshifeichangzhongyao",
+      "expected": ["这个公式非常重要"]
+    },
+    {
+      "id": "cp_02b",
+      "category": "cross_punct_pair",
+      "context": "经过三天三夜的艰难外交斡旋，两国代表团终于在停火撤军和人道主义救援通道问题上签署了联合声明，外交部长在记者会上表示，",
+      "prev_words": [],
+      "input": "zhegegongshifeichangzhongyao",
+      "expected": ["这个共识非常重要"]
+    },
+    {
+      "id": "cp_03a",
+      "category": "cross_punct_pair",
+      "context": "东海舰队联合空军航空兵在复杂电磁干扰海域完成了跨昼夜实弹防空拦截演练，所有导弹全部精准命中靶机，舰队指挥官总结说，",
+      "prev_words": [],
+      "input": "zheciyanxifeichangchenggong",
+      "expected": ["这次演习非常成功"]
+    },
+    {
+      "id": "cp_03b",
+      "category": "cross_punct_pair",
+      "context": "青年钢琴家在维也纳金色大厅与交响乐团合作演奏了拉赫玛尼诺夫第三钢琴协奏曲，曲终时全场观众起立鼓掌长达十分钟，乐评人盛赞道，",
+      "prev_words": [],
+      "input": "zheciyanxifeichangchenggong",
+      "expected": ["这次演绎非常成功"]
+    },
+    {
+      "id": "cp_04a",
+      "category": "cross_punct_pair",
+      "context": "师兄今年六月刚刚顺利通过计算机系博士学位论文答辩，昨天我去重点实验室请教开题报告和对比实验方案设计的时候，",
+      "prev_words": [],
+      "input": "tadaoshigeilewohenduojianyi",
+      "expected": ["他导师给了我很多建议"]
+    },
+    {
+      "id": "cp_04b",
+      "category": "cross_punct_pair",
+      "context": "老张平时在饭桌上总爱跟人抬杠挑刺，本来以为他根本懒得搭理我买二手房装修预算超支的烦恼，没想到昨天聊起水电改造时，",
+      "prev_words": [],
+      "input": "tadaoshigeilewohenduojianyi",
+      "expected": ["他倒是给了我很多建议"]
+    },
+    {
+      "id": "cp_05a",
+      "category": "cross_punct_pair",
+      "context": "气象卫星监测到副热带高压边缘正在迅速生成强飑线云团，未来三小时山区极易暴发山洪和泥石流灾害，防汛指挥部紧急通知各乡镇，",
+      "prev_words": [],
+      "input": "bixuzhongshizhegeyujing",
+      "expected": ["必须重视这个预警"]
+    },
+    {
+      "id": "cp_05b",
+      "category": "cross_punct_pair",
+      "context": "在阅读先秦诸子百家典籍或者翻译莎士比亚戏剧台词的时候，如果脱离了人物身份与当时的历史文化背景就很容易望文生义，语言学教授提醒学生，",
+      "prev_words": [],
+      "input": "bixuzhongshizhegeyujing",
+      "expected": ["必须重视这个语境"]
+    },
+    {
+      "id": "cp_06a",
+      "category": "cross_punct_pair",
+      "context": "纪检监察通报里专门剖析了某县交通局长利用公路招投标收受贿赂最终身败名裂的违纪违法案件，廉政警示教育片的主讲人指出，",
+      "prev_words": [],
+      "input": "zhegeshilifeichangdianxing",
+      "expected": ["这个事例非常典型"]
+    },
+    {
+      "id": "cp_06b",
+      "category": "cross_punct_pair",
+      "context": "官方开发手册在第三章用不到三十行Rust代码清晰演示了多线程通道所有权转移与生命周期标注的标准写法，技术博主在入门教程里评价说，",
+      "prev_words": [],
+      "input": "zhegeshilifeichangdianxing",
+      "expected": ["这个示例非常典型"]
+    },
+    {
+      "id": "cp_07a",
+      "category": "cross_punct_pair",
+      "context": "我国公民无论民族、性别和职业差异，只要年满十八周岁且未被剥夺政治资格都可以平等参与基层人大代表投票与竞选，法学教授在普法讲座上解释说，",
+      "prev_words": [],
+      "input": "xianfamingquejiedinglezhexiangquanli",
+      "expected": ["宪法明确界定了这项权利"]
+    },
+    {
+      "id": "cp_07b",
+      "category": "cross_punct_pair",
+      "context": "各级行政机关实施强制查封、扣押财物以及审批特许经营许可时都必须在法定职责范围内行事，严禁任何部门越权执法，最高法院的司法解释强调，",
+      "prev_words": [],
+      "input": "xianfamingquejiedinglezhexiangquanli",
+      "expected": ["宪法明确界定了这项权力"]
+    },
+    {
+      "id": "cp_08a",
+      "category": "cross_punct_pair",
+      "context": "警方刑事技术科不仅从案发现场保险柜把手上提取到了犯罪嫌疑人的完整指纹，还调取到了他作案后在银行ATM机取款的监控录像，公诉人在法庭上指出，",
+      "prev_words": [],
+      "input": "zheyishishiyijingdedaolezhengshi",
+      "expected": ["这一事实已经得到了证实"]
+    },
+    {
+      "id": "cp_08b",
+      "category": "cross_punct_pair",
+      "context": "随着荆州战国楚墓出土的大批竹简文献被逐枚清理释读，学术界长期争论的秦昭襄王伐楚进军路线与司马迁史记的记载完全吻合，历史研究所发表声明称，",
+      "prev_words": [],
+      "input": "zheyishishiyijingdedaolezhengshi",
+      "expected": ["这一史实已经得到了证实"]
+    },
+    {
+      "id": "lw_01a",
+      "category": "long_window",
+      "context": "眼科主任医师昨天下午给刚上初二的儿子做了详细的散瞳验光、眼轴长度测量和角膜地形图筛查，发现他双眼近视度数在半年内涨了两百多度。在随后的两个多月时间里，我们严格按照专家给出的建议调整了每天的作息安排，并且每隔两周就重新做一次全面复查并把各项指标记录在册。虽然最近两次跟踪记录的结果看起来比年初稍微稳定了一些，但大家目前最担心的依然是他的",
+      "prev_words": ["他", "的"],
+      "input": "shili",
+      "expected": ["视力"]
+    },
+    {
+      "id": "lw_01b",
+      "category": "long_window",
+      "context": "下个月即将交手的这位世界拳王曾经连续三年卫冕金腰带，无论是重拳爆发力、步法移动速度还是后半程体能分配都在职业拳坛处于统治地位。在随后的两个多月时间里，我们严格按照专家给出的建议调整了每天的作息安排，并且每隔两周就重新做一次全面复查并把各项指标记录在册。虽然最近两次跟踪记录的结果看起来比年初稍微稳定了一些，但大家目前最担心的依然是他的",
+      "prev_words": ["他", "的"],
+      "input": "shili",
+      "expected": ["实力"]
+    },
+    {
+      "id": "lw_02a",
+      "category": "long_window",
+      "context": "数学系研究小组为了彻底解开这道偏微分方程边值问题的封闭解析解，在黑板上写满了傅里叶变换、留数定理与拉普拉斯渐近展开的整套演算步骤。当时参与讨论的十几个人从下午两点一直争论到深夜十一点，中间推翻了好几种看似可行却存在漏洞的折中思路。直到最后把所有边界条件逐一核对清楚之后，在场的所有人才终于一致认可了最终整理出来的那个",
+      "prev_words": ["的", "那个"],
+      "input": "gongshi",
+      "expected": ["公式"]
+    },
+    {
+      "id": "lw_02b",
+      "category": "long_window",
+      "context": "本轮多边经贸峰会专门围绕跨境碳排放关税减免、半导体供应链合作与双边市场准入清单展开了为期五天的高级别部长闭门磋商谈判。当时参与讨论的十几个人从下午两点一直争论到深夜十一点，中间推翻了好几种看似可行却存在漏洞的折中思路。直到最后把所有边界条件逐一核对清楚之后，在场的所有人才终于一致认可了最终整理出来的那个",
+      "prev_words": ["的", "那个"],
+      "input": "gongshi",
+      "expected": ["共识"]
+    },
+    {
+      "id": "lw_03a",
+      "category": "long_window",
+      "context": "基础设施团队升级了持续集成集群上的LLVM与Rust交叉工具链版本，并对包含两百万行C++模板代码的底层渲染引擎执行了全量链接时优化构建。技术团队随后把全部原始观测数据导入自动化分析平台做了三轮独立比对，仔细排除了环境波动与仪器偶发噪声带来的干扰。为了给下个月提交的年度技术报告提供可靠依据，值班人员在系统档案里详细记录了昨天下午新出现的这一次",
+      "prev_words": ["这", "一次"],
+      "input": "bianyi",
+      "expected": ["编译"]
+    },
+    {
+      "id": "lw_03b",
+      "category": "long_window",
+      "context": "病毒学国家重点实验室对春季采集的三百份禽流感毒株样本进行了全基因组高通量测序，重点追踪血凝素刺突蛋白受体结合区的氨基酸位点替换。技术团队随后把全部原始观测数据导入自动化分析平台做了三轮独立比对，仔细排除了环境波动与仪器偶发噪声带来的干扰。为了给下个月提交的年度技术报告提供可靠依据，值班人员在系统档案里详细记录了昨天下午新出现的这一次",
+      "prev_words": ["这", "一次"],
+      "input": "bianyi",
+      "expected": ["变异"]
+    },
+    {
+      "id": "lw_04a",
+      "category": "long_window",
+      "context": "省气象局与水利厅防汛抗旱指挥部在超强台风登陆前二十四小时就联合发布了特大暴雨与山洪地质灾害最高等级紧急避险通报。遗憾的是刚开始有不少缺乏经验的年轻同事觉得这只是老生常谈，在实际操作过程中只顾着低头按照刻板流程推进而忽略了外部条件的变化。在总结上次出现的严重失误教训时，负责人再次严肃提醒大家今后一定要高度重视当时的这个",
+      "prev_words": ["的", "这个"],
+      "input": "yujing",
+      "expected": ["预警"]
+    },
+    {
+      "id": "lw_04b",
+      "category": "long_window",
+      "context": "汉英同声传译与古典文献训诂研究最忌讳脱离说话人的社会身份、时代修辞习惯以及上下段落的对话情绪去孤立地逐字硬译多义词汇。遗憾的是刚开始有不少缺乏经验的年轻同事觉得这只是老生常谈，在实际操作过程中只顾着低头按照刻板流程推进而忽略了外部条件的变化。在总结上次出现的严重失误教训时，负责人再次严肃提醒大家今后一定要高度重视当时的这个",
+      "prev_words": ["的", "这个"],
+      "input": "yujing",
+      "expected": ["语境"]
+    },
+    {
+      "id": "lw_05a",
+      "category": "long_window",
+      "context": "网络安全团队在审计一个开源Linux内核模块与GitHub第三方加密库的依赖树时，怀疑某个历史提交在底层C语言指针释放路径里暗藏后门。助教花了整整一个周末把容易混淆的几个关键细节重新梳理成对比讲义，并且在答疑课上带着大家一步一步推导了每一种情况下的具体表现。想要彻底搞懂底层逻辑而不只是死记硬背结论，最有效的方法就是静下心来仔细对照这份资料里的",
+      "prev_words": ["里", "的"],
+      "input": "yuanma",
+      "expected": ["源码"]
+    },
+    {
+      "id": "lw_05b",
+      "category": "long_window",
+      "context": "计算机组成原理教材在第一章专门用八位有符号二进制整数举例，详细讲解了最高位作符号位时正零与负零并存以及加减法溢出的算术编码规则，并引出了反码和补码。助教花了整整一个周末把容易混淆的几个关键细节重新梳理成对比讲义，并且在答疑课上带着大家一步一步推导了每一种情况下的具体表现。想要彻底搞懂底层逻辑而不只是死记硬背结论，最有效的方法就是静下心来仔细对照这份资料里的",
+      "prev_words": ["里", "的"],
+      "input": "yuanma",
+      "expected": ["原码"]
+    },
+    {
+      "id": "lw_06a",
+      "category": "long_window",
+      "context": "反贪污贿赂专案组历时半年调取了涉案空壳公司的全部跨境银行流水、海关报关单据以及地下车库高清监控录像，完整锁定了嫌疑人转移赃款的犯罪证据链。在此之前外界曾经流传过好几种截然不同的猜测版本，甚至有人撰文质疑早期公开材料在关键时间节点上存在前后矛盾之处。随着今天上午全套权威鉴定材料与原始档案正式向社会公开，任何人都已经无法否认经过严格核查确认的这一",
+      "prev_words": ["的", "这一"],
+      "input": "shishi",
+      "expected": ["事实"]
+    },
+    {
+      "id": "lw_06b",
+      "category": "long_window",
+      "context": "考古研究所联合历史系古文字学者对安阳殷墟新发掘的三百多片刻辞甲骨文与西周青铜铭文做了碳十四测年和商周世系纪年对照考证。在此之前外界曾经流传过好几种截然不同的猜测版本，甚至有人撰文质疑早期公开材料在关键时间节点上存在前后矛盾之处。随着今天上午全套权威鉴定材料与原始档案正式向社会公开，任何人都已经无法否认经过严格核查确认的这一",
+      "prev_words": ["的", "这一"],
+      "input": "shishi",
+      "expected": ["史实"]
+    },
+    {
+      "id": "td_01",
+      "category": "tech_discourse",
+      "context": "我们用纯Rust重写了输入法的底层语言模型推理引擎，不依赖任何外部C++动态库，直接通过AVX2指令集加速量化矩阵乘法，",
+      "prev_words": [],
+      "input": "dancianjianyanchibudaolianghaomiao",
+      "expected": ["单次按键延迟不到两毫秒"]
+    },
+    {
+      "id": "td_02",
+      "category": "tech_discourse",
+      "context": "为了在轻薄本和手机CPU上实现长上下文语义消歧，我们将模型词表严格设计为一万零二百四十个单字符Token，并引入前缀树缓存机制，",
+      "prev_words": [],
+      "input": "bimianchongfujisuanlishishangwen",
+      "expected": ["避免重复计算历史上文"]
+    },
+    {
+      "id": "td_03",
+      "category": "tech_discourse",
+      "context": "提交Pull Request到GitHub主分支之前，请务必先在本地跑通cargo clippy静态检查和全部单元测试，确保没有任何编译器告警，",
+      "prev_words": [],
+      "input": "ranhouzaituisongdaoyuanchengcangku",
+      "expected": ["然后再推送到远程仓库"]
+    },
+    {
+      "id": "td_04",
+      "category": "tech_discourse",
+      "context": "这台老式机械手表已经陪伴祖父走过了整整半个世纪，虽然表壳边缘有些磨损，但经过钟表匠拆洗上油之后，",
+      "prev_words": [],
+      "input": "zoushiyiranfeichangzhunque",
+      "expected": ["走时依然非常准确"]
+    },
+    {
+      "id": "td_05",
+      "category": "tech_discourse",
+      "context": "把训练好的Mei-15M模型导出为GGUF格式并放入数据目录之后，用户既可以继续使用默认的高速统计模型，也可以在任务栏右键菜单里，",
+      "prev_words": [],
+      "input": "suishiqiehuandaoshenjingyuyanmoxing",
+      "expected": ["随时切换到神经语言模型"]
+    },
+    {
+      "id": "td_06",
+      "category": "tech_discourse",
+      "context": "在线上高并发微服务架构中，网关层一旦发现下游数据库连接池响应变慢就必须立刻触发熔断降级保护，",
+      "prev_words": [],
+      "input": "fangzhixuebengxiaoyingkuosan",
+      "expected": ["防止雪崩效应扩散"]
+    },
+    {
+      "id": "td_07",
+      "category": "tech_discourse",
+      "context": "在Windows平台上接入TSF文本服务框架时，必须处理好沙盒应用的命名管道权限与UTF-16光标偏移同步，否则候选栏位置就会漂移，",
+      "prev_words": [],
+      "input": "yingxiangyonghudeshurutiyan",
+      "expected": ["影响用户的输入体验"]
+    },
+    {
+      "id": "td_08",
+      "category": "tech_discourse",
+      "context": "当上下文长度超过两百一十六个字符的高水位阈值时，会话状态机会优先沿着句号、问号或逗号边界做分句对齐裁剪，",
+      "prev_words": [],
+      "input": "baoliuzuiwanzhengdeyuyixinxi",
+      "expected": ["保留最完整的语义信息"]
+    }
+  ]
+}

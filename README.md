@@ -8,7 +8,9 @@
 - **统一词图联合解码（Unified Lattice）**：
   - 414 标准全拼音节按 ASCII 字典序编码为 `SyllableId(u16)`，任意前缀/声母对应连续区间。
   - **Weighted Syllable DAG** 统一承载：精确全拼、尾缀补全、全简混拼（含句中单字母声母简拼）、可配置声韵母模糊音（`z/zh`, `c/ch`, `s/sh`, `l/n`, `f/h`, `r/l`, `an/ang`, `en/eng`, `in/ing`, `ian/iang`, `uan/uang`）、高频手误容错（相邻字母换位如 `zhognguo`/`nihoa`/`shiuguo`、重键连击如 `zhonggguo`）及隔音符 `'`。
-  - **前向 Beam Viterbi + 后向 A\*** 结合 **4.79M 2-gram + 2.19M 3-gram Backoff 语言模型**（每状态预切片 L1 缓存查询），实现亚毫秒级单次按键解码延迟。
+  - **双语言模型后端可配置按需热切换**：
+    - **`ngram`（默认）**：4.79M 2-gram + 2.19M 3-gram Backoff 零拷贝语言模型（前向 Beam Viterbi + 后向 A\*），亚毫秒级单次按键延迟，默认启动不读取神经模型权重。
+    - **`neural`（`Mei-15M` 神经语言模型）**：零外部 C/C++ 依赖的纯 Rust `Qwen3` GGUF 引擎（`12L × 256D`、GQA `4:2` + `QK-Norm`、`V = 10,240` 纯单字符词表、`Q8_0 × Q8_0` AVX2+FMA / NEON 推理 + Radix Prefix-Trie KV-Cache），基于统一词图后向 A\* 候选池 + 单趟拓扑前缀树批量前向重打分，支持最高 256 字符跨逗号/跨句长上文语境消歧（首次切换时按需懒加载 `zh_neural.gguf`）。
 - **原生中英混输**：英文词（含 `C++`、`UTF-8`、`win11`、`don't` 等）与中文词在同一词图里平权竞争，配合对称语种切换代价、大写字母意图触发与可选中英自动空格。
 - **第三方词库热导入**：支持 Rime `.dict.yaml`（含无注音词库按字表自动注音）、搜狗细胞词库 `.scel`、通用 `.tsv`/`.txt`（兼容深蓝词库转换），自动做对数分位数归一化并作为独立只读层挂载，不污染主词库。
 - **人性化动态记忆**：基于两级层级 Dirichlet Cache LM（严格概率归一化）与逻辑时钟半衰期衰减，同时记录 `UserUnigram` + `UserBigram`、支持 1 轮退格精确撤销防误学、分段选词自动造词、一键忘词/降权（墓碑机制），通过人类可读的 UTF-8 TSV WAL 增量持久化与自动压缩。
@@ -22,9 +24,9 @@
 - `crates/mei-server/` — Windows 单用户本地守护进程（单实例独占 `UserMemory`、AppContainer 兼容 Named Pipe、Direct2D/DirectWrite 浮动候选栏 UI）。
 - `crates/mei-tsf/` — 薄 Windows TSF COM DLL（`ITfTextInputProcessorEx`、`ITfKeyEventSink`、`ITfCompositionSink`、`ITfThreadMgrEventSink`、`ITfDisplayAttributeProvider`、`DllRegisterServer`）。
 - `scripts/windows/` — Windows 管理员安装/注册脚本（`install.ps1` / `uninstall.ps1`）。
-- `eval/cases.json` — 覆盖日常整句、多音字、简拼、模糊音、手误纠错、中英混输与纯中文防误切的 126 条离线评测用例。
-- `experiments/mei-lm/` — 输入法专用超轻语言模型（`Mei-Qwen3-36M`）预训练、GGUF 导出与 71 题语境消歧基准实验（详见 [`REPORT.md`](experiments/mei-lm/REPORT.md)）。
-- `docs/neural-lm-architecture.md` — 新一代纯神经语言模型（`f = g + h` 字节同步解码、L3 常驻 `10M` 蒸馏压缩、长上下文与无卡 `kNN-LM` 个性化）架构方案与落地计划。
+- `eval/cases.json` & `eval/long_context.json` — 126 条常规全拼/混输基准用例 + 60 条跨分句/远距离长上文（平均 83 字、最长 185 字跨多句语境）同音与整句对比评测集。
+- `experiments/mei-lm/` — 输入法专用纯单字符超轻神经语言模型（`Mei-15M` v3，`14.43M` 参数，`V = 10,240`）预训练、蒸馏、GGUF 导出与 71 题语境消歧基准（详见 [`REPORT.md`](experiments/mei-lm/REPORT.md)）。
+- `docs/mei-lm-v3-training-spec.md` & `docs/neural-lm-architecture.md` — `Mei-15M` v3 数学/训练规格与 `f = g + h` 字节同步神经解码架构方案。
 
 ## 快速上手
 
@@ -41,22 +43,25 @@ cargo build --release --bin mei-cli
 ### 2. 启动 TUI 输入法模拟器体验打字手感
 
 ```bash
+# 默认 3-gram 模型（若存在 data/compiled/zh_neural.gguf，可在 TUI 内按 F5 实时热切换至 Mei-15M）
 ./target/release/mei-cli tui
-# 可选：挂载第三方导入词库或默认开启常用模糊音
-./target/release/mei-cli tui --fuzzy common --ext data/compiled/ext_tencent.meidict
+# 直接以 Mei-15M 神经语言模型启动体验
+./target/release/mei-cli tui --lm neural
+# 可选：指定自定义 GGUF 路径、挂载第三方词库或开启常用模糊音
+./target/release/mei-cli tui --lm neural --neural-model experiments/mei-lm/out/gguf/mei-15m-s1-q8_0.gguf --fuzzy common
 ```
 
 **TUI 快捷键：**
 - `Space` / `1-7`：选词上屏（支持分段选词与上下文传递）
 - `Enter`：原样英文/ASCII 上屏（并自动学习未登录英文词）
-- `←` / `→` / `↑` / `↓` / `Tab`：移动候选高亮
-- `-` / `=` / `PgUp` / `PgDn`：翻页
-- `Del` / `Ctrl+D`：遗忘/降权当前高亮词（墓碑机制）
-- `F1` / `Shift+Tab`：中英直出切换
+- `←` / `→` / `Home` / `End`：移动预编辑拼音光标；`↑` / `↓` / `Tab`：移动候选高亮
+- `,` / `.` / `PgUp` / `PgDn`：翻页
+- `Ctrl+Del` / `Ctrl+D`：遗忘/降权当前高亮词（墓碑机制）
+- `F1`：中英直出切换
 - `F2`：开关实时遥测与路径打分明细
 - `F3`：切换模糊音（关闭 / 常用 / 全部）
 - `F4`：开关手误容错
-- `F5`：开关中英自动空格
+- `F5`：实时热切换语言模型（`3-gram` 默认 ⇄ `Mei-15M` 神经模型）
 - `Ctrl+L`：清空文本区 | `Ctrl+Q` / `Ctrl+C`：退出并压缩保存用户记忆
 
 ### 3. 导入第三方词库
@@ -70,8 +75,17 @@ cargo build --release --bin mei-cli
 ### 4. 运行离线评测与单句打分诊断
 
 ```bash
-./target/release/mei-cli eval --verbose
-./target/release/mei-cli trace yongrustxieyigeshurufa
+# 常规 126 题基准评测（默认 3-gram vs Mei-15M）
+./target/release/mei-cli eval --lm ngram --verbose
+./target/release/mei-cli eval --lm neural --verbose
+
+# 长上文跨分句语境消歧专项评测（对比 3-gram 局部窗口 vs Mei-15M 256 字长上下文）
+./target/release/mei-cli eval --cases eval/long_context.json --lm ngram --verbose
+./target/release/mei-cli eval --cases eval/long_context.json --lm neural --verbose
+
+# 单句因果打分与长上文语境诊断
+./target/release/mei-cli trace --lm neural yongrustxieyigeshurufa
+./target/release/mei-cli trace --lm neural --context "参加婚礼的时候，新娘穿的" fuzhuang
 ```
 
 ### 5. 编译与安装 Windows TSF 输入法（Windows 10/11 x64）
@@ -88,7 +102,8 @@ cargo build --release -p mei-tsf -p mei-server
 powershell -ExecutionPolicy Bypass -File .\scripts\windows\install.ps1
 ```
 
-- 切换中英：单击 `Shift`；切换全半角标点：`Ctrl+.`；忘词：`Ctrl+Delete`；翻页：`-`/`=` 或 `PgUp`/`PgDn`；退出组合：`Esc`；原样上屏：`Enter`。
+- 切换语言模型：右键点击任务栏「中/英」图标 → `语言模型` → 在 **`3-gram 统计模型 (默认)`** 与 **`Mei-15M 神经语言模型`** 之间实时切换（也可在 `%APPDATA%\Mei\config.toml` 中设置 `lm_backend = ngram` 或 `lm_backend = neural`；将 `zh_neural.gguf` 放入 `C:\ProgramData\Mei\compiled\` 或 `%APPDATA%\Mei\models\` 即可自动加载）。
+- 切换中英：单击 `Shift`；切换全半角标点：`Ctrl+.`；忘词：`Ctrl+Delete`；翻页：`,`/`. `（或配置 `-`/`=`）及 `PgUp`/`PgDn`；退出组合：`Esc`；原样上屏：`Enter`。
 - 扩展第三方词库：将 `mei-cli import` 生成的 `.meidict` 放入 `%APPDATA%\Mei\dicts\` 后重启 `mei-server.exe` 即可自动挂载。
 - 卸载（保留 `%APPDATA%\Mei\user.wal` 用户记忆）：
   ```powershell

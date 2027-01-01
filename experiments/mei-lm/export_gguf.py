@@ -18,7 +18,7 @@ def main() -> None:
     ap = argparse.ArgumentParser()
     ap.add_argument("--hf-dir", type=Path, required=True)
     ap.add_argument("--out-dir", type=Path, required=True)
-    ap.add_argument("--name", type=str, default="mei-qwen3-10m")
+    ap.add_argument("--name", type=str, default="mei-15m")
     ap.add_argument(
         "--llama-dir",
         type=Path,
@@ -29,6 +29,7 @@ def main() -> None:
     ap.add_argument("--skip-quantize", action="store_true", default=False)
     args = ap.parse_args()
 
+    sys.path.insert(0, str(args.llama_dir / "gguf-py"))
     sys.path.insert(0, str(args.llama_dir))
     import gguf  # noqa: E402
     from conversion.qwen import Qwen3Model  # noqa: E402

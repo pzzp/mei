@@ -89,6 +89,17 @@ if (-not [string]::IsNullOrWhiteSpace($DataDir) -and (Test-Path $DataDir)) {
             Copy-Item -Path $file.FullName -Destination (Join-Path $compiledDataDir $file.Name) -Force
         }
     }
+    $neuralCandidates = @(
+        (Join-Path $DataDir 'zh_neural.gguf'),
+        (Join-Path $repoRoot 'experiments\mei-lm\out\gguf\mei-15m-s1-q8_0.gguf')
+    )
+    foreach ($gguf in $neuralCandidates) {
+        if (Test-Path $gguf) {
+            Copy-Item -Path $gguf -Destination (Join-Path $compiledDataDir 'zh_neural.gguf') -Force
+            Write-Host "  Installed neural LM: $gguf -> $compiledDataDir\zh_neural.gguf"
+            break
+        }
+    }
 } else {
     Write-Warning "Compiled data directory not found; skipped copying *.mei* files."
 }

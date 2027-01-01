@@ -15,19 +15,81 @@ use crate::syllable::SyllableId;
 
 /// Max static-score gap behind a Rank-1 single English word for keeping the primary
 /// all-Chinese multi-word sentence (filters typo garbage on pure English words).
-const PRIMARY_ZH_BEHIND_EN_GAP: f32 = 4.5;
+pub(super) const PRIMARY_ZH_BEHIND_EN_GAP: f32 = 4.5;
 /// Max character count for keeping a secondary multi-word sentence candidate.
-const SECONDARY_SENTENCE_MAX_CHARS: usize = 3;
+pub(super) const SECONDARY_SENTENCE_MAX_CHARS: usize = 3;
 /// Max static-score gap behind the best static path for a secondary multi-word sentence.
-const SECONDARY_SENTENCE_STATIC_GAP: f32 = 2.2;
+pub(super) const SECONDARY_SENTENCE_STATIC_GAP: f32 = 2.2;
 /// Max total-score gap behind the best full-span Chinese match for surfacing an English
 /// tail prefix completion in `top_full`.
-const EN_PREFIX_ZH_GAP: f32 = 2.2;
+pub(super) const EN_PREFIX_ZH_GAP: f32 = 2.2;
 /// Max base-score gap behind an exact English match for surfacing an English prefix completion.
-const EN_PREFIX_EXACT_GAP: f32 = 1.3;
+pub(super) const EN_PREFIX_EXACT_GAP: f32 = 1.3;
 
 #[inline]
-fn single_edge_kind(e: &WordEdge<'_>, full_span: bool) -> CandidateKind {
+pub(super) fn is_en_prefix_completion_viable(
+    step_total: f32,
+    pinyin_penalty: f32,
+    best_zh_full_score: f32,
+    best_en_exact_score: f32,
+) -> bool {
+    let en_base_score = step_total - pinyin_penalty;
+    best_zh_full_score - step_total <= EN_PREFIX_ZH_GAP
+        && best_en_exact_score - en_base_score <= EN_PREFIX_EXACT_GAP
+}
+
+pub(super) fn for_each_surviving_nbest_path(
+    nbest: &[RankedPath],
+    edges: &[WordEdge<'_>],
+    cfg: &DecoderConfig,
+    mut on_keep: impl FnMut(usize, &RankedPath, bool),
+) {
+    let mut best_static_score: Option<f32> = None;
+    let mut kept_multi_word = 0usize;
+    let top0_is_en_single = nbest
+        .first()
+        .is_some_and(|p| p.edge_indices.len() == 1 && edges[p.edge_indices[0]].lang == Lang::En);
+
+    for (rank, path) in nbest.iter().enumerate() {
+        let is_multi = path.edge_indices.len() >= 2;
+        let is_all_zh = path.edge_indices.iter().all(|&i| edges[i].lang == Lang::Zh);
+        if rank > 0 {
+            if !is_multi || kept_multi_word >= cfg.nbest_sentences {
+                continue;
+            }
+            if top0_is_en_single && kept_multi_word == 0 && is_all_zh {
+                let base_static = *best_static_score.get_or_insert(nbest[0].static_score);
+                if base_static - path.static_score > PRIMARY_ZH_BEHIND_EN_GAP {
+                    continue;
+                }
+                best_static_score = Some(path.static_score);
+            } else {
+                let total_chars: usize = path
+                    .edge_indices
+                    .iter()
+                    .map(|&i| edges[i].char_count as usize)
+                    .sum();
+                if total_chars > SECONDARY_SENTENCE_MAX_CHARS {
+                    continue;
+                }
+                let base_static = *best_static_score.get_or_insert(nbest[0].static_score);
+                if base_static - path.static_score > SECONDARY_SENTENCE_STATIC_GAP {
+                    continue;
+                }
+                if path.static_score > base_static {
+                    best_static_score = Some(path.static_score);
+                }
+            }
+        }
+        if is_multi {
+            kept_multi_word += 1;
+        }
+        on_keep(rank, path, is_all_zh);
+    }
+}
+
+#[inline]
+pub(super) fn single_edge_kind(e: &WordEdge<'_>, full_span: bool) -> CandidateKind {
     if e.is_prefix_completion {
         CandidateKind::PrefixWord
     } else if e.lang == Lang::Zh && e.char_count == 1 {
@@ -40,7 +102,7 @@ fn single_edge_kind(e: &WordEdge<'_>, full_span: bool) -> CandidateKind {
 }
 
 #[inline]
-fn candidate_from_edge(e: &WordEdge<'_>, full_span: bool, score: f32) -> Candidate {
+pub(super) fn candidate_from_edge(e: &WordEdge<'_>, full_span: bool, score: f32) -> Candidate {
     Candidate {
         text: e.text.to_string(),
         consumed_bytes: e.end,
@@ -58,7 +120,7 @@ fn candidate_from_edge(e: &WordEdge<'_>, full_span: bool, score: f32) -> Candida
 
 /// Collects all exact full-pinyin syllable segmentations covering `dag.len`
 /// in `1..=max_syls` syllables (skipping `'` separators between syllables).
-fn collect_exact_full_segmentations(
+pub(super) fn collect_exact_full_segmentations(
     bytes: &[u8],
     dag: &SyllableDag,
     max_syls: usize,
@@ -107,12 +169,16 @@ fn collect_exact_full_segmentations(
     out
 }
 
-/// Collects supplemental exact-match Chinese `WordEdge`s for `syllables` covering
+pub(super) struct RankedPath {
+    pub(super) edge_indices: Vec<usize>,
+    pub(super) score: f32,
+    pub(super) static_score: f32,
+    pub(super) steps: Option<Vec<StepScores>>,
+}
 
-enum TopOrigin<'a> {
+enum TopOrigin {
     Path(usize),
-    LatticeEdge(usize),
-    Supplemental(WordEdge<'a>),
+    SingleEdge(TraceStep),
 }
 
 /// Mixes N-Best sentences, full-span exact words (with full pagination beyond
@@ -134,16 +200,135 @@ pub(super) fn mix_candidates<'a>(
     dedup: &mut DedupMap,
     cfg: &DecoderConfig,
 ) -> (Vec<Candidate>, Vec<TraceStep>) {
+    let ranked: Vec<RankedPath> = nbest
+        .iter()
+        .map(|p| {
+            let mut ctx = init_ctx;
+            let mut static_total = 0.0f32;
+            for &ei in &p.edge_indices {
+                let e = &edges[ei];
+                let (step, next_bg_id) =
+                    eval_step_scores(&ctx, e, lex.lm, memory, mem_cache, cfg);
+                static_total += step.total - step.user_unigram - step.user_bigram;
+                ctx = PrevContext::from_word(
+                    e.text_hash,
+                    e.lm_id,
+                    next_bg_id,
+                    Some(e.lang),
+                    e.explicit_en_case,
+                    lex.lm,
+                    memory,
+                );
+            }
+            RankedPath {
+                edge_indices: p.edge_indices.clone(),
+                score: p.score,
+                static_score: static_total,
+                steps: None,
+            }
+        })
+        .collect();
+
+    let supp_edges = collect_full_span_supp_edges(eff_input, dag, lex, memory, mem_cache, dedup, cfg);
+    let prefix_supp_edges =
+        collect_first_syllable_supp_edges(eff_input, dag, suffix_h, lex, memory, mem_cache, dedup, cfg);
+
+    mix_ranked_candidates(
+        raw_input,
+        eff_input,
+        edges,
+        &supp_edges,
+        &prefix_supp_edges,
+        &ranked,
+        suffix_h,
+        lex,
+        cfg,
+        |e| eval_step_scores(&init_ctx, e, lex.lm, memory, mem_cache, cfg).0,
+        |rank| {
+            let dp = DecodedPath {
+                edge_indices: ranked[rank].edge_indices.clone(),
+                score: ranked[rank].score,
+            };
+            build_path_trace(init_ctx, &dp, edges, lex, memory, mem_cache, cfg)
+        },
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(super) fn collect_full_span_supp_edges<'a>(
+    eff_input: &str,
+    dag: &SyllableDag,
+    lex: &Lexicon<'a>,
+    memory: &'a UserMemory,
+    mem_cache: &MemoryEvalCache,
+    dedup: &mut DedupMap,
+    cfg: &DecoderConfig,
+) -> Vec<WordEdge<'a>> {
+    let eff_len = eff_input.len();
+    let mut out = Vec::new();
+    for syls in collect_exact_full_segmentations(eff_input.as_bytes(), dag, 4) {
+        out.extend(collect_exact_zh_edges(
+            0, eff_len, &syls, lex, memory, mem_cache, dedup, cfg,
+        ));
+    }
+    out
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(super) fn collect_first_syllable_supp_edges<'a>(
+    eff_input: &str,
+    dag: &SyllableDag,
+    suffix_h: &[f32],
+    lex: &Lexicon<'a>,
+    memory: &'a UserMemory,
+    mem_cache: &MemoryEvalCache,
+    dedup: &mut DedupMap,
+    cfg: &DecoderConfig,
+) -> Vec<WordEdge<'a>> {
+    let eff_len = eff_input.len();
+    let target_pos = suffix_h.len().saturating_sub(1);
+    if target_pos == 0 {
+        return Vec::new();
+    }
+    if let Some(first_edge) = dag.edges_from[0]
+        .iter()
+        .filter(|e| e.kind == EdgeKind::Exact)
+        .max_by_key(|e| e.end)
+    {
+        let span = first_edge.end as usize;
+        if span < eff_len && span <= target_pos && suffix_h[span].is_finite() {
+            let syls = [first_edge.range.lo];
+            return collect_exact_zh_edges(0, span, &syls, lex, memory, mem_cache, dedup, cfg);
+        }
+    }
+    Vec::new()
+}
+
+/// Shared candidate ranker & mixer across both n-gram and neural backends (single source of truth
+/// for N-best sentence filtering, English prefix guards, partial-prefix ordering, symbols, and trace).
+#[allow(clippy::too_many_arguments)]
+pub(super) fn mix_ranked_candidates<'a, F, T>(
+    raw_input: &str,
+    eff_input: &str,
+    edges: &[WordEdge<'a>],
+    supp_full_edges: &[WordEdge<'a>],
+    supp_prefix_edges: &[WordEdge<'a>],
+    nbest: &[RankedPath],
+    suffix_h: &[f32],
+    lex: &Lexicon<'a>,
+    cfg: &DecoderConfig,
+    mut eval_single_edge: F,
+    mut build_winner_path_trace: T,
+) -> (Vec<Candidate>, Vec<TraceStep>)
+where
+    F: FnMut(&WordEdge<'a>) -> StepScores,
+    T: FnMut(usize) -> Vec<TraceStep>,
+{
     let eff_len = eff_input.len();
     let mut out: Vec<Candidate> = Vec::with_capacity(48);
     let mut seen: FastHashSet<String> = FastHashSet::default();
 
-    let eval_single_edge = |e: &WordEdge<'_>| -> StepScores {
-        eval_step_scores(&init_ctx, e, lex.lm, memory, mem_cache, cfg).0
-    };
-    let score_single_edge = |e: &WordEdge<'_>| -> f32 { eval_single_edge(e).total };
-
-    let build_path_candidate = |path: &DecodedPath| -> Candidate {
+    let build_path_candidate = |path: &RankedPath| -> Candidate {
         let total_len: usize = path.edge_indices.iter().map(|&i| edges[i].text.len()).sum();
         let mut text = String::with_capacity(total_len);
         for &i in &path.edge_indices {
@@ -185,7 +370,7 @@ pub(super) fn mix_candidates<'a>(
         }
     };
 
-    let mut top_winner_origin: Option<TopOrigin<'a>> = None;
+    let mut top_winner_origin: Option<TopOrigin> = None;
 
     {
         let mut push_cand = |c: Candidate| -> bool {
@@ -197,126 +382,52 @@ pub(super) fn mix_candidates<'a>(
             }
         };
 
-        let path_static_score = |path: &DecodedPath| -> f32 {
-            let mut ctx = init_ctx;
-            let mut total = 0.0f32;
-            for &ei in &path.edge_indices {
-                let e = &edges[ei];
-                let (step, next_bg_id) =
-                    eval_step_scores(&ctx, e, lex.lm, memory, mem_cache, cfg);
-                total += step.total - step.user_unigram - step.user_bigram;
-                ctx = PrevContext::from_word(
-                    e.text_hash,
-                    e.lm_id,
-                    next_bg_id,
-                    Some(e.lang),
-                    e.explicit_en_case,
-                    lex.lm,
-                    memory,
-                );
-            }
-            total
-        };
-
         let target_pos = suffix_h.len().saturating_sub(1);
-
-        // 1 & 2. Always keep top-1 full-span path; when top-1 is a single English word,
-        //        still keep the primary all-Chinese multi-word sentence (within static
-        //        gap `<= 4.5` so typo garbage on pure English words stays filtered) so
-        //        English Rank-1 never erases a genuine Chinese full-span decoding.
-        //        Additional secondary multi-word sentences (up to `cfg.nbest_sentences`
-        //        total) are kept only when short (`<= 3` chars) AND within `2.2` of the
-        //        best static LM path.
-        let mut top_full: Vec<(Candidate, TopOrigin<'a>)> = Vec::with_capacity(32);
+        let mut top_full: Vec<(Candidate, TopOrigin)> = Vec::with_capacity(32);
         let mut best_zh_full_score = f32::NEG_INFINITY;
         let mut best_en_exact_score = f32::NEG_INFINITY;
-        let mut best_static_score: Option<f32> = None;
-        let mut kept_multi_word = 0usize;
-        let top0_is_en_single = nbest
-            .first()
-            .is_some_and(|p| p.edge_indices.len() == 1 && edges[p.edge_indices[0]].lang == Lang::En);
-        for (rank, path) in nbest.iter().enumerate() {
-            let is_multi = path.edge_indices.len() >= 2;
-            let is_all_zh = path.edge_indices.iter().all(|&i| edges[i].lang == Lang::Zh);
-            if rank > 0 {
-                if !is_multi || kept_multi_word >= cfg.nbest_sentences {
-                    continue;
-                }
-                if top0_is_en_single && kept_multi_word == 0 && is_all_zh {
-                    let base_static =
-                        *best_static_score.get_or_insert_with(|| path_static_score(&nbest[0]));
-                    let p_static = path_static_score(path);
-                    if base_static - p_static > PRIMARY_ZH_BEHIND_EN_GAP {
-                        continue;
-                    }
-                    best_static_score = Some(p_static);
-                } else {
-                    let total_chars: usize = path
-                        .edge_indices
-                        .iter()
-                        .map(|&i| edges[i].char_count as usize)
-                        .sum();
-                    if total_chars > SECONDARY_SENTENCE_MAX_CHARS {
-                        continue;
-                    }
-                    let base_static =
-                        *best_static_score.get_or_insert_with(|| path_static_score(&nbest[0]));
-                    let p_static = path_static_score(path);
-                    if base_static - p_static > SECONDARY_SENTENCE_STATIC_GAP {
-                        continue;
-                    }
-                    if p_static > base_static {
-                        best_static_score = Some(p_static);
-                    }
-                }
-            }
-            if is_multi {
-                kept_multi_word += 1;
-            }
+
+        for_each_surviving_nbest_path(nbest, edges, cfg, |rank, path, is_all_zh| {
             if target_pos == eff_len && is_all_zh {
                 best_zh_full_score = best_zh_full_score.max(path.score);
             }
             top_full.push((build_path_candidate(path), TopOrigin::Path(rank)));
-        }
+        });
 
-        let mut prefix_completions: Vec<(usize, f32)> = Vec::new();
-        for (ei, e) in edges.iter().enumerate() {
-            if e.start == 0 && e.end == eff_len {
-                let score = score_single_edge(e);
-                if e.is_prefix_completion {
-                    prefix_completions.push((ei, score));
+        let mut prefix_completions: Vec<(&WordEdge<'a>, StepScores)> = Vec::new();
+        for e in edges
+            .iter()
+            .filter(|e| e.start == 0 && e.end == eff_len)
+            .chain(supp_full_edges.iter())
+        {
+            let step = eval_single_edge(e);
+            if e.is_prefix_completion {
+                prefix_completions.push((e, step));
+            } else {
+                if e.lang == Lang::Zh {
+                    best_zh_full_score = best_zh_full_score.max(step.total);
                 } else {
-                    if e.lang == Lang::Zh {
-                        best_zh_full_score = best_zh_full_score.max(score);
-                    } else {
-                        best_en_exact_score = best_en_exact_score.max(score);
-                    }
-                    top_full.push((candidate_from_edge(e, true, score), TopOrigin::LatticeEdge(ei)));
+                    best_en_exact_score = best_en_exact_score.max(step.total);
                 }
-            }
-        }
-
-        for syls in collect_exact_full_segmentations(eff_input.as_bytes(), dag, 4) {
-            for e in collect_exact_zh_edges(0, eff_len, &syls, lex, memory, mem_cache, dedup, cfg) {
-                let score = score_single_edge(&e);
-                best_zh_full_score = best_zh_full_score.max(score);
-                let cand = candidate_from_edge(&e, true, score);
-                top_full.push((cand, TopOrigin::Supplemental(e)));
-            }
-        }
-
-        // Only surface full-span English prefix completions in `top_full` when no much
-        // better Chinese full-span match exists (`<= 2.2` including `en_prefix_penalty`)
-        // AND the completion is close to any exact English match (`<= 1.3` excluding the
-        // prefix penalty, keeping `prog -> program` while hiding weak suffixes on `hello`).
-        for (ei, score) in prefix_completions {
-            let en_base_score = score - edges[ei].pinyin_penalty;
-            if best_zh_full_score - score <= EN_PREFIX_ZH_GAP
-                && best_en_exact_score - en_base_score <= EN_PREFIX_EXACT_GAP
-            {
+                let trace_step = make_trace_step(e, step);
                 top_full.push((
-                    candidate_from_edge(&edges[ei], true, score),
-                    TopOrigin::LatticeEdge(ei),
+                    candidate_from_edge(e, true, step.total),
+                    TopOrigin::SingleEdge(trace_step),
+                ));
+            }
+        }
+
+        for (e, step) in prefix_completions {
+            if is_en_prefix_completion_viable(
+                step.total,
+                e.pinyin_penalty,
+                best_zh_full_score,
+                best_en_exact_score,
+            ) {
+                let trace_step = make_trace_step(e, step);
+                top_full.push((
+                    candidate_from_edge(e, true, step.total),
+                    TopOrigin::SingleEdge(trace_step),
                 ));
             }
         }
@@ -333,36 +444,17 @@ pub(super) fn mix_candidates<'a>(
             }
         }
 
-        // 4. Unified partial prefixes (`consumed < eff_len`): start-anchored lattice
-        //    words/chars and full pagination postings for the longest exact first
-        //    syllable — ranked in one full-input probability space `score + suffix_h[end]`.
         if target_pos > 0 {
             let mut prefixes: Vec<(f32, Candidate)> = Vec::with_capacity(96);
-
             for e in edges
                 .iter()
                 .filter(|e| e.start == 0 && e.end < eff_len && e.end <= target_pos)
+                .chain(supp_prefix_edges.iter())
             {
                 let tail = suffix_h[e.end];
                 if tail.is_finite() {
-                    let score = score_single_edge(e);
+                    let score = eval_single_edge(e).total;
                     prefixes.push((score + tail, candidate_from_edge(e, false, score)));
-                }
-            }
-
-            if let Some(first_edge) = dag.edges_from[0]
-                .iter()
-                .filter(|e| e.kind == EdgeKind::Exact)
-                .max_by_key(|e| e.end)
-            {
-                let span = first_edge.end as usize;
-                if span < eff_len && span <= target_pos && suffix_h[span].is_finite() {
-                    let tail = suffix_h[span];
-                    let syls = [first_edge.range.lo];
-                    for e in collect_exact_zh_edges(0, span, &syls, lex, memory, mem_cache, dedup, cfg) {
-                        let score = score_single_edge(&e);
-                        prefixes.push((score + tail, candidate_from_edge(&e, false, score)));
-                    }
                 }
             }
 
@@ -377,8 +469,42 @@ pub(super) fn mix_candidates<'a>(
         }
     }
 
-    // 5b. Post-decode symbol & emoji attachment (never enters Viterbi lattice or pollutes LM/memory).
-    if let Some(sym_table) = lex.symbols {
+    attach_symbols_and_raw_fallback(raw_input, eff_input, lex.symbols, &mut out, &mut seen);
+
+    let top_trace = if !cfg.include_trace
+        || out.first().is_none_or(|c| c.kind == CandidateKind::RawAscii)
+    {
+        Vec::new()
+    } else {
+        match top_winner_origin {
+            Some(TopOrigin::Path(idx)) => match &nbest[idx].steps {
+                Some(steps) => nbest[idx]
+                    .edge_indices
+                    .iter()
+                    .zip(steps)
+                    .map(|(&ei, &s)| make_trace_step(&edges[ei], s))
+                    .collect(),
+                None => build_winner_path_trace(idx),
+            },
+            Some(TopOrigin::SingleEdge(step)) => vec![step],
+            None => Vec::new(),
+        }
+    };
+
+    (out, top_trace)
+}
+
+/// Attaches non-lattice symbols/emojis and the trailing/fallback verbatim `RawAscii` candidate.
+/// Shared by both n-gram and neural decoders so candidate post-processing never diverges.
+pub(super) fn attach_symbols_and_raw_fallback(
+    raw_input: &str,
+    eff_input: &str,
+    symbols: Option<&crate::symbols::SymbolTable>,
+    out: &mut Vec<Candidate>,
+    seen: &mut FastHashSet<String>,
+) {
+    let eff_len = eff_input.len();
+    if let Some(sym_table) = symbols {
         let mut insertions: Vec<(usize, Vec<Candidate>)> = Vec::new();
         let make_sym = |text: &str, score: f32| Candidate {
             text: text.to_string(),
@@ -390,8 +516,6 @@ pub(super) fn mix_candidates<'a>(
             kind: CandidateKind::Symbol,
         };
 
-        // 1. Exact ASCII/code key lookup (e.g. `alpha -> α, Α`, `Alpha -> Α, α`, `sqrt -> √`).
-        //    Attaches right after `out[0]` so it never overrides the top-1 English/Chinese winner.
         if !out.is_empty() {
             let mut ascii_syms: Vec<Candidate> = Vec::new();
             let mut push_from_key = |key: &str| {
@@ -411,8 +535,6 @@ pub(super) fn mix_candidates<'a>(
             }
         }
 
-        // 2. Semantic word -> Emoji/symbol lookup on top full-span single-word candidates
-        //    (e.g. `kaixin` -> `1. 开心, 2. 😄`, `gou` -> `1. 狗, 2. 🐶`).
         let mut word_hits = 0usize;
         for (idx, cand) in out.iter().enumerate() {
             if word_hits >= 2 {
@@ -440,7 +562,6 @@ pub(super) fn mix_candidates<'a>(
         }
     }
 
-    // 6. Raw ASCII fallback candidate.
     let raw_cand = Candidate {
         text: raw_input.to_string(),
         consumed_bytes: raw_input.len(),
@@ -461,28 +582,5 @@ pub(super) fn mix_candidates<'a>(
             out.push(raw_cand);
         }
     }
-
-    // Align `top_trace` once final `out[0]` is settled (and skip work when disabled).
-    let top_trace = if !cfg.include_trace
-        || out.first().is_none_or(|c| c.kind == CandidateKind::RawAscii)
-    {
-        Vec::new()
-    } else {
-        match top_winner_origin {
-            Some(TopOrigin::Path(idx)) => {
-                build_path_trace(init_ctx, &nbest[idx], edges, lex, memory, mem_cache, cfg)
-            }
-            Some(TopOrigin::LatticeEdge(idx)) => {
-                let e = &edges[idx];
-                vec![make_trace_step(e, eval_single_edge(e))]
-            }
-            Some(TopOrigin::Supplemental(ref e)) => {
-                vec![make_trace_step(e, eval_single_edge(e))]
-            }
-            None => Vec::new(),
-        }
-    };
-
-    (out, top_trace)
 }
 

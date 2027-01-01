@@ -1792,10 +1792,10 @@ fn session_input_mode_paired_quotes_and_digit_punctuation_guard() {
 
     // Digit guard keeps '.' and ':' half-width immediately after digits (`3.14`, `12:30`),
     // while a second '.' reverts to full-width '。'.
-    session.note_direct_char('3');
+    session.note_direct_text('3', &mut engine);
     assert_eq!(session.map_punctuation('.'), None);
     assert_eq!(session.map_punctuation('.'), Some("。"));
-    session.note_direct_char('2');
+    session.note_direct_text('2', &mut engine);
     assert_eq!(session.map_punctuation(':'), None);
     assert_eq!(session.map_punctuation(':'), Some("："));
 
@@ -2523,23 +2523,531 @@ fn lowercase_en_prefix_does_not_hijack_chinese_and_keeps_legitimate_en_completio
 
 #[test]
 fn typed_uppercase_wins_over_lowercase_dict_form_but_not_intrinsic_casing() {
-    let zh = build_test_zh_dict_with_flags(&[("和", "he", -5.12)], FLAG_LM_CALIBRATED);
+    use mei_core::decoder::LmBackend;
+    use std::sync::Arc;
+
+    let zh = build_test_zh_dict_with_flags(
+        &[("和", "he", -5.12), ("用", "yong", -6.0), ("写", "xie", -6.2)],
+        FLAG_LM_CALIBRATED,
+    );
     let en = build_test_en_dict(&[("hello", -9.35), ("rust", -9.30), ("GitHub", -9.52)]);
-    let engine = Engine::new(
+    let mut engine = Engine::new(
         zh,
         Some(en),
         None,
         UserMemory::in_memory(MemoryConfig::default()),
         DecoderConfig::default(),
     );
+    // Align synthetic neural LM strongly toward lowercase `"rust"` -> `"写"` (`r -> u`, `t -> 写`)
+    // so `Neural` backend exercises real lowercase character preference while still honoring
+    // explicit user `Shift` casing on uncased lemmas (`HELLO`, `Rust`, `yongRUSTxie`).
+    engine.set_neural_lm(Some(Arc::new(build_test_neural_gguf(("r", "u")))));
 
-    // Lowercase dictionary forms yield to the user's explicit casing.
-    assert_eq!(engine.decode_raw("Hello", None).candidates[0].text, "Hello");
-    assert_eq!(engine.decode_raw("HELLO", None).candidates[0].text, "HELLO");
-    assert_eq!(engine.decode_raw("Rust", None).candidates[0].text, "Rust");
-    assert_eq!(engine.decode_raw("hello", None).candidates[0].text, "hello");
+    for backend in [LmBackend::Ngram, LmBackend::Neural] {
+        engine.set_lm_backend(backend);
+        assert_eq!(engine.lm_backend(), backend);
 
-    // Intrinsically cased brand forms keep priority over approximate typed casing.
-    assert_eq!(engine.decode_raw("Github", None).candidates[0].text, "GitHub");
-    assert_eq!(engine.decode_raw("github", None).candidates[0].text, "GitHub");
+        // Lowercase dictionary forms yield to the user's explicit casing (standalone & mid-sentence).
+        assert_eq!(engine.decode_raw("Hello", None).candidates[0].text, "Hello");
+        assert_eq!(engine.decode_raw("HELLO", None).candidates[0].text, "HELLO");
+        assert_eq!(engine.decode_raw("Rust", None).candidates[0].text, "Rust");
+        assert_eq!(engine.decode_raw("RUST", None).candidates[0].text, "RUST");
+        assert_eq!(engine.decode_raw("hello", None).candidates[0].text, "hello");
+        assert_eq!(
+            engine.decode_raw("yongRUSTxie", None).candidates[0].text,
+            "用RUST写"
+        );
+
+        // Intrinsically cased brand forms keep priority over approximate typed casing.
+        assert_eq!(engine.decode_raw("Github", None).candidates[0].text, "GitHub");
+        assert_eq!(engine.decode_raw("github", None).candidates[0].text, "GitHub");
+    }
+}
+
+fn build_test_neural_gguf(preferred_pair: (&str, &str)) -> mei_core::neural::NeuralLm {
+    let mut tokens: Vec<String> = vec![
+        "<unk>".into(),
+        "<s>".into(),
+        "</s>".into(),
+        "<pad>".into(),
+    ];
+    let mut types: Vec<i32> = vec![2, 3, 3, 3];
+    for b in 0..=255u8 {
+        tokens.push(format!("<0x{b:02X}>"));
+        types.push(6);
+    }
+    let extra = [
+        "\u{2581}", "完", "成", "任", "务", "人", "物", "银", "行", "隐", "形", "你", "好", "，",
+        "。", "用", "写", "r", "u", "s", "t", "R", "U", "S", "T", "G", "i", "H", "b",
+    ];
+    for ch in extra {
+        tokens.push(ch.into());
+        types.push(1);
+    }
+    let n_vocab = tokens.len();
+    let n_embd = 64usize;
+    let n_ff = 64usize;
+
+    let tok_idx = |s: &str| tokens.iter().position(|t| t == s).unwrap();
+    let pref_b = tok_idx(preferred_pair.1);
+    let bank_b = tok_idx("行");
+
+    let push_str = |buf: &mut Vec<u8>, s: &str| {
+        buf.extend_from_slice(&(s.len() as u64).to_le_bytes());
+        buf.extend_from_slice(s.as_bytes());
+    };
+    let push_kv_str = |buf: &mut Vec<u8>, k: &str, v: &str| {
+        push_str(buf, k);
+        buf.extend_from_slice(&8u32.to_le_bytes());
+        push_str(buf, v);
+    };
+    let push_kv_u32 = |buf: &mut Vec<u8>, k: &str, v: u32| {
+        push_str(buf, k);
+        buf.extend_from_slice(&4u32.to_le_bytes());
+        buf.extend_from_slice(&v.to_le_bytes());
+    };
+    let push_kv_f32 = |buf: &mut Vec<u8>, k: &str, v: f32| {
+        push_str(buf, k);
+        buf.extend_from_slice(&6u32.to_le_bytes());
+        buf.extend_from_slice(&v.to_le_bytes());
+    };
+
+    // Zero attention/FFN projections so residual stream equals `token_embd[cur]`, and align
+    // `token_embd` rows so `preferred_pair.0 -> preferred_pair.1` and `"银" -> "行"` have strong logits.
+    let pref_a = tok_idx(preferred_pair.0);
+    let bank_a = tok_idx("银");
+    let mut emb = vec![0.0f32; n_vocab * n_embd];
+    for t in 0..n_vocab {
+        emb[t * n_embd + (t % 48)] = 0.25;
+    }
+    for c in 48..56 {
+        emb[pref_a * n_embd + c] = 0.45;
+        emb[pref_b * n_embd + c] = 0.45;
+    }
+    for c in 56..64 {
+        emb[bank_a * n_embd + c] = 0.55;
+        emb[bank_b * n_embd + c] = 0.55;
+    }
+
+    let f32_bytes = |vals: &[f32]| -> Vec<u8> {
+        let mut b = Vec::with_capacity(vals.len() * 4);
+        for &v in vals {
+            b.extend_from_slice(&v.to_le_bytes());
+        }
+        b
+    };
+
+    let ones_embd = f32_bytes(&[1.0f32; 64]);
+    let ones_hd = f32_bytes(&[1.0f32; 32]);
+    let zero_ee = f32_bytes(&[0.0f32; 64 * 64]);
+    let zero_ke = f32_bytes(&[0.0f32; 32 * 64]);
+    let zero_fe = f32_bytes(&[0.0f32; 64 * 64]);
+
+    let tensors: Vec<(&str, Vec<u64>, Vec<u8>)> = vec![
+        ("token_embd.weight", vec![n_embd as u64, n_vocab as u64], f32_bytes(&emb)),
+        ("output_norm.weight", vec![n_embd as u64], ones_embd.clone()),
+        ("blk.0.attn_norm.weight", vec![n_embd as u64], ones_embd.clone()),
+        ("blk.0.attn_q.weight", vec![n_embd as u64, n_embd as u64], zero_ee.clone()),
+        ("blk.0.attn_k.weight", vec![n_embd as u64, 32], zero_ke.clone()),
+        ("blk.0.attn_v.weight", vec![n_embd as u64, 32], zero_ke),
+        ("blk.0.attn_q_norm.weight", vec![32], ones_hd.clone()),
+        ("blk.0.attn_k_norm.weight", vec![32], ones_hd),
+        ("blk.0.attn_output.weight", vec![n_embd as u64, n_embd as u64], zero_ee),
+        ("blk.0.ffn_norm.weight", vec![n_embd as u64], ones_embd),
+        ("blk.0.ffn_gate.weight", vec![n_embd as u64, n_ff as u64], zero_fe.clone()),
+        ("blk.0.ffn_up.weight", vec![n_embd as u64, n_ff as u64], zero_fe.clone()),
+        ("blk.0.ffn_down.weight", vec![n_ff as u64, n_embd as u64], zero_fe),
+    ];
+
+    let mut out = Vec::new();
+    out.extend_from_slice(b"GGUF");
+    out.extend_from_slice(&3u32.to_le_bytes());
+    out.extend_from_slice(&(tensors.len() as u64).to_le_bytes());
+    out.extend_from_slice(&14u64.to_le_bytes());
+
+    push_kv_str(&mut out, "general.architecture", "qwen3");
+    push_kv_u32(&mut out, "qwen3.block_count", 1);
+    push_kv_u32(&mut out, "qwen3.embedding_length", n_embd as u32);
+    push_kv_u32(&mut out, "qwen3.feed_forward_length", n_ff as u32);
+    push_kv_u32(&mut out, "qwen3.attention.head_count", 2);
+    push_kv_u32(&mut out, "qwen3.attention.head_count_kv", 1);
+    push_kv_u32(&mut out, "qwen3.attention.key_length", 32);
+    push_kv_u32(&mut out, "qwen3.context_length", 256);
+    push_kv_f32(&mut out, "qwen3.rope.freq_base", 10_000.0);
+    push_kv_f32(&mut out, "qwen3.attention.layer_norm_rms_epsilon", 1e-6);
+    push_kv_u32(&mut out, "tokenizer.ggml.bos_token_id", 1);
+    push_kv_u32(&mut out, "tokenizer.ggml.eos_token_id", 2);
+
+    push_str(&mut out, "tokenizer.ggml.tokens");
+    out.extend_from_slice(&9u32.to_le_bytes());
+    out.extend_from_slice(&8u32.to_le_bytes());
+    out.extend_from_slice(&(tokens.len() as u64).to_le_bytes());
+    for t in &tokens {
+        push_str(&mut out, t);
+    }
+
+    push_str(&mut out, "tokenizer.ggml.token_type");
+    out.extend_from_slice(&9u32.to_le_bytes());
+    out.extend_from_slice(&5u32.to_le_bytes());
+    out.extend_from_slice(&(types.len() as u64).to_le_bytes());
+    for &ty in &types {
+        out.extend_from_slice(&ty.to_le_bytes());
+    }
+
+    let mut data_blob = Vec::new();
+    for (name, dims, raw) in &tensors {
+        while !data_blob.len().is_multiple_of(32) {
+            data_blob.push(0);
+        }
+        let rel_off = data_blob.len() as u64;
+        data_blob.extend_from_slice(raw);
+        push_str(&mut out, name);
+        out.extend_from_slice(&(dims.len() as u32).to_le_bytes());
+        for &d in dims {
+            out.extend_from_slice(&d.to_le_bytes());
+        }
+        out.extend_from_slice(&0u32.to_le_bytes());
+        out.extend_from_slice(&rel_off.to_le_bytes());
+    }
+    while !out.len().is_multiple_of(32) {
+        out.push(0);
+    }
+    out.extend_from_slice(&data_blob);
+
+    mei_core::neural::NeuralLm::from_bytes(&out).expect("valid test NeuralLm")
+}
+
+#[test]
+fn configurable_neural_lm_switches_backend_guards_polyphone_and_tracks_rolling_context() {
+    use mei_core::decoder::LmBackend;
+    use std::sync::Arc;
+
+    let zh = build_test_zh_dict_with_flags(
+        &[
+            ("人物", "ren wu", -7.0),
+            ("任务", "ren wu", -7.6),
+            ("完成", "wan cheng", -6.0),
+            ("隐形", "yin xing", -10.5),
+            ("银行", "yin hang", -7.0),
+            ("银", "yin", -10.6),
+            ("行", "xing", -6.5),
+            ("行", "hang", -8.8),
+            ("处", "chu", -8.0),
+            ("处", "cu", -8.0),
+            ("你好", "ni hao", -6.0),
+        ],
+        FLAG_LM_CALIBRATED,
+    );
+    let mut cfg = DecoderConfig {
+        include_trace: true,
+        ..Default::default()
+    };
+    assert_eq!(cfg.lm_backend, LmBackend::Ngram);
+    cfg.lm_backend = LmBackend::Ngram;
+
+    let mut engine = Engine::new(
+        zh,
+        None,
+        None,
+        UserMemory::in_memory(MemoryConfig::default()),
+        cfg,
+    );
+    engine.set_neural_lm(Some(Arc::new(build_test_neural_gguf(("任", "务")))));
+
+    // 1. Default Ngram backend prefers higher static prior `"人物"`.
+    assert_eq!(engine.lm_backend(), LmBackend::Ngram);
+    assert_eq!(engine.decode_raw("renwu", None).candidates[0].text, "人物");
+
+    // 2. Switching to Neural backend flips Rank 1 to `"任务"` and preserves exact trace additivity.
+    engine.set_lm_backend(LmBackend::Neural);
+    assert_eq!(engine.lm_backend(), LmBackend::Neural);
+    let renwu = engine.decode_raw_with_context("renwu", &[], "已经完成，");
+    assert_eq!(renwu.candidates[0].text, "任务");
+    let trace_sum: f32 = renwu.top_trace.iter().map(|s| s.step_total).sum();
+    assert!((trace_sum - renwu.candidates[0].score).abs() < 1e-4);
+
+    // 3. Cross-boundary polyphone guard + equal-probability polyphone marginalization (`-ln 2`)
+    //    when `StaticLm` is `None`, plus strict cache-state determinism across dirty `NEURAL_KV_WS`.
+    let yinxing = engine.decode_raw("yinxing", None);
+    assert_eq!(
+        yinxing.candidates[0].text, "隐形",
+        "yinxing must not rank wrong-reading 银行 at Top-1: {:?}",
+        yinxing.candidates.iter().take(4).map(|c| (&c.text, c.score)).collect::<Vec<_>>()
+    );
+
+    // Equal-probability 50%/50% polyphone (`"处"` at `-8.0` and `-8.0`) must recover exact
+    // `reading_adj = -ln(2) ≈ -0.6931` in `top_trace` even when `StaticLm` is `None`.
+    let chu = engine.decode_raw("chu", None);
+    assert_eq!(chu.candidates[0].text, "处");
+    assert!(
+        (chu.top_trace[0].reading_adj - (-std::f32::consts::LN_2)).abs() < 0.02,
+        "expected reading_adj ≈ -ln(2), got {}",
+        chu.top_trace[0].reading_adj
+    );
+
+    let cold_cands: Vec<(String, u32)> = engine
+        .decode_raw_with_context("renwu", &[], "已经完成，")
+        .candidates
+        .into_iter()
+        .map(|c| (c.text, c.score.to_bits()))
+        .collect();
+    // Pollute thread-local `NEURAL_KV_WS` with unrelated prefixes, then re-decode the exact same query:
+    // candidate texts and `f32` scores must be bit-for-bit identical!
+    let _ = engine.decode_raw_with_context("nihao", &[], "已经完成，");
+    let _ = engine.decode_raw_with_context("yinxing", &[], "");
+    let warm_cands: Vec<(String, u32)> = engine
+        .decode_raw_with_context("renwu", &[], "已经完成，")
+        .candidates
+        .into_iter()
+        .map(|c| (c.text, c.score.to_bits()))
+        .collect();
+    assert_eq!(cold_cands, warm_cands, "NEURAL_KV_WS cache state must never alter candidate scores");
+
+    // 4. Rolling `Session::neural_context` across commits, Chinese punctuation, direct chars,
+    //    UTF-16 emoji Backspace, clause-aligned sliding window (> 216 chars), and newline reset.
+    let mut session = Session::new(7);
+    for c in "nihao".chars() {
+        session.push_char(c, &engine);
+    }
+    assert_eq!(session.select_highlighted(&mut engine).as_deref(), Some("你好"));
+    assert_eq!(session.neural_context(), "你好");
+
+    session.note_committed_punct("，", &mut engine);
+    assert_eq!(session.neural_context(), "你好，");
+    session.note_direct_text('3', &mut engine);
+    assert_eq!(session.neural_context(), "你好，3");
+
+    // Append a 2-code-unit UTF-16 emoji via punct/symbol path and delete via UTF-16 backspace.
+    session.note_committed_punct("😀", &mut engine);
+    assert_eq!(session.neural_context(), "你好，3😀");
+    session.on_committed_backspace_utf16(2, &mut engine);
+    assert_eq!(session.neural_context(), "你好，3");
+    session.on_committed_backspace(2, &mut engine);
+    assert_eq!(session.neural_context(), "你好");
+
+    // Clause-aligned window trim above 192 chars keeps clean clause suffix within 112..=192 chars.
+    for _ in 0..35 {
+        session.note_committed_punct("今天天气真好，", &mut engine);
+    }
+    let ctx_chars = session.neural_context().chars().count();
+    assert!(
+        (112..=192).contains(&ctx_chars) && session.neural_context().starts_with("今天"),
+        "expected clause-aligned trimmed context, got len={ctx_chars}: {:?}",
+        session.neural_context()
+    );
+
+    // Multi-byte emoji context exceeding 224 byte-fallback tokens (`80 * 4 = 320` tokens) must
+    // trim cleanly on a UTF-8 character boundary without feeding orphaned continuation bytes.
+    let emoji_ctx = format!("{}已经完成，", "😀".repeat(80));
+    let emoji_res = engine.decode_raw_with_context("renwu", &[], &emoji_ctx);
+    assert_eq!(emoji_res.candidates[0].text, "任务");
+
+    // Direct newline resets `neural_context`.
+    session.note_direct_text('\n', &mut engine);
+    assert!(session.neural_context().is_empty());
+
+    // 5. Monotone deep-pagination tail invariant: when > 15 multi-char homophones exist,
+    //    static rank 16+ tail words must NEVER leapfrog evaluated top-15 survivors even under
+    //    adverse/foreign context.
+    let homophones: Vec<(&'static str, &'static str, f32)> = vec![
+        ("实力", "shi li", -6.4),
+        ("势力", "shi li", -8.6),
+        ("视力", "shi li", -9.0),
+        ("事例", "shi li", -9.4),
+        ("实例", "shi li", -10.5),
+        ("示例", "shi li", -10.8),
+        ("十里", "shi li", -11.2),
+        ("市立", "shi li", -11.5),
+        ("失利", "shi li", -11.8),
+        ("势利", "shi li", -12.0),
+        ("驶离", "shi li", -12.2),
+        ("史例", "shi li", -12.5),
+        ("实利", "shi li", -12.8),
+        ("市里", "shi li", -13.0),
+        ("室里", "shi li", -13.2),
+        // Give rank-16 `"侍立"` a second reading (`si li = -11.6`) so `reading_adj < -1.8` while
+        // its true joint score for `shi li` remains `-13.4 > -13.6` (`"施礼"`): tail capping must
+        // NOT double-subtract `reading_adj` and invert `"侍立"` behind `"施礼"`.
+        ("侍立", "shi li", -13.4),
+        ("侍立", "si li", -11.6),
+        ("施礼", "shi li", -13.6),
+        ("石砾", "shi li", -13.8),
+    ];
+    let zh_many = build_test_zh_dict_with_flags(&homophones, FLAG_LM_CALIBRATED);
+    let mut eng_many = Engine::new(
+        zh_many,
+        None,
+        None,
+        UserMemory::in_memory(MemoryConfig::default()),
+        DecoderConfig {
+            lm_backend: LmBackend::Neural,
+            include_trace: true,
+            ..Default::default()
+        },
+    );
+    eng_many.set_neural_lm(Some(Arc::new(build_test_neural_gguf(("任", "务")))));
+    let shili = eng_many.decode_raw_with_context("shili", &[], "Error: 404 ");
+    let cands: Vec<&str> = shili.candidates.iter().map(|c| c.text.as_str()).collect();
+    let pos_top = cands.iter().position(|&t| t == "实力").unwrap();
+    let pos_15 = cands.iter().position(|&t| t == "室里").unwrap();
+    let pos_16 = cands.iter().position(|&t| t == "侍立").unwrap();
+    let pos_17 = cands.iter().position(|&t| t == "施礼").unwrap();
+    assert!(
+        pos_top < pos_16 && pos_15 < pos_16 && pos_16 < pos_17,
+        "truncated tail words must stay strictly after evaluated top-15 in monotone order: {cands:?}"
+    );
+
+    // 6. Direct uppercase English in `context_text` (`"AI"`) must set `explicit_en = true`
+    //    matching committed `prev_history = &[("AI", Lang::En)]`.
+    let from_direct_ctx = eng_many.decode_raw_with_context("shili", &[], "AI");
+    let from_prev_hist =
+        eng_many.decode_raw_with_context("shili", &[("AI", mei_core::memory::Lang::En)], "AI");
+    assert!(
+        (from_direct_ctx.top_trace[0].switch_penalty - from_prev_hist.top_trace[0].switch_penalty)
+            .abs()
+            < 1e-6,
+        "direct uppercase context switch_penalty {} != prev_history {}",
+        from_direct_ctx.top_trace[0].switch_penalty,
+        from_prev_hist.top_trace[0].switch_penalty
+    );
+
+    // 7. High-score / user-learned English prefix completion (`"Shilin"`) must enter the neural
+    //    rescoring pool by unified `base.total` even when >= 15 Chinese homophones exist on `"shili"`.
+    let seg_en = vec![LearnedSegment {
+        word: "Shilin".into(),
+        lang: mei_core::memory::Lang::En,
+        syllables: Vec::new(),
+    }];
+    for _ in 0..18 {
+        eng_many.learn_commit(None, &seg_en, false);
+        eng_many.confirm_pending_commit();
+    }
+    let shili_with_en = eng_many.decode_raw("shili", None);
+    assert!(
+        shili_with_en.candidates.iter().take(7).any(|c| c.text == "Shilin"),
+        "user-learned English prefix completion must not be suppressed by >=15 Zh homophones: {:?}",
+        shili_with_en.candidates.iter().take(8).map(|c| (&c.text, c.score)).collect::<Vec<_>>()
+    );
+
+    // 8. Non-BMP single-character words (`"𤭢"`, 1 char -> 4 `<0xXX>` byte-fallback tokens)
+    //    must enter the multi-token neural evaluation pool (`tok_len >= 2`), never bypassing
+    //    `NeuralLm` with raw static unigrams to leapfrog single-token BMP characters.
+    let zh_non_bmp = build_test_zh_dict_with_flags(
+        &[("你", "cei", -9.0), ("𤭢", "cei", -9.2)],
+        FLAG_LM_CALIBRATED,
+    );
+    let mut eng_non_bmp = Engine::new(
+        zh_non_bmp,
+        None,
+        None,
+        UserMemory::in_memory(MemoryConfig::default()),
+        DecoderConfig {
+            lm_backend: LmBackend::Neural,
+            ..Default::default()
+        },
+    );
+    eng_non_bmp.set_neural_lm(Some(Arc::new(build_test_neural_gguf(("任", "务")))));
+    let cei = eng_non_bmp.decode_raw_with_context("cei", &[], "Error: 404 ");
+    assert_eq!(
+        cei.candidates[0].text, "你",
+        "4-byte-token non-BMP char must be scored by NeuralLm rather than keeping raw static score: {:?}",
+        cei.candidates
+    );
+
+    // 9. Cross-language global monotone floor: when 1 high-scoring English word (`"shili"`) +
+    //    14 Chinese homophones occupy the top-15 multi-token rescoring pool, a rank-16 truncated
+    //    exact English candidate (`"Shili"` learned once) must NEVER leapfrog any evaluated
+    //    Chinese survivor (`max_truncated < min_evaluated`).
+    let mut eng_cross = Engine::new(
+        build_test_zh_dict_with_flags(&homophones[..14], FLAG_LM_CALIBRATED),
+        Some(build_test_en_dict(&[("shili", -3.5)])),
+        None,
+        UserMemory::in_memory(MemoryConfig {
+            unigram_prior: 200_000.0,
+            ..Default::default()
+        }),
+        DecoderConfig {
+            lm_backend: LmBackend::Neural,
+            ..Default::default()
+        },
+    );
+    eng_cross.set_neural_lm(Some(Arc::new(build_test_neural_gguf(("任", "务")))));
+    let once_shili = vec![LearnedSegment {
+        word: "Shili".into(),
+        lang: mei_core::memory::Lang::En,
+        syllables: Vec::new(),
+    }];
+    eng_cross.learn_commit(None, &once_shili, false);
+    eng_cross.confirm_pending_commit();
+    let cross_res = eng_cross.decode_raw_with_context("shili", &[], "已经完成，");
+    let cross_texts: Vec<&str> = cross_res.candidates.iter().map(|c| c.text.as_str()).collect();
+    let pos_trunc_en = cross_texts
+        .iter()
+        .position(|&t| t == "Shili")
+        .expect("rank-16 exact En candidate must appear in full candidate list");
+    let max_eval_zh_pos = homophones[..14]
+        .iter()
+        .map(|&(w, _, _)| cross_texts.iter().position(|&t| t == w).unwrap())
+        .max()
+        .unwrap();
+    assert!(
+        max_eval_zh_pos < pos_trunc_en,
+        "truncated En candidate must rank strictly below all evaluated Zh survivors: {cross_texts:?}"
+    );
+
+    // 10. Evaluated 1-token BMP survivors (`"你"` via `root_lp`) + eliminated English prefix
+    //     completions (`"shiling"`, `"shiloh"`):
+    //     - Eliminated En prefix completions must neither steal any of the 15 exact Zh slots nor
+    //       drag down the monotone floor;
+    //     - A rank-16 unscored 4-byte-token non-BMP character (`"𬸣"`) must still rank strictly
+    //       below EVERY evaluated survivor including 1-token BMP `"你"`.
+    let mut zh_with_bmp_and_nonbmp = homophones[..15].to_vec();
+    zh_with_bmp_and_nonbmp.push(("你", "shi li", -9.5)); // 1-token BMP char in test GGUF vocab
+    zh_with_bmp_and_nonbmp.push(("𬸣", "shi li", -13.5)); // rank-16 4-token non-BMP char
+    let mut eng_bmp_floor = Engine::new(
+        build_test_zh_dict_with_flags(&zh_with_bmp_and_nonbmp, FLAG_LM_CALIBRATED),
+        Some(build_test_en_dict(&[
+            ("shiling", -7.0),
+            ("shiloh", -7.2),
+            ("shilings", -7.4),
+        ])),
+        None,
+        UserMemory::in_memory(MemoryConfig::default()),
+        DecoderConfig {
+            lm_backend: LmBackend::Neural,
+            ..Default::default()
+        },
+    );
+    eng_bmp_floor.set_neural_lm(Some(Arc::new(build_test_neural_gguf(("任", "务")))));
+    let bmp_res = eng_bmp_floor.decode_raw_with_context("shili", &[], "已经完成，");
+    let bmp_texts: Vec<&str> = bmp_res.candidates.iter().map(|c| c.text.as_str()).collect();
+    let pos_ni = bmp_texts.iter().position(|&t| t == "你").unwrap();
+    let pos_15_zh = bmp_texts.iter().position(|&t| t == "室里").unwrap();
+    let pos_non_bmp = bmp_texts.iter().position(|&t| t == "𬸣").unwrap();
+    assert!(
+        pos_ni < pos_non_bmp && pos_15_zh < pos_non_bmp,
+        "rank-16 unscored 4-token non-BMP char must stay strictly below all 1-token and multi-token evaluated survivors: {bmp_texts:?}"
+    );
+
+    // 11. Transient / corrupt lazy `neural_model_path` failure must preserve `has_neural_lm() == true`
+    //     so replacing `zh_neural.gguf` in-place succeeds on the next retry without restarting.
+    let tmp_gguf =
+        std::env::temp_dir().join(format!("mei_lazy_retry_{}.gguf", std::process::id()));
+    std::fs::write(&tmp_gguf, b"CORRUPT_HEADER").unwrap();
+    let mut eng_retry = Engine::new(
+        build_test_zh_dict_with_flags(&[("你好", "ni hao", -6.0)], FLAG_LM_CALIBRATED),
+        None,
+        None,
+        UserMemory::in_memory(MemoryConfig::default()),
+        DecoderConfig::default(),
+    );
+    eng_retry.set_neural_model_path(Some(tmp_gguf.clone()));
+    assert!(eng_retry.has_neural_lm());
+    assert!(eng_retry.try_set_lm_backend(LmBackend::Neural).is_err());
+    assert_eq!(eng_retry.lm_backend(), LmBackend::Ngram);
+    assert!(
+        eng_retry.has_neural_lm(),
+        "failed lazy open must keep neural_model_path registered for retry"
+    );
+    let _ = std::fs::remove_file(&tmp_gguf);
 }

@@ -23,8 +23,10 @@ run_one() {
   "$DIR/eval_ime_bench" "$model" --gpu 99 --threads 4 --top3000 "$TOP3000" --json "$RES_DIR/${tag}_gpu.json"
 }
 
-run_one "mei_qwen3_36m_q8"   "$DIR/out/gguf/mei-qwen3-36m-q8_0.gguf"
-run_one "mei_qwen3_36m_q4km" "$DIR/out/gguf/mei-qwen3-36m-q4_k_m.gguf"
+run_one "mei_15m_s1_q8_0"    "$DIR/out/gguf/mei-15m-s1-q8_0.gguf"
+run_one "mei_15m_s1_q4_k_m"  "$DIR/out/gguf/mei-15m-s1-q4_k_m.gguf"
+run_one "mei_15m_kd_q8_0"    "$DIR/out/gguf/mei-15m-kd-q8_0.gguf"
+run_one "mei_15m_kd_q4_k_m"  "$DIR/out/gguf/mei-15m-kd-q4_k_m.gguf"
 run_one "rwkv7_0.1b_q4k"     "$SCRATCH/models/rwkv7-0.1b-world2.8-q4k.gguf"
 run_one "gemma3_270m_q4"     "$SCRATCH/models/gemma3-270m-qat-q4_0.gguf"
 run_one "qwen3_0.6b_q4km"    "$SCRATCH/Qwen3-0.6B-Base.Q4_K_M.gguf"

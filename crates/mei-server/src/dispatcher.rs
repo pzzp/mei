@@ -5,55 +5,31 @@
 //! and Windows.
 
 use crate::config::{PageKeys, ServerConfig};
-use mei_core::decoder::CandidateKind;
+use mei_core::decoder::{CandidateKind, LmBackend};
 use mei_core::memory::Lang;
 use mei_core::session::{Engine, InputMode, Session};
 use mei_core::syllable::FuzzyFlags;
 use mei_ipc::{
-    CandidateItem, CandidatePageWire, CandidateWindowState, CaretRect, FuzzyWire, InputModeWire,
-    KeyModifiers, KeyResponse, MenuStateWire, PageKeysWire, PreeditPayload, Request, Response,
+    is_context_breaking_nav_vk, is_non_shift_modifier_vk, is_shift_vk, menu_cmd, CandidateItem,
+    CandidatePageWire, CandidateWindowState, CaretRect, FuzzyWire, InputModeWire, KeyModifiers,
+    KeyResponse, LmBackendWire, MenuStateWire, PageKeysWire, PreeditPayload, Request, Response,
 };
 use std::collections::HashMap;
 use std::path::PathBuf;
 
-// Standard Windows Virtual-Key codes (winuser.h), kept as plain constants so
+// Standard Windows Virtual-Key codes (`winuser.h`) re-exported from `mei-ipc` so
 // `dispatcher.rs` compiles and tests identically on Linux and Windows.
-pub const VK_BACK: u16 = 0x08;
-pub const VK_TAB: u16 = 0x09;
-pub const VK_RETURN: u16 = 0x0D;
-pub const VK_SHIFT: u16 = 0x10;
-pub const VK_CONTROL: u16 = 0x11;
-pub const VK_MENU: u16 = 0x12;
+pub use mei_ipc::{
+    VK_BACK, VK_CAPITAL, VK_CONTROL, VK_DELETE, VK_DOWN, VK_END, VK_HOME, VK_LCONTROL, VK_LEFT,
+    VK_LMENU, VK_LSHIFT, VK_LWIN, VK_MENU, VK_NEXT, VK_PRIOR, VK_RCONTROL, VK_RETURN, VK_RIGHT,
+    VK_RMENU, VK_RSHIFT, VK_RWIN, VK_SHIFT, VK_TAB, VK_UP,
+};
 pub const VK_ESCAPE: u16 = 0x1B;
 pub const VK_SPACE: u16 = 0x20;
-pub const VK_PRIOR: u16 = 0x21; // PageUp
-pub const VK_NEXT: u16 = 0x22; // PageDown
-pub const VK_END: u16 = 0x23;
-pub const VK_HOME: u16 = 0x24;
-pub const VK_LEFT: u16 = 0x25;
-pub const VK_UP: u16 = 0x26;
-pub const VK_RIGHT: u16 = 0x27;
-pub const VK_DOWN: u16 = 0x28;
-pub const VK_DELETE: u16 = 0x2E;
-pub const VK_LSHIFT: u16 = 0xA0;
-pub const VK_RSHIFT: u16 = 0xA1;
 pub const VK_OEM_PLUS: u16 = 0xBB; // '=' / '+'
 pub const VK_OEM_COMMA: u16 = 0xBC; // ',' / '<'
 pub const VK_OEM_MINUS: u16 = 0xBD; // '-' / '_'
 pub const VK_OEM_PERIOD: u16 = 0xBE; // '.' / '>'
-
-#[inline]
-fn is_shift_vk(vk: u16) -> bool {
-    matches!(vk, VK_SHIFT | VK_LSHIFT | VK_RSHIFT)
-}
-
-#[inline]
-fn is_context_breaking_nav_vk(vk: u16) -> bool {
-    matches!(
-        vk,
-        VK_RETURN | VK_TAB | VK_LEFT | VK_RIGHT | VK_UP | VK_DOWN | VK_HOME | VK_END | VK_PRIOR | VK_NEXT
-    )
-}
 
 #[inline]
 fn mode_to_wire(mode: InputMode) -> InputModeWire {
@@ -131,6 +107,8 @@ impl ServerDispatcher {
             .page_size
             .clamp(mei_ipc::MIN_CANDIDATES_PER_PAGE, mei_ipc::MAX_CANDIDATES_PER_PAGE);
         engine.config.dag.fuzzy = config.fuzzy;
+        engine.set_lm_backend(config.lm_backend);
+        config.lm_backend = engine.lm_backend();
         Self {
             engine,
             sessions: HashMap::new(),
@@ -147,6 +125,24 @@ impl ServerDispatcher {
         self.input_mode
     }
 
+    /// Returns `(Arc<NeuralLm>, active_neural_context)` when `LmBackend::Neural` is active so
+    /// `pipe_win` can pre-warm the KV-Cache *after* sending the IPC reply without holding the
+    /// `ServerDispatcher` mutex.
+    pub fn pending_neural_warmup(
+        &self,
+    ) -> Option<(std::sync::Arc<mei_core::neural::NeuralLm>, String)> {
+        if self.engine.lm_backend() != LmBackend::Neural {
+            return None;
+        }
+        let nlm = self.engine.neural_lm.as_ref()?;
+        let sid = self.active_session?;
+        let ctx = self.sessions.get(&sid)?.session.neural_context();
+        if ctx.is_empty() {
+            return None;
+        }
+        Some((std::sync::Arc::clone(nlm), ctx.to_owned()))
+    }
+
     pub fn menu_state(&self) -> MenuStateWire {
         let page_keys = match self.config.page_keys {
             PageKeys::CommaPeriod => PageKeysWire::CommaPeriod,
@@ -160,11 +156,17 @@ impl ServerDispatcher {
         } else {
             FuzzyWire::None
         };
+        let lm_backend = match self.engine.lm_backend() {
+            LmBackend::Ngram => LmBackendWire::Ngram,
+            LmBackend::Neural => LmBackendWire::Neural,
+        };
         MenuStateWire {
             input_mode: mode_to_wire(self.input_mode),
             page_keys,
             page_size: self.config.page_size as u8,
             fuzzy,
+            lm_backend,
+            neural_available: self.engine.has_neural_lm(),
             full_width_punct: self.config.full_width_punct,
         }
     }
@@ -214,10 +216,14 @@ impl ServerDispatcher {
         config.page_size = config
             .page_size
             .clamp(mei_ipc::MIN_CANDIDATES_PER_PAGE, mei_ipc::MAX_CANDIDATES_PER_PAGE);
+        let prev_lm = self.engine.lm_backend();
+        self.engine.set_lm_backend(config.lm_backend);
+        let next_lm = self.engine.lm_backend();
+        config.lm_backend = next_lm;
         if let Some(path) = &self.config_path {
             let _ = config.save(path);
         }
-        let needs_redecode = self.config.fuzzy != config.fuzzy;
+        let needs_redecode = self.config.fuzzy != config.fuzzy || prev_lm != next_lm;
         self.engine.config.dag.fuzzy = config.fuzzy;
         for cs in self.sessions.values_mut() {
             cs.session.set_page_size(config.page_size);
@@ -228,6 +234,37 @@ impl ServerDispatcher {
         }
         self.config = config;
         self.active_session.map(|sid| self.build_ui_state(sid))
+    }
+
+    /// Executes a mode/configuration `menu_cmd::*` command and persists any changed setting.
+    pub fn apply_menu_command(&mut self, cmd: u32) -> Option<CandidateWindowState> {
+        match cmd {
+            menu_cmd::MODE_ZH => return Some(self.set_global_input_mode(InputMode::Zh)),
+            menu_cmd::MODE_EN => return Some(self.set_global_input_mode(InputMode::En)),
+            _ => {}
+        }
+        let mut cfg = self.config.clone();
+        match cmd {
+            menu_cmd::PAGE_COMMA_PERIOD => cfg.page_keys = PageKeys::CommaPeriod,
+            menu_cmd::PAGE_MINUS_EQUAL => cfg.page_keys = PageKeys::MinusEqual,
+            menu_cmd::PAGE_BOTH => cfg.page_keys = PageKeys::Both,
+            menu_cmd::SIZE_5 => cfg.page_size = 5,
+            menu_cmd::SIZE_7 => cfg.page_size = 7,
+            menu_cmd::SIZE_9 => cfg.page_size = 9,
+            menu_cmd::FUZZY_NONE => cfg.fuzzy = FuzzyFlags::NONE,
+            menu_cmd::FUZZY_COMMON => cfg.fuzzy = FuzzyFlags::COMMON,
+            menu_cmd::FUZZY_ALL => cfg.fuzzy = FuzzyFlags::ALL,
+            menu_cmd::LM_NGRAM => cfg.lm_backend = LmBackend::Ngram,
+            menu_cmd::LM_NEURAL => {
+                if !self.engine.has_neural_lm() {
+                    return None;
+                }
+                cfg.lm_backend = LmBackend::Neural;
+            }
+            menu_cmd::FULL_PUNCT => cfg.full_width_punct = !cfg.full_width_punct,
+            _ => return None,
+        }
+        self.apply_config(cfg)
     }
 
     /// Forgets/tombstones candidate `index_in_page` of the currently active session.
@@ -573,6 +610,21 @@ impl ServerDispatcher {
             );
         }
 
+        // Pure non-Shift modifier keydowns (Ctrl / Alt / Win / CapsLock) never consume or alter
+        // composition, rollback window, or rolling context.
+        if is_non_shift_modifier_vk(vk) {
+            let mode = mode_to_wire(self.input_mode);
+            return (
+                Response::Key(KeyResponse {
+                    eaten: false,
+                    commit_text: None,
+                    preedit: None,
+                    input_mode: mode,
+                }),
+                None,
+            );
+        }
+
         // 2. Ctrl+. toggles full/half-width Chinese punctuation (only in Zh mode; in En direct
         //    input mode, pass Ctrl+. straight through to host apps such as IDE Quick Fix).
         if self.input_mode == InputMode::Zh
@@ -615,9 +667,34 @@ impl ServerDispatcher {
         let mode = self.sessions[&session_id].session.input_mode();
         let mode_w = mode_to_wire(mode);
 
-        // Pass through shortcut combos, CapsLock, or En direct mode.
-        if modifiers.has_shortcut_mod() || modifiers.caps_lock() || mode == InputMode::En {
+        // Pass through shortcut combos, CapsLock, or En direct mode. Document mutations from
+        // shortcuts (`Ctrl+Backspace` / `Ctrl+Z` rollback vs `Ctrl+V` / `Ctrl+X` / `Ctrl+A` reset)
+        // are observed authoritatively via TSF `ITfTextEditSink::OnEndEdit` (`CommittedSpan`),
+        // so non-mutating chords (`Ctrl+S`, `Ctrl+C`, `Ctrl+.`) preserve rolling context & undo.
+        if modifiers.has_shortcut_mod() {
             if is_context_breaking_nav_vk(vk) {
+                let cs = self.sessions.get_mut(&session_id).unwrap();
+                cs.session.reset_context(&mut self.engine);
+            }
+            return (
+                Response::Key(KeyResponse {
+                    eaten: false,
+                    commit_text: None,
+                    preedit: None,
+                    input_mode: mode_w,
+                }),
+                None,
+            );
+        }
+        if modifiers.caps_lock() || mode == InputMode::En {
+            if let Some(c) = ch {
+                if mode == InputMode::Zh {
+                    // CapsLock printable characters inserted while in Zh mode extend `neural_context`
+                    // so subsequent Backspaces trim the typed uppercase letters instead of prior Zh words.
+                    let cs = self.sessions.get_mut(&session_id).unwrap();
+                    cs.session.note_direct_text(c, &mut self.engine);
+                }
+            } else if is_context_breaking_nav_vk(vk) {
                 let cs = self.sessions.get_mut(&session_id).unwrap();
                 cs.session.reset_context(&mut self.engine);
             }
@@ -659,7 +736,7 @@ impl ServerDispatcher {
                     .map_punctuation(c)
                     .map(str::to_owned)
                     .unwrap_or_else(|| c.to_string());
-                cs.session.reset_context(&mut self.engine);
+                cs.session.note_committed_punct(&mapped, &mut self.engine);
                 return (
                     Response::Key(KeyResponse {
                         eaten: true,
@@ -673,8 +750,7 @@ impl ServerDispatcher {
 
             // Direct pass-through char (digits, uppercase via Shift, spaces, half-width symbols).
             let cs = self.sessions.get_mut(&session_id).unwrap();
-            cs.session.reset_context(&mut self.engine);
-            cs.session.note_direct_char(c);
+            cs.session.note_direct_text(c, &mut self.engine);
         } else if is_context_breaking_nav_vk(vk) {
             let cs = self.sessions.get_mut(&session_id).unwrap();
             cs.session.reset_context(&mut self.engine);
@@ -914,11 +990,12 @@ impl ServerDispatcher {
                 .session
                 .commit_complete(&mut self.engine)
                 .unwrap_or_default();
-            cs.session.reset_context(&mut self.engine);
             if let Some(mapped) = cs.session.map_punctuation(c) {
                 committed.push_str(mapped);
+                cs.session.note_committed_punct(mapped, &mut self.engine);
             } else {
                 committed.push(c);
+                cs.session.note_direct_text(c, &mut self.engine);
             }
             return self.finish_composing_response(session_id, Some(committed));
         }
@@ -1638,5 +1715,215 @@ mod tests {
         assert!(committed.eaten);
         assert_eq!(committed.commit_text.as_deref(), Some("你好"));
         assert!(committed.preedit.is_none());
+    }
+
+    fn tiny_server_neural_lm() -> std::sync::Arc<mei_core::neural::NeuralLm> {
+        let mut tokens = vec![
+            "<unk>".to_string(),
+            "<s>".into(),
+            "</s>".into(),
+            "<pad>".into(),
+        ];
+        let mut types = vec![2i32, 3, 3, 3];
+        for b in 0..=255u8 {
+            tokens.push(format!("<0x{b:02X}>"));
+            types.push(6);
+        }
+        tokens.push("\u{2581}".into());
+        types.push(1);
+        let n_vocab = tokens.len();
+        let n_embd = 64usize;
+        let n_ff = 64usize;
+
+        let push_str = |buf: &mut Vec<u8>, s: &str| {
+            buf.extend_from_slice(&(s.len() as u64).to_le_bytes());
+            buf.extend_from_slice(s.as_bytes());
+        };
+        let push_kv_u32 = |buf: &mut Vec<u8>, k: &str, v: u32| {
+            push_str(buf, k);
+            buf.extend_from_slice(&4u32.to_le_bytes());
+            buf.extend_from_slice(&v.to_le_bytes());
+        };
+        let f32_bytes = |v: f32, n: usize| -> Vec<u8> {
+            let mut b = Vec::with_capacity(n * 4);
+            for _ in 0..n {
+                b.extend_from_slice(&v.to_le_bytes());
+            }
+            b
+        };
+
+        let tensors: Vec<(&str, Vec<u64>, Vec<u8>)> = vec![
+            ("token_embd.weight", vec![n_embd as u64, n_vocab as u64], f32_bytes(0.01, n_vocab * n_embd)),
+            ("output_norm.weight", vec![n_embd as u64], f32_bytes(1.0, n_embd)),
+            ("blk.0.attn_norm.weight", vec![n_embd as u64], f32_bytes(1.0, n_embd)),
+            ("blk.0.attn_q.weight", vec![n_embd as u64, n_embd as u64], f32_bytes(0.0, n_embd * n_embd)),
+            ("blk.0.attn_k.weight", vec![n_embd as u64, 32], f32_bytes(0.0, 32 * n_embd)),
+            ("blk.0.attn_v.weight", vec![n_embd as u64, 32], f32_bytes(0.0, 32 * n_embd)),
+            ("blk.0.attn_q_norm.weight", vec![32], f32_bytes(1.0, 32)),
+            ("blk.0.attn_k_norm.weight", vec![32], f32_bytes(1.0, 32)),
+            ("blk.0.attn_output.weight", vec![n_embd as u64, n_embd as u64], f32_bytes(0.0, n_embd * n_embd)),
+            ("blk.0.ffn_norm.weight", vec![n_embd as u64], f32_bytes(1.0, n_embd)),
+            ("blk.0.ffn_gate.weight", vec![n_embd as u64, n_ff as u64], f32_bytes(0.0, n_ff * n_embd)),
+            ("blk.0.ffn_up.weight", vec![n_embd as u64, n_ff as u64], f32_bytes(0.0, n_ff * n_embd)),
+            ("blk.0.ffn_down.weight", vec![n_ff as u64, n_embd as u64], f32_bytes(0.0, n_ff * n_embd)),
+        ];
+
+        let mut out = Vec::new();
+        out.extend_from_slice(b"GGUF");
+        out.extend_from_slice(&3u32.to_le_bytes());
+        out.extend_from_slice(&(tensors.len() as u64).to_le_bytes());
+        out.extend_from_slice(&12u64.to_le_bytes());
+        push_str(&mut out, "general.architecture");
+        out.extend_from_slice(&8u32.to_le_bytes());
+        push_str(&mut out, "qwen3");
+        push_kv_u32(&mut out, "qwen3.block_count", 1);
+        push_kv_u32(&mut out, "qwen3.embedding_length", n_embd as u32);
+        push_kv_u32(&mut out, "qwen3.feed_forward_length", n_ff as u32);
+        push_kv_u32(&mut out, "qwen3.attention.head_count", 2);
+        push_kv_u32(&mut out, "qwen3.attention.head_count_kv", 1);
+        push_kv_u32(&mut out, "qwen3.attention.key_length", 32);
+        push_kv_u32(&mut out, "qwen3.context_length", 128);
+        push_kv_u32(&mut out, "tokenizer.ggml.bos_token_id", 1);
+        push_kv_u32(&mut out, "tokenizer.ggml.eos_token_id", 2);
+        push_str(&mut out, "tokenizer.ggml.tokens");
+        out.extend_from_slice(&9u32.to_le_bytes());
+        out.extend_from_slice(&8u32.to_le_bytes());
+        out.extend_from_slice(&(tokens.len() as u64).to_le_bytes());
+        for t in &tokens {
+            push_str(&mut out, t);
+        }
+        push_str(&mut out, "tokenizer.ggml.token_type");
+        out.extend_from_slice(&9u32.to_le_bytes());
+        out.extend_from_slice(&5u32.to_le_bytes());
+        out.extend_from_slice(&(types.len() as u64).to_le_bytes());
+        for &ty in &types {
+            out.extend_from_slice(&ty.to_le_bytes());
+        }
+        let mut data_blob = Vec::new();
+        for (name, dims, raw) in &tensors {
+            while !data_blob.len().is_multiple_of(32) {
+                data_blob.push(0);
+            }
+            let rel_off = data_blob.len() as u64;
+            data_blob.extend_from_slice(raw);
+            push_str(&mut out, name);
+            out.extend_from_slice(&(dims.len() as u32).to_le_bytes());
+            for &d in dims {
+                out.extend_from_slice(&d.to_le_bytes());
+            }
+            out.extend_from_slice(&0u32.to_le_bytes());
+            out.extend_from_slice(&rel_off.to_le_bytes());
+        }
+        while !out.len().is_multiple_of(32) {
+            out.push(0);
+        }
+        out.extend_from_slice(&data_blob);
+        std::sync::Arc::new(mei_core::neural::NeuralLm::from_bytes(&out).unwrap())
+    }
+
+    #[test]
+    fn menu_switches_lm_backend_persists_config_and_keeps_clause_context() {
+        let dir = std::env::temp_dir().join(format!("mei_disp_lm_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let cfg_path = dir.join("config.toml");
+
+        let mut d = make_dispatcher();
+        // Without a loaded neural model, `neural_available` is false and `LM_NEURAL` is a no-op.
+        assert!(!d.menu_state().neural_available);
+        assert_eq!(d.menu_state().lm_backend, LmBackendWire::Ngram);
+        assert!(d.apply_menu_command(menu_cmd::LM_NEURAL).is_none());
+        assert_eq!(d.engine().lm_backend(), LmBackend::Ngram);
+
+        // Attach a neural model and bind `config_path`: menu switches live and persists `lm_backend`.
+        let mut eng = make_dispatcher().engine;
+        eng.set_neural_lm(Some(tiny_server_neural_lm()));
+        let mut d = ServerDispatcher::with_config(eng, ServerConfig::default(), Some(cfg_path.clone()));
+        assert!(d.menu_state().neural_available);
+        assert_eq!(d.menu_state().lm_backend, LmBackendWire::Ngram);
+
+        let (Response::SessionCreated { session_id: sid, .. }, _) =
+            d.handle(Request::CreateSession)
+        else {
+            panic!();
+        };
+        d.handle(Request::FocusChanged {
+            session_id: sid,
+            focused: true,
+        });
+
+        // Start composing, then switch LM via menu -> live redecode + persisted config!
+        for c in "nihao".chars() {
+            send_key(&mut d, sid, c.to_ascii_uppercase() as u16, Some(c), KeyModifiers::default());
+        }
+        let ui = d.apply_menu_command(menu_cmd::LM_NEURAL).unwrap();
+        assert!(ui.visible);
+        assert_eq!(d.engine().lm_backend(), LmBackend::Neural);
+        assert_eq!(d.menu_state().lm_backend, LmBackendWire::Neural);
+        assert_eq!(ServerConfig::load(&cfg_path).lm_backend, LmBackend::Neural);
+
+        // Commit with `!` while composing -> `neural_context` retains `"你好！"` across punctuation!
+        let (kr_bang, _) = send_key(&mut d, sid, b'1' as u16, Some('!'), KeyModifiers(KeyModifiers::SHIFT));
+        assert_eq!(kr_bang.commit_text.as_deref(), Some("你好！"));
+        assert_eq!(d.session(sid).unwrap().neural_context(), "你好！");
+
+        // Idle comma `,` maps to `，` and extends `neural_context` to `"你好！，"`, while idle Return resets it.
+        let (kr_comma, _) = send_key(&mut d, sid, VK_OEM_COMMA, Some(','), KeyModifiers::default());
+        assert_eq!(kr_comma.commit_text.as_deref(), Some("，"));
+        assert_eq!(d.session(sid).unwrap().neural_context(), "你好！，");
+
+        send_key(&mut d, sid, VK_RETURN, None, KeyModifiers::default());
+        assert!(d.session(sid).unwrap().neural_context().is_empty());
+
+        // CapsLock uppercase characters in Zh mode append to `neural_context` so subsequent
+        // Backspaces delete the uppercase letters rather than prior Chinese context, while
+        // shortcut chords (`Ctrl+V`) and idle `VK_DELETE` reset context cleanly.
+        for c in "nihao".chars() {
+            send_key(&mut d, sid, c.to_ascii_uppercase() as u16, Some(c), KeyModifiers::default());
+        }
+        send_key(&mut d, sid, VK_SPACE, Some(' '), KeyModifiers::default());
+        assert_eq!(d.session(sid).unwrap().neural_context(), "你好");
+        send_key(&mut d, sid, b'A' as u16, Some('A'), KeyModifiers(KeyModifiers::CAPS_LOCK));
+        send_key(&mut d, sid, b'B' as u16, Some('B'), KeyModifiers(KeyModifiers::CAPS_LOCK));
+        assert_eq!(d.session(sid).unwrap().neural_context(), "你好AB");
+        d.handle(Request::CommittedBackspace {
+            session_id: sid,
+            deleted_utf16: 2,
+        });
+        assert_eq!(d.session(sid).unwrap().neural_context(), "你好");
+        // Bare `VK_CONTROL` down + `Ctrl+.` punctuation toggle + `Ctrl+Backspace` (`CommittedBackspace`)
+        // must NOT prematurely clear `neural_context` or `recent_commit`; paste/cut `OnEndEdit`
+        // (`Request::ContextReset`) resets rolling context cleanly.
+        send_key(&mut d, sid, VK_CONTROL, None, KeyModifiers(KeyModifiers::CTRL));
+        send_key(&mut d, sid, VK_OEM_PERIOD, Some('.'), KeyModifiers(KeyModifiers::CTRL));
+        assert_eq!(d.session(sid).unwrap().neural_context(), "你好");
+        send_key(&mut d, sid, VK_OEM_PERIOD, Some('.'), KeyModifiers(KeyModifiers::CTRL));
+        send_key(&mut d, sid, VK_CONTROL, None, KeyModifiers(KeyModifiers::CTRL));
+        send_key(&mut d, sid, VK_BACK, None, KeyModifiers(KeyModifiers::CTRL));
+        d.handle(Request::CommittedBackspace {
+            session_id: sid,
+            deleted_utf16: 1,
+        });
+        assert_eq!(d.session(sid).unwrap().neural_context(), "你");
+        d.handle(Request::ContextReset { session_id: sid });
+        assert!(d.session(sid).unwrap().neural_context().is_empty());
+
+        // Switching back to Ngram updates both runtime and persisted config.
+        d.apply_menu_command(menu_cmd::LM_NGRAM);
+        assert_eq!(d.engine().lm_backend(), LmBackend::Ngram);
+        assert_eq!(ServerConfig::load(&cfg_path).lm_backend, LmBackend::Ngram);
+
+        // Corrupt lazy GGUF path: default Ngram startup succeeds lazily, and a failed switch to
+        // Neural rolls back both runtime and persisted `config.toml` to `LmBackend::Ngram`.
+        let bad_gguf = dir.join("corrupt.gguf");
+        std::fs::write(&bad_gguf, b"CORRUPT_GGUF_HEADER").unwrap();
+        d.engine_mut().set_neural_lm(None);
+        d.engine_mut().set_neural_model_path(Some(bad_gguf));
+        assert!(d.engine().has_neural_lm());
+        d.apply_menu_command(menu_cmd::LM_NEURAL);
+        assert_eq!(d.engine().lm_backend(), LmBackend::Ngram);
+        assert_eq!(d.config().lm_backend, LmBackend::Ngram);
+        assert_eq!(ServerConfig::load(&cfg_path).lm_backend, LmBackend::Ngram);
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

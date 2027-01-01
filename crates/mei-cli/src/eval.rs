@@ -1,7 +1,7 @@
 //! Offline accuracy evaluation, causal failure tracing, and de-contaminated
 //! keystroke latency benchmarking (P50 / P95 / P99).
 
-use mei_core::decoder::DecodeResult;
+use mei_core::decoder::{DecodeResult, LmBackend};
 use mei_core::memory::Lang;
 use mei_core::session::Engine;
 use mei_core::syllable::FuzzyFlags;
@@ -25,6 +25,13 @@ pub struct EvalCase {
     pub forbidden_top1: Vec<String>,
     #[serde(default)]
     pub fuzzy: Option<String>,
+    /// Rolling multi-clause document text preceding the cursor (up to ~216 chars for `Mei-15M`).
+    #[serde(default)]
+    pub context: Option<String>,
+    /// Last 0..=2 committed words after the most recent punctuation break, giving 3-gram
+    /// (`LmBackend::Ngram`) its exact production `Session::committed_history` window.
+    #[serde(default)]
+    pub prev_words: Vec<String>,
 }
 
 #[derive(Default)]
@@ -70,10 +77,26 @@ pub fn run_eval(
     let mut latencies_us: Vec<u64> = Vec::with_capacity(suite.cases.len());
     let mut failures: Vec<(&EvalCase, DecodeResult)> = Vec::new();
 
+    let mut context_cases = 0usize;
+    let mut total_context_chars = 0usize;
+
     for (case, &fuzzy) in suite.cases.iter().zip(&case_fuzzies) {
         engine.set_fuzzy(fuzzy);
+        let ctx = case.context.as_deref().unwrap_or("");
+        if !ctx.is_empty() {
+            context_cases += 1;
+            total_context_chars += ctx.chars().count();
+        }
+        let prev_history: Vec<(&str, Lang)> = case
+            .prev_words
+            .iter()
+            .map(|w| {
+                let lang = if w.is_ascii() { Lang::En } else { Lang::Zh };
+                (w.as_str(), lang)
+            })
+            .collect();
 
-        let res = engine.decode_raw(&case.input, None);
+        let res = engine.decode_raw_with_context(&case.input, &prev_history, ctx);
         latencies_us.push(res.elapsed_us);
 
         let top1_text = res.candidates.first().map(|c| c.text.as_str()).unwrap_or("");
@@ -106,13 +129,28 @@ pub fn run_eval(
     engine.config.include_trace = false;
     let mut keystroke_latencies_us: Vec<u64> = Vec::new();
     for (case, &fuzzy) in suite.cases.iter().zip(&case_fuzzies) {
-        if !matches!(case.category.as_str(), "daily" | "mixed") {
+        if matches!(
+            case.category.as_str(),
+            "fuzzy" | "typo" | "jianpin" | "polyphone" | "zh_guard" | "english"
+        ) {
             continue;
         }
         engine.set_fuzzy(fuzzy);
+        let ctx = case.context.as_deref().unwrap_or("");
+        let prev_history: Vec<(&str, Lang)> = case
+            .prev_words
+            .iter()
+            .map(|w| {
+                let lang = if w.is_ascii() { Lang::En } else { Lang::Zh };
+                (w.as_str(), lang)
+            })
+            .collect();
+        // Pre-warm preceding committed `ctx` (without touching `case.input`) so keystroke
+        // timing reflects typing after committing `ctx` (`mei-lm-v3-training-spec` §1.3).
+        engine.warm_neural_context(ctx);
         for end in 1..=case.input.len() {
             if case.input.is_char_boundary(end) {
-                let r = engine.decode_raw(&case.input[..end], None);
+                let r = engine.decode_raw_with_context(&case.input[..end], &prev_history, ctx);
                 keystroke_latencies_us.push(r.elapsed_us);
             }
         }
@@ -121,7 +159,21 @@ pub fn run_eval(
     engine.set_fuzzy(saved_fuzzy);
     engine.config.include_trace = saved_trace;
 
+    let lm_label = match engine.lm_backend() {
+        LmBackend::Ngram => "ngram (3-gram static FST)",
+        LmBackend::Neural => "neural (Mei-15M Qwen3)",
+    };
     println!("==================== MEI EVAL REPORT ====================");
+    println!("  Suite        : {}", cases_path.display());
+    println!("  LM Backend   : {lm_label}");
+    if context_cases > 0 {
+        println!(
+            "  Long Context : {context_cases}/{} cases (avg {:.1} chars)",
+            suite.cases.len(),
+            total_context_chars as f64 / context_cases as f64
+        );
+    }
+    println!("---------------------------------------------------------");
     let (mut tot, mut t1, mut t5, mut forb) = (0usize, 0usize, 0usize, 0usize);
     for (cat, st) in &by_cat {
         tot += st.total;
@@ -191,8 +243,15 @@ pub fn run_eval(
                 .map(|(i, c)| format!("{}:{}({:.1})", i + 1, c.text, c.score))
                 .collect();
             println!(
-                "[{} / {}] input={:?} expected={:?}",
-                case.id, case.category, case.input, case.expected
+                "[{} / {}] input={:?} expected={:?}{}",
+                case.id,
+                case.category,
+                case.input,
+                case.expected,
+                case.context
+                    .as_deref()
+                    .map(|c| format!(" (ctx_chars={})", c.chars().count()))
+                    .unwrap_or_default()
             );
             println!("  got: {}", cands.join("  "));
             if !res.top_trace.is_empty() {
@@ -230,7 +289,12 @@ pub fn run_eval(
     Ok(())
 }
 
-pub fn print_trace(engine: &Engine, input: &str, prev_word: Option<&str>) {
+pub fn print_trace(
+    engine: &Engine,
+    input: &str,
+    prev_word: Option<&str>,
+    context_text: Option<&str>,
+) {
     let prev_history: Vec<(&str, Lang)> = prev_word
         .into_iter()
         .flat_map(str::split_whitespace)
@@ -239,10 +303,14 @@ pub fn print_trace(engine: &Engine, input: &str, prev_word: Option<&str>) {
             (w, lang)
         })
         .collect();
-    let res = engine.decode_raw_with_history(input, &prev_history);
+    let res =
+        engine.decode_raw_with_context(input, &prev_history, context_text.unwrap_or(""));
     println!(
-        "Input: {:?} | {} µs | {} lattice edges",
-        input, res.elapsed_us, res.lattice_edges
+        "Input: {:?} | lm={} | {} µs | {} lattice edges",
+        input,
+        engine.lm_backend().as_str(),
+        res.elapsed_us,
+        res.lattice_edges
     );
     for (i, c) in res.candidates.iter().take(12).enumerate() {
         println!(

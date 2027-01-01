@@ -1,33 +1,23 @@
 #!/usr/bin/env python3
-"""Stage 2 Exact Cross-Tokenizer Frontier Knowledge Distillation for Mei-Qwen3.
+"""Stage 2 4D Tree-Masked Single-Pass Exact Crossing-Cover Knowledge Distillation for Mei-15M.
 
-Distills any ByteLevel-BPE frontier teacher (e.g., `Qwen/Qwen3-8B-Base`, `Qwen3-4B-Base`,
-or `Qwen3-0.6B-Base` for local smoke testing) into our pure single-char Chinese +
-English/code `Mei-Qwen3-10M` student with ZERO BPE boundary collapse:
-
-  1. Case A — Exact Prefix-Marginalized Full-Vocab KD (boundary-aligned positions, ~65–70%):
-     - Computes exact T=1 teacher probabilities over all 151,936 teacher tokens in chunks
-       (peak extra VRAM < 500 MB) and exact-marginalizes via `scatter_add_` into all
-       V_S student tokens:
-           P_T^first(v | H) = sum_{u : first_student(u) == v} P_T(u | H)
-     - Applies temperature T strictly AFTER marginalization (zero BPE fan-out distortion),
-       keeping zero-mass tokens strictly at 0.
-  2. Case B — Exact Bayesian Intra-Token Conditional KD (inside multi-char BPE tokens, ~30–35%):
-     - When teacher merges "任务" into one token and student is at "任" predicting "务",
-       gathers ALL teacher tokens strictly extending "任" ("任务", "人物", "任何", "任意", ...)
-       from the SAME teacher forward pass, collapses them by next student token, and computes
-       exact conditional KL strictly over those competing continuations (zero suppression of
-       non-BPE continuations, 100% vectorized ragged GPU ops).
-  3. Global Hard CE + Homophone-Focused CE (`8105.dict.yaml`) + optional training-only `t+2` MTP.
-  4. Strict 4D Document-Boundary Causal Mask + per-doc RoPE `position_ids` on BOTH teacher & student.
-
-Run `--self-test` first to verify probability conservation, byte-alignment parity,
-and concrete Chinese homophone Case A / Case B teacher distributions!
+Implements Section 5.2 of `docs/mei-lm-v3-training-spec.md` (100% Fisher-consistent, T=1.0):
+  1. Unifies all boundary & intra-BPE positions under the exact Crossing-Cover decomposition
+     over a per-document Teacher Prefix Trie `T` evaluated in ONE teacher forward pass via a
+     4D tree-ancestor attention mask (`allow[q, k] = k is ancestor of q`) and tree-depth RoPE.
+  2. Masks all 292 non-EOS zero-byte teacher slots (`151644..151935`) to `-inf` prior to softmax.
+  3. Uses full log-evidence `tilde_ell_i(n) = ell(n) + logsumexp_{u in E(r_n)} log P_T(u | n)`
+     and `alpha_i = softmax(tilde_ell_i)` convex mixtures (zero FP32 subnormal loss or `0/0` NaN).
+  4. Uses the static Laplace-smoothed byte-overhang projection kernel `Pi_psi(v | eta)` so
+     incomplete UTF-8 teacher shards (e.g. `'〇'`, `'ǖ'`) project causally onto unmerged student
+     BMP tokens without leaking mass into unreachable `<0xC2..0xEF>` byte tokens.
+  5. Optimizes `KL(P_T->S || P_theta) + 0.20 * Rao-Blackwellized Syllable Soft-KL + 0.05 * CE` at `T = 1.0`.
 """
 
 from __future__ import annotations
 
 import argparse
+import bisect
 import json
 import math
 import os
@@ -49,22 +39,23 @@ from transformers import AutoModelForCausalLM, AutoTokenizer, Qwen3ForCausalLM
 
 from mei_lm_common import (
     DEFAULT_DICT_8105,
-    HomophoneLossHelper,
-    MTPHead,
-    build_mask_and_pos_from_doc_id,
+    SyllableBucketLoss,
     build_qwen3_student,
+    build_tree_mask_from_ancestors,
+    derive_block_mask_pos_targets,
     evaluate_val_loss,
     load_qwen3_clean,
     run_ime_probe,
     save_hf_checkpoint,
 )
+from tokenize_corpus import split_text_clauses
 
 BASE_DIR = Path(__file__).resolve().parent
 RS = "\x1e"
+US = "\x1f"
 
 
 def gpt2_unicode_to_bytes() -> dict[str, int]:
-    """Exact inverse of GPT-2 / Qwen2 / Qwen3 ByteLevel BPE byte-to-unicode table."""
     bs = (
         list(range(ord("!"), ord("~") + 1))
         + list(range(ord("¡"), ord("¬") + 1))
@@ -80,25 +71,27 @@ def gpt2_unicode_to_bytes() -> dict[str, int]:
     return {chr(c): b for b, c in zip(bs, cs)}
 
 
-def longest_valid_utf8_prefix(data: bytes) -> str:
-    """Decode the longest valid UTF-8 prefix of `data` (empty string if byte 0 is incomplete)."""
-    for cut in range(len(data), 0, -1):
-        try:
-            return data[:cut].decode("utf-8")
-        except UnicodeDecodeError:
-            if len(data) - cut >= 4:
-                break
-    return ""
+def utf8_lead_len(b0: int) -> int:
+    if b0 < 0x80:
+        return 1
+    if 0xC2 <= b0 <= 0xDF:
+        return 2
+    if 0xE0 <= b0 <= 0xEF:
+        return 3
+    if 0xF0 <= b0 <= 0xF4:
+        return 4
+    return 0
 
 
-class CrossTokenizerAligner:
-    """Static cross-tokenizer mapping between ByteLevel-BPE teacher and char-level SPM student."""
+class TreeCrossingAligner:
+    """Exact Section 5.2 4D Tree-Masked Crossing-Cover aligner & static projection tables."""
 
     def __init__(
         self,
         teacher_tok,
         sp: spm.SentencePieceProcessor,
         teacher_vocab_size: int,
+        corpus_char_counts: dict[str, int] | None = None,
     ) -> None:
         self.teacher_tok = teacher_tok
         self.sp = sp
@@ -108,204 +101,585 @@ class CrossTokenizerAligner:
         self.s_eos = sp.eos_id()
         self.s_pad = sp.pad_id()
 
-        # Qwen3 base models use <|endoftext|> (151643) as document boundary
         self.t_bos = teacher_tok.eos_token_id
         self.t_eos = teacher_tok.eos_token_id
         self.t_pad = teacher_tok.pad_token_id if teacher_tok.pad_token_id is not None else self.t_eos
-        assert self.t_bos is not None, "Teacher tokenizer must define eos_token_id"
+        assert self.t_bos is not None
 
         u2b = gpt2_unicode_to_bytes()
         raw_vocab = teacher_tok.get_vocab()
-        special_ids = set(teacher_tok.all_special_ids)
+        added_ids = set(getattr(teacher_tok, "added_tokens_decoder", {}).keys())
+        excluded_ids = (set(teacher_tok.all_special_ids) | added_ids) - {self.t_eos}
 
-        # 1. Exact raw UTF-8 byte sequence for every teacher token ID
+        # Optional stage-0 Isolated Split pre-tokenizer for exact O(L) chunk-anchored prefix BPE
+        self.split_pre_tokenizer = None
+        if hasattr(teacher_tok, "_tokenizer"):
+            try:
+                from tokenizers import Tokenizer
+
+                tok_cfg = json.loads(teacher_tok._tokenizer.to_str())
+                pt_cfg = tok_cfg.get("pre_tokenizer") or {}
+                if pt_cfg.get("type") == "Sequence" and pt_cfg.get("pretokenizers"):
+                    first_pt = pt_cfg["pretokenizers"][0]
+                    if first_pt.get("type") == "Split" and first_pt.get("behavior") == "Isolated":
+                        sub_cfg = dict(tok_cfg)
+                        sub_cfg["pre_tokenizer"] = first_pt
+                        self.split_pre_tokenizer = Tokenizer.from_str(json.dumps(sub_cfg)).pre_tokenizer
+            except Exception:
+                self.split_pre_tokenizer = None
+
+        # 1. Exact raw UTF-8 byte sequence per teacher token & invalid empty-byte/control slot mask
+        # Excludes all special & control AddedTokens (including Qwen3's 12 special=False AddedTokens
+        # 151657..151668) except t_eos (151643), preserving prefix-free cylinder mutual exclusivity.
         self.teacher_bytes: list[bytes] = [b""] * teacher_vocab_size
         for piece, tid in raw_vocab.items():
-            if tid >= teacher_vocab_size or tid in special_ids:
+            if tid >= teacher_vocab_size or tid in excluded_ids or tid == self.t_eos:
                 continue
             try:
                 self.teacher_bytes[tid] = bytes(u2b[ch] for ch in piece)
             except KeyError:
                 self.teacher_bytes[tid] = piece.encode("utf-8")
 
-        # 1b. Exact raw UTF-8 byte sequence for every student token ID (version-independent, zero proto overhead)
+        self.valid_teacher_np = np.zeros(teacher_vocab_size, dtype=np.bool_)
+        for tid in range(teacher_vocab_size):
+            if tid == self.t_eos or len(self.teacher_bytes[tid]) > 0:
+                self.valid_teacher_np[tid] = True
+        if teacher_vocab_size == 151936:
+            assert int(self.valid_teacher_np.sum()) == 151644, (
+                f"Section 5.2(1) contract violated: expected 151,644 valid teacher tokens, "
+                f"got {int(self.valid_teacher_np.sum())}"
+            )
+        teacher_byte_set = {b for b in self.teacher_bytes if b}
+
+        # 2. Student single-char & byte tables
         self.student_bytes: list[bytes] = [b""] * self.student_vocab_size
+        self.char_to_sid: dict[str, int] = {}
+        self.byte_to_sid = np.zeros(256, dtype=np.int64)
+        char_sids: list[int] = []
+
         for sid in range(self.student_vocab_size):
             if sp.is_control(sid) or sp.is_unknown(sid):
-                self.student_bytes[sid] = b""
-            elif sp.is_byte(sid):
-                p = sp.id_to_piece(sid)
-                self.student_bytes[sid] = bytes([int(p[3:5], 16)])
+                continue
+            if sp.is_byte(sid):
+                bval = int(sp.id_to_piece(sid)[3:5], 16)
+                self.student_bytes[sid] = bytes([bval])
+                self.byte_to_sid[bval] = sid
             else:
-                self.student_bytes[sid] = sp.id_to_piece(sid).replace("▁", " ").encode("utf-8")
+                p = sp.id_to_piece(sid)
+                ch = " " if p == "\u2581" else p
+                b = ch.encode("utf-8")
+                self.student_bytes[sid] = b
+                self.char_to_sid[ch] = sid
+                char_sids.append(sid)
 
-        # 2. Exact Case A table: first_student_id[u] in [0, V_S)
-        first_sid = np.full(teacher_vocab_size, self.s_eos, dtype=np.int64)
+        counts = corpus_char_counts or {}
+        sid_laplace_w: dict[int, float] = {}
+        for sid in char_sids:
+            ch = self.student_bytes[sid].decode("utf-8")
+            sid_laplace_w[sid] = float(max(0, int(counts.get(ch, 0))) + 1)
+
+        # Pre-index all in-vocab BMP characters by 1-byte and 2-byte UTF-8 prefixes
+        all_by_pref: dict[bytes, list[int]] = defaultdict(list)
+        for sid in char_sids:
+            sb = self.student_bytes[sid]
+            if len(sb) >= 2:
+                for k in range(1, len(sb)):
+                    all_by_pref[sb[:k]].append(sid)
+
+        proj_cache: dict[tuple[bytes, bytes], list[tuple[int, float]]] = {}
+
+        def project_eta(eta: bytes, pref: bytes = b"") -> list[tuple[int, float]]:
+            b0 = eta[0]
+            clen = utf8_lead_len(b0)
+            if clen > 0 and len(eta) >= clen:
+                try:
+                    ch = eta[:clen].decode("utf-8")
+                    if ch in self.char_to_sid:
+                        return [(self.char_to_sid[ch], 1.0)]
+                    return [(int(self.byte_to_sid[b0]), 1.0)]
+                except UnicodeDecodeError:
+                    pass
+            if b0 >= 0xF0 or clen == 0:
+                return [(int(self.byte_to_sid[b0]), 1.0)]
+            key = eta[: min(len(eta), clen - 1)]
+            ck = (pref, key)
+            cached = proj_cache.get(ck)
+            if cached is not None:
+                return cached
+            sids = [
+                s for s in all_by_pref.get(key, ())
+                if (pref + self.student_bytes[s]) not in teacher_byte_set
+            ]
+            if sids:
+                tot_w = sum(sid_laplace_w[s] for s in sids)
+                res = [(s, sid_laplace_w[s] / tot_w) for s in sids]
+            else:
+                res = [(int(self.byte_to_sid[b0]), 1.0)]
+            proj_cache[ck] = res
+            return res
+
+        # 3. Full-step projection kernel `Pi_psi(v | u')` for exact-landing nodes `n_i^*`
+        direct_sid = np.zeros(teacher_vocab_size, dtype=np.int64)
+        is_direct = np.zeros(teacher_vocab_size, dtype=np.bool_)
+        sp_u: list[int] = []
+        sp_v: list[int] = []
+        sp_w: list[float] = []
+
         for tid in range(teacher_vocab_size):
-            if tid in special_ids:
-                first_sid[tid] = self.s_eos
+            if not self.valid_teacher_np[tid]:
                 continue
-            b = self.teacher_bytes[tid]
-            if not b:
-                first_sid[tid] = self.s_eos
+            if tid == self.t_eos:
+                direct_sid[tid] = self.s_eos
+                is_direct[tid] = True
                 continue
-            txt = longest_valid_utf8_prefix(b)
-            if txt:
-                ids = sp.encode(txt, out_type=int)
-                if ids:
-                    first_sid[tid] = ids[0]
-                    continue
-            # Fallback to raw byte piece <0xXX>
-            bp_id = sp.piece_to_id(f"<0x{b[0]:02X}>")
-            first_sid[tid] = bp_id if bp_id >= 0 else 0
+            dist = project_eta(self.teacher_bytes[tid])
+            if len(dist) == 1 and dist[0][1] == 1.0:
+                direct_sid[tid] = dist[0][0]
+                is_direct[tid] = True
+            else:
+                for v, w in dist:
+                    sp_u.append(tid)
+                    sp_v.append(v)
+                    sp_w.append(w)
 
-        assert int(first_sid.min()) >= 0 and int(first_sid.max()) < self.student_vocab_size
-        self.first_student_id_np = first_sid
+        self.direct_sid_np = direct_sid
+        self.is_direct_np = is_direct
+        self.sp_u_np = np.array(sp_u, dtype=np.int64)
+        self.sp_v_np = np.array(sp_v, dtype=np.int64)
+        self.sp_w_np = np.array(sp_w, dtype=np.float32)
 
-        # 3. Exact Case B table: intra-token proper prefix bytes -> competing (teacher_id, next_student_id)
-        prefix_pairs: dict[bytes, list[tuple[int, int]]] = defaultdict(list)
+        # 4. Overshooting extension groups `E(r)` for all valid-UTF-8 proper prefixes `r` of teacher tokens
+        prefix_u_list: dict[bytes, list[int]] = defaultdict(list)
         for tid in range(teacher_vocab_size):
+            if not self.valid_teacher_np[tid] or tid == self.t_eos:
+                continue
             b = self.teacher_bytes[tid]
             if len(b) < 2:
                 continue
-            try:
-                txt = b.decode("utf-8")
-            except UnicodeDecodeError:
-                continue
-            s_toks = sp.encode(txt, out_type=int)
-            if len(s_toks) < 2:
-                continue
-            byte_off = 0
-            for k in range(len(s_toks) - 1):
-                byte_off += len(self.student_bytes[s_toks[k]])
-                if 0 < byte_off < len(b):
-                    pref = b[:byte_off]
-                    prefix_pairs[pref].append((tid, s_toks[k + 1]))
+            # Enumerate proper byte cuts `k` where `b[:k]` is a valid complete UTF-8 string
+            k = 0
+            n_b = len(b)
+            while k < n_b:
+                clen = utf8_lead_len(b[k])
+                if clen <= 0 or k + clen > n_b:
+                    break
+                try:
+                    b[k : k + clen].decode("utf-8")
+                except UnicodeDecodeError:
+                    break
+                k += clen
+                if 0 < k < n_b:
+                    prefix_u_list[b[:k]].append(tid)
 
-        # Keep only prefixes with >= 2 distinct next student tokens (non-trivial conditional distribution)
         self.prefix_to_gid: dict[bytes, int] = {}
-        grp_offsets = [0]
-        grp_tids: list[int] = []
-        grp_local_idx: list[int] = []
-        grp_u_offsets = [0]
-        grp_u_sids: list[int] = []
+        # Group CSR over unique `u in E(r)` + CSR projection edges `(local_u_idx -> v, weight)`
+        g_u_offsets = [0]
+        g_u_tids: list[int] = []
+        g_p_offsets = [0]
+        g_p_ulocal: list[int] = []
+        g_p_v: list[int] = []
+        g_p_w: list[float] = []
 
-        gid = 1  # 0 means no Case B group
-        for pref, pairs in prefix_pairs.items():
-            uniq_sids = sorted({sid for _, sid in pairs})
-            if len(uniq_sids) < 2:
-                continue
+        gid = 1
+        for pref, tids in prefix_u_list.items():
             self.prefix_to_gid[pref] = gid
             gid += 1
-            sid_to_local = {sid: idx for idx, sid in enumerate(uniq_sids)}
-            for tid, sid in pairs:
-                grp_tids.append(tid)
-                grp_local_idx.append(sid_to_local[sid])
-            grp_offsets.append(len(grp_tids))
-            grp_u_sids.extend(uniq_sids)
-            grp_u_offsets.append(len(grp_u_sids))
+            plen = len(pref)
+            for u_local, tid in enumerate(tids):
+                g_u_tids.append(tid)
+                eta = self.teacher_bytes[tid][plen:]
+                for v, w in project_eta(eta, pref=pref):
+                    g_p_ulocal.append(u_local)
+                    g_p_v.append(v)
+                    g_p_w.append(w)
+            g_u_offsets.append(len(g_u_tids))
+            g_p_offsets.append(len(g_p_v))
 
-        self.num_case_b_groups = gid - 1
-        # Prepend dummy group 0 so `gid` indexes directly into arrays
-        self.grp_offsets_np = np.array([0] + grp_offsets, dtype=np.int64)
-        self.grp_tids_np = np.array(grp_tids, dtype=np.int64)
-        self.grp_local_idx_np = np.array(grp_local_idx, dtype=np.int64)
-        self.grp_u_offsets_np = np.array([0] + grp_u_offsets, dtype=np.int64)
-        self.grp_u_sids_np = np.array(grp_u_sids, dtype=np.int64)
+        self.num_ext_groups = gid - 1
+        self.g_u_offsets_np = np.array([0] + g_u_offsets, dtype=np.int64)
+        self.g_u_tids_np = np.array(g_u_tids, dtype=np.int64)
+        self.g_p_offsets_np = np.array([0] + g_p_offsets, dtype=np.int64)
+        self.g_p_ulocal_np = np.array(g_p_ulocal, dtype=np.int64)
+        self.g_p_v_np = np.array(g_p_v, dtype=np.int64)
+        self.g_p_w_np = np.array(g_p_w, dtype=np.float32)
 
     def to_device(self, device: torch.device) -> dict[str, torch.Tensor]:
         return {
-            "first_student_id": torch.from_numpy(self.first_student_id_np).to(device),
-            "grp_offsets": torch.from_numpy(self.grp_offsets_np).to(device),
-            "grp_tids": torch.from_numpy(self.grp_tids_np).to(device),
-            "grp_local_idx": torch.from_numpy(self.grp_local_idx_np).to(device),
-            "grp_u_offsets": torch.from_numpy(self.grp_u_offsets_np).to(device),
-            "grp_u_sids": torch.from_numpy(self.grp_u_sids_np).to(device),
+            "valid_teacher": torch.from_numpy(self.valid_teacher_np).to(device),
+            "direct_sid": torch.from_numpy(self.direct_sid_np).to(device),
+            "is_direct": torch.from_numpy(self.is_direct_np).to(device),
+            "sp_u": torch.from_numpy(self.sp_u_np).to(device),
+            "sp_v": torch.from_numpy(self.sp_v_np).to(device),
+            "sp_w": torch.from_numpy(self.sp_w_np).to(device),
+            "g_u_offsets": torch.from_numpy(self.g_u_offsets_np).to(device),
+            "g_u_tids": torch.from_numpy(self.g_u_tids_np).to(device),
+            "g_p_offsets": torch.from_numpy(self.g_p_offsets_np).to(device),
+            "g_p_ulocal": torch.from_numpy(self.g_p_ulocal_np).to(device),
+            "g_p_v": torch.from_numpy(self.g_p_v_np).to(device),
+            "g_p_w": torch.from_numpy(self.g_p_w_np).to(device),
         }
 
-    def align_document(
-        self, text: str
-    ) -> tuple[list[int], list[int], list[int], list[int], list[int]] | None:
-        """Encode `text` with both tokenizers and return exact per-step alignment.
-
-        Returns `(s_ids, t_ids, case_a_t_pos, case_b_t_pos, case_b_gid)` where:
-          - `s_ids` has length Ns (including leading BOS and trailing EOS)
-          - `t_ids` has length Nt (including leading T_BOS and trailing T_EOS)
-          - For each student prediction index `p in 0..Ns-2` (predicting `s_ids[p+1]`):
-            * `case_a_t_pos[p] >= 0`: teacher prediction index `q` (predicting `t_ids[q+1]`)
-              at the exact same byte prefix (Case A full-vocab marginalization).
-            * `case_b_t_pos[p] >= 0` & `case_b_gid[p] > 0`: teacher prediction index `q`
-              whose token `t_ids[q+1]` starts with prefix `gid` before `s_ids[p+1]` (Case B).
-        """
-        raw_bytes = text.encode("utf-8")
-        if not raw_bytes:
+    def align_tree_segment(
+        self,
+        text: str,
+        has_eos: bool,
+        max_student_len: int = 256,
+        max_tree_nodes: int = 384,
+    ) -> dict | None:
+        """Build exact student tokens + Teacher Prefix Trie `T` + Crossing-Cover links for one segment."""
+        if not text:
             return None
+        raw = text.encode("utf-8")
+        n_bytes = len(raw)
 
-        # Student encoding with exact UTF-8 byte spans verified bit-for-bit
+        # Valid UTF-8 character boundary byte offsets `B_utf8(x)`
+        utf8_bounds: list[int] = [0]
+        b_acc = 0
+        for ch in text:
+            b_acc += len(ch.encode("utf-8"))
+            utf8_bounds.append(b_acc)
+        utf8_set = set(utf8_bounds)
+
         s_body = self.sp.encode(text, out_type=int)
         if not s_body:
             return None
-        s_starts: list[int] = []
+        s_full = [self.s_bos, *s_body, *([self.s_eos] if has_eos else [])]
+        if len(s_full) > max_student_len + 1:
+            return None
+        s_in = s_full[:-1] if has_eos else s_full
+        s_tgt = (s_full[1:]) if has_eos else ([*s_full[1:], -100])
+        if len(s_in) > max_student_len or len(s_in) < 2:
+            return None
+
+        # Student byte offset `a_i` before predicting `s_tgt[i]`
+        a_offsets: list[int] = []
         s_cur = 0
-        for sid in s_body:
-            s_starts.append(s_cur)
-            s_cur += len(self.student_bytes[sid])
-        if s_cur != len(raw_bytes):
+        for idx, tgt in enumerate(s_tgt):
+            if tgt < 0:
+                a_offsets.append(-1)
+                continue
+            a_offsets.append(s_cur)
+            if idx < len(s_body):
+                s_cur += len(self.student_bytes[s_body[idx]])
+        if s_cur != n_bytes:
             return None
 
-        # Teacher encoding with exact UTF-8 byte spans verified bit-for-bit
-        t_body = self.teacher_tok.encode(text, add_special_tokens=False)
-        if not t_body:
+        # Teacher canonical spine `tau_T(x)` with exact byte-content verification (`beta_T == raw`)
+        t_spine = self.teacher_tok.encode(text, add_special_tokens=False)
+        if not t_spine:
             return None
-
-        t_starts: list[int] = []
-        t_ends: list[int] = []
-        cur = 0
-        for tid in t_body:
-            if tid >= self.teacher_vocab_size:
+        cover_start = np.zeros(n_bytes, dtype=np.int32)
+        byte_to_t: dict[int, int] = {0: 0}
+        spine_bytes: list[bytes] = []
+        t_cur = 0
+        for t_idx, tid in enumerate(t_spine):
+            if tid >= self.teacher_vocab_size or not self.valid_teacher_np[tid] or tid == self.t_eos:
                 return None
-            blen = len(self.teacher_bytes[tid])
-            t_starts.append(cur)
-            cur += blen
-            t_ends.append(cur)
-        if cur != len(raw_bytes):
-            # Rare special-token-in-raw-text mismatch; skip cleanly
+            tb = self.teacher_bytes[tid]
+            blen = len(tb)
+            if t_cur + blen > n_bytes:
+                return None
+            cover_start[t_cur : t_cur + blen] = t_cur
+            t_cur += blen
+            byte_to_t[t_cur] = t_idx + 1
+            spine_bytes.append(tb)
+        if t_cur != n_bytes or b"".join(spine_bytes) != raw:
             return None
 
-        s_ids = [self.s_bos] + s_body + [self.s_eos]
-        t_ids = [self.t_bos] + t_body + [self.t_eos]
+        # Collect all needed UTF-8 prefix offsets `b` across `N_i` (with non-empty `E`) and `n_i^*`
+        needed_b: set[int] = {0, n_bytes}
+        step_backoffs: list[list[tuple[int, int]]] = [[] for _ in range(len(s_in))]
+        for i, a_i in enumerate(a_offsets):
+            if a_i < 0 or a_i not in utf8_set:
+                continue
+            needed_b.add(a_i)
+            if a_i > 0:
+                b_min = min(max(0, a_i - 12), int(cover_start[a_i - 1]))
+                # Enumerate `b in B_utf8(x)` in `[b_min, a_i)` with `E(x[b:a_i]) != empty`
+                lo_idx = np.searchsorted(utf8_bounds, b_min, side="left")
+                hi_idx = np.searchsorted(utf8_bounds, a_i, side="left")
+                for bi in range(int(lo_idx), int(hi_idx)):
+                    b = utf8_bounds[bi]
+                    gid = self.prefix_to_gid.get(raw[b:a_i], 0)
+                    if gid > 0:
+                        needed_b.add(b)
+                        step_backoffs[i].append((b, gid))
 
-        ns_pred = len(s_ids) - 1  # predictions at indices 0..len(s_ids)-2
-        case_a_t = [-1] * ns_pred
-        case_b_t = [-1] * ns_pred
-        case_b_g = [0] * ns_pred
+        sorted_b = sorted(needed_b)
+        b_to_tau: dict[int, list[int]] = {0: [], n_bytes: t_spine}
+        mid_b = [b for b in sorted_b if 0 < b < n_bytes]
+        if mid_b:
+            # O(L) chunk-anchored prefix BPE using stage-0 Isolated Split pre-tokenizer boundaries
+            chunk_starts = [0]
+            if self.split_pre_tokenizer is not None:
+                chunks = self.split_pre_tokenizer.pre_tokenize_str(text)
+                n_chars = len(text)
+                for c_str, (c0, c1) in chunks:
+                    if 0 < c0 < c1 <= n_chars and text[c0:c1] == c_str:
+                        b0 = utf8_bounds[c0]
+                        if b0 in byte_to_t:
+                            chunk_starts.append(b0)
 
-        j = 0  # index into t_body (corresponds to teacher prediction position j for t_ids[j+1])
-        n_t = len(t_body)
-        n_s = len(s_body)
-        for i, pos in enumerate(s_starts):
-            while j < n_t and t_ends[j] <= pos:
-                j += 1
-            if j >= n_t:
-                break
-            if pos == t_starts[j]:
-                # Exact boundary alignment! Student pos `i` (predicting s_ids[i+1]) <-> teacher pos `j` (predicting t_ids[j+1])
-                case_a_t[i] = j
-            elif t_starts[j] < pos < t_ends[j]:
-                pref = raw_bytes[t_starts[j] : pos]
-                gid = self.prefix_to_gid.get(pref, 0)
-                if gid > 0:
-                    case_b_t[i] = j
-                    case_b_g[i] = gid
+            anc_list: list[int] = []
+            tail_strs: list[str] = []
+            for b in mid_b:
+                ci = bisect.bisect_right(chunk_starts, b - 1) - 1
+                anc = chunk_starts[max(0, ci - 1)]
+                anc_list.append(anc)
+                tail_strs.append(raw[anc:b].decode("utf-8"))
 
-        # Final EOS prediction: student index `n_s` (predicting s_eos) <-> teacher index `n_t` (predicting t_eos)
-        case_a_t[n_s] = n_t
-        return s_ids, t_ids, case_a_t, case_b_t, case_b_g
+            enc_tails = [
+                e.ids if hasattr(e, "ids") else e
+                for e in (
+                    self.teacher_tok._tokenizer.encode_batch(tail_strs, add_special_tokens=False)
+                    if hasattr(self.teacher_tok, "_tokenizer")
+                    else [self.teacher_tok.encode(s, add_special_tokens=False) for s in tail_strs]
+                )
+            ]
+            for b, anc, tail_ids in zip(mid_b, anc_list, enc_tails):
+                toks = t_spine[: byte_to_t[anc]] + tail_ids
+                if any(
+                    u >= self.teacher_vocab_size or not self.valid_teacher_np[u] or u == self.t_eos
+                    for u in tail_ids
+                ):
+                    return None
+                if b"".join(self.teacher_bytes[u] for u in toks) != raw[:b]:
+                    return None
+                b_to_tau[b] = toks
+
+        # Build Teacher Prefix Trie `T` rooted at node 0 (`t_bos`)
+        tree_toks: list[int] = [self.t_bos]
+        tree_parents: list[int] = [-1]
+        tree_depths: list[int] = [0]
+        children: list[dict[int, int]] = [{}]
+        b_to_node: dict[int, int] = {}
+
+        for b in sorted_b:
+            cur = 0
+            for u in b_to_tau[b]:
+                nxt = children[cur].get(u)
+                if nxt is None:
+                    nxt = len(tree_toks)
+                    if nxt >= max_tree_nodes:
+                        return None
+                    tree_toks.append(u)
+                    tree_parents.append(cur)
+                    tree_depths.append(tree_depths[cur] + 1)
+                    children.append({})
+                    children[cur][u] = nxt
+                cur = nxt
+            b_to_node[b] = cur
+
+        # Per-student-step exact-landing node `n_i^*` and deduplicated `(tree_node, gid)` overshoots
+        exact_node = [-1] * len(s_in)
+        over_nodes: list[list[tuple[int, int]]] = [[] for _ in range(len(s_in))]
+        for i, a_i in enumerate(a_offsets):
+            if a_i < 0 or a_i not in utf8_set:
+                continue
+            exact_node[i] = b_to_node[a_i]
+            seen_n: set[int] = set()
+            for b, gid in step_backoffs[i]:
+                nd = b_to_node[b]
+                if nd not in seen_n:
+                    seen_n.add(nd)
+                    over_nodes[i].append((nd, gid))
+
+        return {
+            "s_in": s_in,
+            "s_tgt": s_tgt,
+            "tree_toks": tree_toks,
+            "tree_parents": tree_parents,
+            "tree_depths": tree_depths,
+            "exact_node": exact_node,
+            "over_nodes": over_nodes,
+        }
 
 
-class AlignedPackedDataset(IterableDataset):
-    """Streams shuffled documents from `train_buckets/*.txt`, aligns student & teacher
-    tokenizers on CPU workers, and packs into fixed `[seq_len]` blocks with exact doc boundaries."""
+def compute_tree_crossing_target_probs(
+    teacher_hidden: torch.Tensor,
+    teacher_lm_head: torch.nn.Module,
+    tree_toks: torch.Tensor,
+    tree_parents: torch.Tensor,
+    anc_allow: torch.Tensor,
+    exact_flat_nodes: torch.Tensor,
+    over_step_idx: torch.Tensor,
+    over_flat_nodes: torch.Tensor,
+    over_gids: torch.Tensor,
+    tables: dict[str, torch.Tensor],
+    v_s: int,
+    node_chunk: int = 512,
+) -> torch.Tensor:
+    """Compute exact Section 5.2(2)-(3) `[M_active_steps, V_S]` target distributions `P_T->S(. | h_i)`."""
+    device = teacher_hidden.device
+    bsz, l_t, d_t = teacher_hidden.shape
+    th_flat = teacher_hidden.reshape(bsz * l_t, d_t)
+    toks_flat = tree_toks.reshape(-1)
+
+    batch_off = (torch.arange(bsz, device=device) * l_t).unsqueeze(1)
+    parents_global = torch.where(tree_parents >= 0, tree_parents + batch_off, torch.full_like(tree_parents, -1)).reshape(-1)
+
+    # Identify all active tree nodes (roots, ancestors of active nodes, exact nodes, overshoot nodes)
+    valid_node_mask = anc_allow.diagonal(dim1=1, dim2=2) & (tree_toks >= 0)  # [B, L_T]
+    # Note: padded slots have `tree_parents == -2` (`tree_toks` padded, excluded via `tree_parents >= -1`)
+    real_node_mask = (tree_parents >= -1).reshape(-1)
+    active_nodes = torch.nonzero(real_node_mask, as_tuple=False).squeeze(-1)
+    n_act_nodes = int(active_nodes.numel())
+
+    valid_t = tables["valid_teacher"]
+    direct_sid = tables["direct_sid"]
+    is_direct = tables["is_direct"]
+    sp_u, sp_v, sp_w = tables["sp_u"], tables["sp_v"], tables["sp_w"]
+
+    # Step 1: Compute step edge log-probs `step_lp` for all non-root tree nodes, and projected
+    # exact-landing distributions `q_exact[m, :]` + overshoot `lse_ext` & `q_over` in node chunks!
+    global_to_act = torch.full((bsz * l_t,), -1, dtype=torch.long, device=device)
+    global_to_act[active_nodes] = torch.arange(n_act_nodes, device=device)
+
+    nonroot_mask = (tree_parents >= 0).reshape(-1)
+    nr_nodes = torch.nonzero(nonroot_mask, as_tuple=False).squeeze(-1)
+    nr_parents = parents_global[nr_nodes]
+    nr_toks = toks_flat[nr_nodes]
+
+    step_lp_all = torch.zeros((bsz * l_t,), dtype=torch.float32, device=device)
+    m_steps = int(exact_flat_nodes.numel())
+    q_land = torch.zeros((m_steps, v_s), dtype=torch.float32, device=device)
+
+    n_over = int(over_flat_nodes.numel())
+    over_lse = torch.zeros((n_over,), dtype=torch.float32, device=device)
+    q_over = torch.zeros((n_over, v_s), dtype=torch.float32, device=device)
+
+    g_u_off = tables["g_u_offsets"]
+    g_u_tids = tables["g_u_tids"]
+    g_p_off = tables["g_p_offsets"]
+    g_p_uloc = tables["g_p_ulocal"]
+    g_p_v = tables["g_p_v"]
+    g_p_w = tables["g_p_w"]
+
+    for start in range(0, n_act_nodes, node_chunk):
+        end = min(n_act_nodes, start + node_chunk)
+        c_nodes = active_nodes[start:end]
+        c_len = end - start
+
+        with torch.amp.autocast("cuda", dtype=torch.bfloat16):
+            z_raw = teacher_lm_head(th_flat[c_nodes])
+        z = z_raw.float().masked_fill(~valid_t.unsqueeze(0), float("-inf"))
+        del z_raw
+        log_p = F.log_softmax(z, dim=-1)
+
+        # a) Fill `step_lp` for non-root nodes whose parent is in `[start, end)`
+        p_act = global_to_act[nr_parents]
+        in_p = (p_act >= start) & (p_act < end)
+        if in_p.any():
+            sel_nr = nr_nodes[in_p]
+            loc_p = p_act[in_p] - start
+            step_lp_all[sel_nr] = log_p[loc_p, nr_toks[in_p]]
+
+        # b) Exact-landing distributions `sum_{u'} Pi_psi(v | u') P_T(u' | n_i^*)`
+        e_act = global_to_act[exact_flat_nodes]
+        in_e = (e_act >= start) & (e_act < end)
+        if in_e.any():
+            e_m_idx = torch.nonzero(in_e, as_tuple=False).squeeze(-1)
+            loc_e = e_act[e_m_idx] - start
+            p_e = log_p[loc_e].exp()
+            p_dir = torch.where(is_direct.unsqueeze(0), p_e, torch.zeros_like(p_e))
+            proj = torch.zeros((int(e_m_idx.numel()), v_s), dtype=torch.float32, device=device)
+            proj.scatter_add_(1, direct_sid.unsqueeze(0).expand(proj.size(0), -1), p_dir)
+            if sp_u.numel() > 0:
+                sp_mass = p_e[:, sp_u] * sp_w.unsqueeze(0)
+                proj.scatter_add_(1, sp_v.unsqueeze(0).expand(proj.size(0), -1), sp_mass)
+            q_land[e_m_idx] = proj
+
+        # c) Overshooting extensions `E(r_n)` (`logsumexp` + conditional `softmax` projection)
+        if n_over > 0:
+            o_act = global_to_act[over_flat_nodes]
+            in_o = (o_act >= start) & (o_act < end)
+            if in_o.any():
+                o_idx = torch.nonzero(in_o, as_tuple=False).squeeze(-1)
+                loc_o = o_act[o_idx] - start
+                gids = over_gids[o_idx]
+                k_o = int(o_idx.numel())
+
+                u_st = g_u_off[gids]
+                u_ln = g_u_off[gids + 1] - u_st
+                o_ids = torch.arange(k_o, device=device)
+                o_of_u = torch.repeat_interleave(o_ids, u_ln)
+                u_base = u_ln.cumsum(0) - u_ln
+                u_pos = u_st[o_of_u] + (torch.arange(int(u_ln.sum().item()), device=device) - u_base[o_of_u])
+                tids_u = g_u_tids[u_pos]
+
+                lp_u = log_p[loc_o[o_of_u], tids_u]
+                seg_max = torch.full((k_o,), float("-inf"), dtype=torch.float32, device=device)
+                seg_max.scatter_reduce_(0, o_of_u, lp_u, reduce="amax", include_self=True)
+                shifted = (lp_u - seg_max[o_of_u]).exp()
+                seg_sum = torch.zeros((k_o,), dtype=torch.float32, device=device)
+                seg_sum.index_add_(0, o_of_u, shifted)
+                over_lse[o_idx] = seg_max + seg_sum.clamp(min=1e-30).log()
+                p_u_cond = shifted / seg_sum[o_of_u].clamp(min=1e-30)
+
+                # Project `p_u_cond` via `g_p_*` onto `V_S`
+                p_st = g_p_off[gids]
+                p_ln = g_p_off[gids + 1] - p_st
+                o_of_p = torch.repeat_interleave(o_ids, p_ln)
+                p_base = p_ln.cumsum(0) - p_ln
+                p_pos = p_st[o_of_p] + (torch.arange(int(p_ln.sum().item()), device=device) - p_base[o_of_p])
+                u_global_in_batch = u_base[o_of_p] + g_p_uloc[p_pos]
+                mass_p = p_u_cond[u_global_in_batch] * g_p_w[p_pos]
+                v_p = g_p_v[p_pos]
+
+                flat_slot = o_of_p * v_s + v_p
+                proj_o = torch.zeros((k_o * v_s,), dtype=torch.float32, device=device)
+                proj_o.index_add_(0, flat_slot, mass_p)
+                q_over[o_idx] = proj_o.view(k_o, v_s)
+
+        del z, log_p
+
+    # Step 2: Vectorized root-to-node cumulative log-likelihood `ell(n)` via `[B, L_T, L_T] @ [B, L_T, 1]`
+    step_lp_b = step_lp_all.view(bsz, l_t)
+    nonroot_b = (tree_parents >= 0).unsqueeze(1)  # [B, 1, L_T]
+    anc_nonroot = (anc_allow & nonroot_b).float()
+    ell_flat = torch.bmm(anc_nonroot, step_lp_b.unsqueeze(-1)).squeeze(-1).reshape(-1)
+
+    # Step 3: Full log-evidence convex combination `alpha_i = softmax(tilde_ell_i)` (`Section 5.2(2)`)
+    ell_land = ell_flat[exact_flat_nodes]  # [M_steps]
+    if n_over == 0:
+        return q_land
+
+    tilde_over = ell_flat[over_flat_nodes] + over_lse  # [N_over]
+    max_ev = ell_land.clone()
+    max_ev.scatter_reduce_(0, over_step_idx, tilde_over, reduce="amax", include_self=True)
+
+    w_land = (ell_land - max_ev).exp()
+    w_over = (tilde_over - max_ev[over_step_idx]).exp()
+    den = w_land.clone()
+    den.index_add_(0, over_step_idx, w_over)
+
+    alpha_land = (w_land / den).unsqueeze(-1)
+    alpha_over = (w_over / den[over_step_idx]).unsqueeze(-1)
+
+    p_target = alpha_land * q_land
+    p_target.index_add_(0, over_step_idx, alpha_over * q_over)
+    return p_target
+
+
+def collate_tree_batch(items: list[dict[str, np.ndarray]]) -> dict[str, torch.Tensor]:
+    """Collate fixed-shape packed arrays and ragged `over_pairs [N_ov_i, 3]` without truncation."""
+    fixed_keys = ("s_x", "s_y", "t_toks", "t_parents", "t_depths", "t_anc", "exact_n")
+    out = {k: torch.from_numpy(np.stack([it[k] for it in items], axis=0)) for k in fixed_keys}
+    ov_chunks: list[np.ndarray] = []
+    for b_idx, it in enumerate(items):
+        ov = it["over_pairs"]
+        if ov.shape[0] > 0:
+            b_col = np.full((ov.shape[0], 1), b_idx, dtype=np.int64)
+            ov_chunks.append(np.concatenate([b_col, ov], axis=1))
+    if ov_chunks:
+        out["over_quads"] = torch.from_numpy(np.concatenate(ov_chunks, axis=0))
+    else:
+        out["over_quads"] = torch.empty((0, 4), dtype=torch.long)
+    return out
+
+
+class TreeAlignedPackedDataset(IterableDataset):
+    """Streams corpus documents, aligns per-segment Teacher Prefix Tries, and Best-Fit packs `[L_S]` / `[L_T]`."""
 
     def __init__(
         self,
@@ -313,488 +687,243 @@ class AlignedPackedDataset(IterableDataset):
         teacher_name: str,
         tok_model_path: Path,
         teacher_vocab_size: int,
-        teacher_bytes: list[bytes],
-        student_bytes: list[bytes],
-        prefix_to_gid: dict[bytes, int],
+        corpus_char_counts: dict[str, int],
         seq_len: int = 256,
-        seed: int = 42,
+        tree_len: int = 384,
+        max_open_bins: int = 32,
+        seed: int = 1337,
     ) -> None:
         super().__init__()
         self.bucket_paths = list(bucket_paths)
         self.teacher_name = teacher_name
         self.tok_model_path = str(tok_model_path)
         self.teacher_vocab_size = teacher_vocab_size
-        self.teacher_bytes = teacher_bytes
-        self.student_bytes = student_bytes
-        self.prefix_to_gid = prefix_to_gid
+        self.corpus_char_counts = corpus_char_counts
         self.seq_len = seq_len
+        self.tree_len = tree_len
+        self.max_open_bins = max_open_bins
         self.seed = seed
 
-    def _align_local(
-        self,
-        text: str,
-        sp: spm.SentencePieceProcessor,
-        teacher_tok,
-        s_bos: int,
-        s_eos: int,
-        t_bos: int,
-        t_eos: int,
-    ) -> tuple[list[int], list[int], list[int], list[int], list[int]] | None:
-        raw_bytes = text.encode("utf-8")
-        if not raw_bytes:
-            return None
-        s_body = sp.encode(text, out_type=int)
-        if not s_body:
-            return None
-        s_starts: list[int] = []
-        s_cur = 0
-        for sid in s_body:
-            s_starts.append(s_cur)
-            s_cur += len(self.student_bytes[sid])
-        if s_cur != len(raw_bytes):
-            return None
-
-        t_body = teacher_tok.encode(text, add_special_tokens=False)
-        if not t_body:
-            return None
-        t_starts: list[int] = []
-        t_ends: list[int] = []
-        cur = 0
-        for tid in t_body:
-            if tid >= self.teacher_vocab_size:
-                return None
-            t_starts.append(cur)
-            cur += len(self.teacher_bytes[tid])
-            t_ends.append(cur)
-        if cur != len(raw_bytes):
-            return None
-
-        s_ids = [s_bos] + s_body + [s_eos]
-        t_ids = [t_bos] + t_body + [t_eos]
-        ns_pred = len(s_ids) - 1
-        case_a_t = [-1] * ns_pred
-        case_b_t = [-1] * ns_pred
-        case_b_g = [0] * ns_pred
-
-        j = 0
-        n_t = len(t_body)
-        n_s = len(s_body)
-        for i, pos in enumerate(s_starts):
-            while j < n_t and t_ends[j] <= pos:
-                j += 1
-            if j >= n_t:
-                break
-            if pos == t_starts[j]:
-                case_a_t[i] = j
-            elif t_starts[j] < pos < t_ends[j]:
-                gid = self.prefix_to_gid.get(raw_bytes[t_starts[j] : pos], 0)
-                if gid > 0:
-                    case_b_t[i] = j
-                    case_b_g[i] = gid
-        case_a_t[n_s] = n_t
-        return s_ids, t_ids, case_a_t, case_b_t, case_b_g
-
-    def _split_long_doc(self, text: str, max_chars: int = 240) -> list[str]:
-        if len(text) <= max_chars:
-            return [text]
-        chunks: list[str] = []
-        start = 0
-        n = len(text)
-        while start < n:
-            end = min(n, start + max_chars)
-            if end < n:
-                best = -1
-                for sep in ("\n", "。", "？", "！", "?", "!", "，", ","):
-                    idx = text.rfind(sep, start + max_chars // 2, end)
-                    if idx > best:
-                        best = idx + 1
-                if best > start:
-                    end = best
-            seg = text[start:end].strip()
-            if len(seg) >= 4:
-                chunks.append(seg)
-            start = end
-        return chunks
-
     def __iter__(self) -> Iterator[dict[str, np.ndarray]]:
-        worker_info = torch.utils.data.get_worker_info()
-        wid = worker_info.id if worker_info is not None else 0
-        n_workers = worker_info.num_workers if worker_info is not None else 1
+        wi = torch.utils.data.get_worker_info()
+        wid = wi.id if wi is not None else 0
+        nw = wi.num_workers if wi is not None else 1
 
-        # Fresh local tokenizer handles per worker (immune to Rust tokenizers fork deadlock)
         sp = spm.SentencePieceProcessor(model_file=self.tok_model_path)
-        teacher_tok = AutoTokenizer.from_pretrained(self.teacher_name, use_fast=True, local_files_only=True)
-        s_bos, s_eos, s_pad = sp.bos_id(), sp.eos_id(), sp.pad_id()
-        t_bos = t_eos = teacher_tok.eos_token_id
-        t_pad = teacher_tok.pad_token_id if teacher_tok.pad_token_id is not None else t_eos
+        try:
+            teacher_tok = AutoTokenizer.from_pretrained(self.teacher_name, use_fast=True, local_files_only=True)
+        except OSError:
+            teacher_tok = AutoTokenizer.from_pretrained(self.teacher_name, use_fast=True)
+        aligner = TreeCrossingAligner(
+            teacher_tok, sp, self.teacher_vocab_size, corpus_char_counts=self.corpus_char_counts
+        )
 
-        rng = random.Random(self.seed + wid * 9973)
-        my_buckets = self.bucket_paths[wid::n_workers]
-        if not my_buckets:
-            my_buckets = self.bucket_paths
+        rng = random.Random(self.seed + wid * 7919)
+        my_buckets = self.bucket_paths[wid::nw] or self.bucket_paths
+        L_S, L_T = self.seq_len, self.tree_len
 
-        L = self.seq_len
+        def emit_pack(segs: list[dict]) -> dict[str, np.ndarray]:
+            s_x = np.full(L_S, aligner.s_pad, dtype=np.int64)
+            s_y = np.full(L_S, -100, dtype=np.int64)
+            t_toks = np.full(L_T, aligner.t_pad, dtype=np.int64)
+            t_parents = np.full(L_T, -2, dtype=np.int64)  # -2 = PAD, -1 = Tree Root!
+            t_depths = np.zeros(L_T, dtype=np.int64)
+            t_anc = np.eye(L_T, dtype=np.bool_)
+            exact_n = np.full(L_S, -1, dtype=np.int64)
+            over_pairs: list[tuple[int, int, int]] = []  # (s_pos, t_pos, gid)
 
-        s_in_buf: list[int] = []
-        s_tgt_buf: list[int] = []
-        s_tgt2_buf: list[int] = []
-        s_doc_buf: list[int] = []
-        t_in_buf: list[int] = []
-        t_doc_buf: list[int] = []
-        ca_buf: list[int] = []
-        cb_t_buf: list[int] = []
-        cb_g_buf: list[int] = []
-        doc_counter = 0
+            s_off = t_off = 0
+            for seg in segs:
+                ns = len(seg["s_in"])
+                nt = len(seg["tree_toks"])
+                s_x[s_off : s_off + ns] = seg["s_in"]
+                s_y[s_off : s_off + ns] = seg["s_tgt"]
 
-        def emit_pack() -> dict[str, np.ndarray]:
-            nonlocal s_in_buf, s_tgt_buf, s_tgt2_buf, s_doc_buf, t_in_buf, t_doc_buf, ca_buf, cb_t_buf, cb_g_buf, doc_counter
-            s_in = np.full(L, s_pad, dtype=np.int64)
-            s_tgt = np.full(L, -100, dtype=np.int64)
-            s_tgt2 = np.full(L, -100, dtype=np.int64)
-            s_doc = np.zeros(L, dtype=np.int64)
-            t_in = np.full(L, t_pad, dtype=np.int64)
-            t_doc = np.zeros(L, dtype=np.int64)
-            ca = np.full(L, -1, dtype=np.int64)
-            cb_t = np.full(L, -1, dtype=np.int64)
-            cb_g = np.zeros(L, dtype=np.int64)
+                t_toks[t_off : t_off + nt] = seg["tree_toks"]
+                t_depths[t_off : t_off + nt] = seg["tree_depths"]
+                for k_loc, p_loc in enumerate(seg["tree_parents"]):
+                    q = t_off + k_loc
+                    if p_loc < 0:
+                        t_parents[q] = -1
+                    else:
+                        pg = t_off + p_loc
+                        t_parents[q] = pg
+                        t_anc[q, t_off : q] = t_anc[pg, t_off : q]
+                    t_anc[q, q] = True
 
-            ns = len(s_in_buf)
-            nt = len(t_in_buf)
-            s_in[:ns] = s_in_buf
-            s_tgt[:ns] = s_tgt_buf
-            s_tgt2[:ns] = s_tgt2_buf
-            s_doc[:ns] = s_doc_buf
-            t_in[:nt] = t_in_buf
-            t_doc[:nt] = t_doc_buf
-            ca[:ns] = ca_buf
-            cb_t[:ns] = cb_t_buf
-            cb_g[:ns] = cb_g_buf
+                for i_loc, en in enumerate(seg["exact_node"]):
+                    if en >= 0:
+                        s_pos = s_off + i_loc
+                        exact_n[s_pos] = t_off + en
+                        for on_loc, gid in seg["over_nodes"][i_loc]:
+                            over_pairs.append((s_pos, t_off + on_loc, gid))
 
-            s_in_buf, s_tgt_buf, s_tgt2_buf, s_doc_buf = [], [], [], []
-            t_in_buf, t_doc_buf, ca_buf, cb_t_buf, cb_g_buf = [], [], [], [], []
-            doc_counter = 0
+                s_off += ns
+                t_off += nt
+
+            assert s_off <= L_S and t_off <= L_T
+            if over_pairs:
+                over_arr = np.asarray(over_pairs, dtype=np.int64)
+            else:
+                over_arr = np.empty((0, 3), dtype=np.int64)
+
             return {
-                "s_in": s_in,
-                "s_tgt": s_tgt,
-                "s_tgt2": s_tgt2,
-                "s_doc": s_doc,
-                "t_in": t_in,
-                "t_doc": t_doc,
-                "case_a_t": ca,
-                "case_b_t": cb_t,
-                "case_b_g": cb_g,
+                "s_x": s_x,
+                "s_y": s_y,
+                "t_toks": t_toks,
+                "t_parents": t_parents,
+                "t_depths": t_depths,
+                "t_anc": t_anc,
+                "exact_n": exact_n,
+                "over_pairs": over_arr,
             }
+
+        # Open bins `[used_s, used_t, seg_list]` for Best-Fit multi-bin packing (>95% token utilization)
+        open_bins: list[list] = []
 
         while True:
             order = list(my_buckets)
             rng.shuffle(order)
             for bp in order:
                 with open(bp, "r", encoding="utf-8") as f:
-                    docs = [d for d in f.read().split(RS) if d]
-                rng.shuffle(docs)
-                for doc in docs:
-                    for seg in self._split_long_doc(doc, max_chars=L - 16):
-                        aligned = self._align_local(seg, sp, teacher_tok, s_bos, s_eos, t_bos, t_eos)
-                        if aligned is None:
+                    recs = [r for r in f.read().split(RS) if r]
+                rng.shuffle(recs)
+                for rec in recs:
+                    if US in rec:
+                        fl, txt = rec.split(US, 1)
+                        has_eos = fl == "1"
+                    else:
+                        txt, has_eos = rec, True
+                    for c_txt, c_eos in split_text_clauses(txt, has_eos, max_chars=L_S - 24):
+                        al = aligner.align_tree_segment(
+                            c_txt, c_eos, max_student_len=L_S, max_tree_nodes=L_T
+                        )
+                        if al is None:
                             continue
-                        s_ids, t_ids, ca_local, cb_t_local, cb_g_local = aligned
-                        ns_pred = len(s_ids) - 1
-                        nt_pred = len(t_ids) - 1
-                        if ns_pred > L or nt_pred > L or ns_pred < 2:
-                            continue
+                        ns, nt = len(al["s_in"]), len(al["tree_toks"])
 
-                        if len(s_in_buf) + ns_pred > L or len(t_in_buf) + nt_pred > L:
-                            if len(s_in_buf) > 0:
-                                yield emit_pack()
+                        best_idx = -1
+                        best_rem_s = L_S + 1
+                        for b_idx, (us, ut, _) in enumerate(open_bins):
+                            if us + ns <= L_S and ut + nt <= L_T:
+                                rem_s = L_S - (us + ns)
+                                if rem_s < best_rem_s:
+                                    best_rem_s = rem_s
+                                    best_idx = b_idx
 
-                        doc_counter += 1
-                        t_offset = len(t_in_buf)
-                        s_in_buf.extend(s_ids[:-1])
-                        s_tgt_buf.extend(s_ids[1:])
-                        s_tgt2_buf.extend(s_ids[2:] + [-100])
-                        s_doc_buf.extend([doc_counter] * ns_pred)
-                        t_in_buf.extend(t_ids[:-1])
-                        t_doc_buf.extend([doc_counter] * nt_pred)
-                        ca_buf.extend([q + t_offset if q >= 0 else -1 for q in ca_local])
-                        cb_t_buf.extend([q + t_offset if q >= 0 else -1 for q in cb_t_local])
-                        cb_g_buf.extend(cb_g_local)
-
-
-def segmented_log_softmax(vals: torch.Tensor, seg_ids: torch.Tensor, num_segs: int) -> torch.Tensor:
-    """Exact numerically stable ragged log_softmax over variable-length segments `0..num_segs-1`."""
-    seg_max = torch.full((num_segs,), -1e9, dtype=vals.dtype, device=vals.device)
-    seg_max.scatter_reduce_(0, seg_ids, vals, reduce="amax", include_self=True)
-    shifted = vals - seg_max[seg_ids]
-    seg_sum = torch.zeros((num_segs,), dtype=vals.dtype, device=vals.device)
-    seg_sum.index_add_(0, seg_ids, shifted.exp())
-    return shifted - seg_sum[seg_ids].clamp(min=1e-12).log()
-
-
-def compute_exact_kd_losses(
-    teacher_hidden: torch.Tensor,
-    teacher_lm_head: torch.nn.Module,
-    student_logits: torch.Tensor,
-    case_a_t: torch.Tensor,
-    case_b_t: torch.Tensor,
-    case_b_g: torch.Tensor,
-    tables: dict[str, torch.Tensor],
-    kd_temp: float,
-    chunk_size: int = 512,
-) -> tuple[torch.Tensor, torch.Tensor, int, int]:
-    """Compute exact Case A (full-vocab prefix marginalization) & Case B (intra-token conditional) KD.
-
-    Processes teacher `lm_head` + FP32 softmax in sequence chunks so peak extra VRAM stays < 500 MB
-    even for 151,936-vocab `Qwen3-8B-Base` / `14B-Base`.
-    """
-    device = student_logits.device
-    bsz, l_s, v_s = student_logits.shape
-    _, l_t, d_t = teacher_hidden.shape
-
-    s_flat = student_logits.reshape(bsz * l_s, v_s)
-    th_flat = teacher_hidden.reshape(bsz * l_t, d_t)
-
-    # Convert per-sample teacher positions to flat [B * L_T] indices
-    batch_t_offsets = (torch.arange(bsz, device=device) * l_t).unsqueeze(1)  # [B, 1]
-    ca_flat = torch.where(case_a_t >= 0, case_a_t + batch_t_offsets, torch.full_like(case_a_t, -1)).reshape(-1)
-    cb_flat = torch.where(case_b_t >= 0, case_b_t + batch_t_offsets, torch.full_like(case_b_t, -1)).reshape(-1)
-    cbg_flat = case_b_g.reshape(-1)
-
-    first_sid = tables["first_student_id"]  # [V_T]
-    grp_offsets = tables["grp_offsets"]
-    grp_tids = tables["grp_tids"]
-    grp_local_idx = tables["grp_local_idx"]
-    grp_u_offsets = tables["grp_u_offsets"]
-    grp_u_sids = tables["grp_u_sids"]
-
-    # Find ONLY teacher flat positions actually referenced by Case A or Case B (skips padded teacher slots!)
-    ref_a = ca_flat[ca_flat >= 0]
-    ref_b = cb_flat[(cb_flat >= 0) & (cbg_flat > 0)]
-    if ref_a.numel() == 0 and ref_b.numel() == 0:
-        z = student_logits.new_zeros(())
-        return z, z, 0, 0
-
-    all_refs = torch.unique(torch.cat([ref_a, ref_b]))  # sorted unique active teacher flat indices [N_active]
-    n_active_t = int(all_refs.numel())
-
-    # Map original teacher flat index -> compact index in [0, n_active_t)
-    t_to_compact = torch.full((bsz * l_t,), -1, dtype=torch.long, device=device)
-    t_to_compact[all_refs] = torch.arange(n_active_t, device=device)
-
-    ca_mask_all = ca_flat >= 0
-    ca_s_idx_all = torch.nonzero(ca_mask_all, as_tuple=False).squeeze(-1)
-    ca_t_comp_all = t_to_compact[ca_flat[ca_s_idx_all]]
-
-    cb_mask_all = (cb_flat >= 0) & (cbg_flat > 0)
-    cb_s_idx_all = torch.nonzero(cb_mask_all, as_tuple=False).squeeze(-1)
-    cb_t_comp_all = t_to_compact[cb_flat[cb_s_idx_all]]
-    cb_gid_all = cbg_flat[cb_s_idx_all]
-
-    total_kl_a = student_logits.new_zeros((), dtype=torch.float32)
-    count_a = 0
-    total_kl_b = student_logits.new_zeros((), dtype=torch.float32)
-    count_b = 0
-    temp_sq = kd_temp * kd_temp
-
-    for start in range(0, n_active_t, chunk_size):
-        end = min(n_active_t, start + chunk_size)
-        c_len = end - start
-        t_sel = all_refs[start:end]
-
-        with torch.no_grad():
-            with torch.amp.autocast("cuda", dtype=torch.bfloat16):
-                z_t = teacher_lm_head(th_flat[t_sel])  # [c_len, V_T]
-            # Exact T=1 probabilities FIRST (zero BPE fan-out distortion!)
-            p_t = F.softmax(z_t.float(), dim=-1)
-            del z_t
-
-        # --- Case A: Exact full-vocab prefix marginalization ---
-        in_a = (ca_t_comp_all >= start) & (ca_t_comp_all < end)
-        if in_a.any():
-            a_s_idx = ca_s_idx_all[in_a]
-            a_local_t = ca_t_comp_all[in_a] - start
-            with torch.no_grad():
-                p_first = torch.zeros((c_len, v_s), dtype=torch.float32, device=device)
-                p_first.scatter_add_(1, first_sid.unsqueeze(0).expand(c_len, -1), p_t)
-                p_target_a = p_first[a_local_t]  # [Ma, V_S], exact sum == 1.0
-                if kd_temp != 1.0:
-                    pos_m = p_target_a > 1e-12
-                    log_q = torch.where(pos_m, p_target_a.clamp(min=1e-12).log() / kd_temp, torch.full_like(p_target_a, -1e9))
-                    q_a = F.softmax(log_q, dim=-1)
-                else:
-                    q_a = p_target_a
-                q_log_q = torch.where(q_a > 1e-12, q_a * q_a.clamp(min=1e-12).log(), torch.zeros_like(q_a)).sum(dim=-1)
-
-            log_p_s = F.log_softmax(s_flat[a_s_idx].float() / kd_temp, dim=-1)
-            kl_a = (q_log_q - (q_a * log_p_s).sum(dim=-1)).clamp(min=0.0)
-            total_kl_a = total_kl_a + kl_a.sum() * temp_sq
-            count_a += int(a_s_idx.numel())
-
-        # --- Case B: Exact Bayesian intra-token conditional KD over C(pref) ---
-        in_b = (cb_t_comp_all >= start) & (cb_t_comp_all < end)
-        if in_b.any():
-            b_s_idx = cb_s_idx_all[in_b]
-            b_local_t = cb_t_comp_all[in_b] - start
-            b_gid = cb_gid_all[in_b]
-            m_b = int(b_s_idx.numel())
-
-            with torch.no_grad():
-                e_starts = grp_offsets[b_gid]
-                e_lens = grp_offsets[b_gid + 1] - e_starts
-                u_starts = grp_u_offsets[b_gid]
-                u_lens = grp_u_offsets[b_gid + 1] - u_starts
-                tot_e = int(e_lens.sum().item())
-                tot_u = int(u_lens.sum().item())
-
-                m_ids = torch.arange(m_b, device=device)
-                m_of_e = torch.repeat_interleave(m_ids, e_lens)
-                e_base = e_lens.cumsum(0) - e_lens
-                e_in_m = torch.arange(tot_e, device=device) - e_base[m_of_e]
-                edge_id = e_starts[m_of_e] + e_in_m
-
-                p_edge = p_t[b_local_t[m_of_e], grp_tids[edge_id]]
-
-                u_base = u_lens.cumsum(0) - u_lens
-                slot_of_e = u_base[m_of_e] + grp_local_idx[edge_id]
-                q_raw = torch.zeros(tot_u, dtype=torch.float32, device=device)
-                q_raw.index_add_(0, slot_of_e, p_edge)
-
-                m_of_u = torch.repeat_interleave(m_ids, u_lens)
-                mass_ext = torch.zeros(m_b, dtype=torch.float32, device=device)
-                mass_ext.index_add_(0, m_of_u, q_raw)
-
-                valid_m = mass_ext >= 1e-3
-                q_exact = q_raw / mass_ext[m_of_u].clamp(min=1e-12)
-                if kd_temp != 1.0:
-                    pos_m = q_exact > 1e-12
-                    log_qb = torch.where(pos_m, q_exact.clamp(min=1e-12).log() / kd_temp, torch.full_like(q_exact, -1e9))
-                    q_b = segmented_log_softmax(log_qb, m_of_u, m_b).exp()
-                else:
-                    q_b = q_exact
-                qb_log_qb_elem = torch.where(q_b > 1e-12, q_b * q_b.clamp(min=1e-12).log(), torch.zeros_like(q_b))
-                qb_log_qb = torch.zeros(m_b, dtype=torch.float32, device=device)
-                qb_log_qb.index_add_(0, m_of_u, qb_log_qb_elem)
-
-                u_in_m = torch.arange(tot_u, device=device) - u_base[m_of_u]
-                s_tok = grp_u_sids[u_starts[m_of_u] + u_in_m]
-
-            if valid_m.any():
-                z_s_b = s_flat[b_s_idx[m_of_u], s_tok].float() / kd_temp
-                log_p_s_b = segmented_log_softmax(z_s_b, m_of_u, m_b)
-                ce_b = torch.zeros(m_b, dtype=torch.float32, device=device)
-                ce_b.index_add_(0, m_of_u, -(q_b * log_p_s_b))
-                kl_b = (qb_log_qb + ce_b).clamp(min=0.0)
-                total_kl_b = total_kl_b + kl_b[valid_m].sum() * temp_sq
-                count_b += int(valid_m.sum().item())
-
-        del p_t
-
-    loss_a = total_kl_a / max(1, count_a) if count_a > 0 else student_logits.new_zeros(())
-    loss_b = total_kl_b / max(1, count_b) if count_b > 0 else student_logits.new_zeros(())
-    return loss_a, loss_b, count_a, count_b
+                        if best_idx >= 0:
+                            b_entry = open_bins[best_idx]
+                            b_entry[0] += ns
+                            b_entry[1] += nt
+                            b_entry[2].append(al)
+                            if (L_S - b_entry[0] < 6) or (L_T - b_entry[1] < 10):
+                                open_bins.pop(best_idx)
+                                yield emit_pack(b_entry[2])
+                        else:
+                            if len(open_bins) >= self.max_open_bins:
+                                fullest_idx = max(
+                                    range(len(open_bins)),
+                                    key=lambda idx: (open_bins[idx][0] / L_S, open_bins[idx][1] / L_T),
+                                )
+                                full_bin = open_bins.pop(fullest_idx)
+                                yield emit_pack(full_bin[2])
+                            open_bins.append([ns, nt, [al]])
 
 
 @torch.no_grad()
 def run_self_test(
-    aligner: CrossTokenizerAligner,
+    aligner: TreeCrossingAligner,
     teacher: torch.nn.Module,
     tables: dict[str, torch.Tensor],
     sp: spm.SentencePieceProcessor,
     device: torch.device,
 ) -> None:
-    """Mathematically verify cross-tokenizer alignment, probability conservation, and Case A/B semantics."""
-    print("=== RUNNING CROSS-TOKENIZER KD SELF-TEST ===", flush=True)
-    print(f"Teacher vocab={aligner.teacher_vocab_size}, Student vocab={aligner.student_vocab_size}, Case-B groups={aligner.num_case_b_groups}")
+    print("=== RUNNING STAGE 2 4D TREE-MASKED CROSSING-COVER SELF-TEST ===", flush=True)
+    v_s = aligner.student_vocab_size
 
-    probes = [
-        "我已经完成了这个任务",
-        "遇到同音字导致短期内优先级反复翻转",
-        "我用Rust开了一个新线程，这个bug怎么解决？",
-        "这个方案让人非常反感，有办法改进吗",
-    ]
-    first_sid = tables["first_student_id"]
-    for text in probes:
-        aligned = aligner.align_document(text)
-        assert aligned is not None, f"Failed to align: {text}"
-        s_ids, t_ids, ca, cb_t, cb_g = aligned
-        n_a = sum(1 for x in ca if x >= 0)
-        n_b = sum(1 for x in cb_g if x > 0)
-        # Verify Case A target consistency on pure Chinese/body tokens
-        t_x = torch.tensor([t_ids[:-1]], dtype=torch.long, device=device)
+    def eval_segment(text: str, has_eos: bool = True) -> tuple[dict, torch.Tensor]:
+        seg = aligner.align_tree_segment(text, has_eos=has_eos, max_student_len=256, max_tree_nodes=512)
+        assert seg is not None, f"Failed to align segment: {text!r}"
+        nt = len(seg["tree_toks"])
+        t_toks = torch.tensor([seg["tree_toks"]], dtype=torch.long, device=device)
+        t_par = torch.tensor([seg["tree_parents"]], dtype=torch.long, device=device)
+        t_dep = torch.tensor([seg["tree_depths"]], dtype=torch.long, device=device)
+        anc = np.eye(nt, dtype=np.bool_)
+        for q, p in enumerate(seg["tree_parents"]):
+            if p >= 0:
+                anc[q, :q] = anc[p, :q]
+            anc[q, q] = True
+        anc_t = torch.from_numpy(anc).unsqueeze(0).to(device)
+        mask4d = build_tree_mask_from_ancestors(anc_t, dtype=torch.bfloat16)
         with torch.amp.autocast("cuda", dtype=torch.bfloat16):
-            h_t = teacher.model(input_ids=t_x).last_hidden_state
-            z_t = teacher.lm_head(h_t)[0]
-        p_t = F.softmax(z_t.float(), dim=-1)
-        p_first = torch.zeros((p_t.size(0), aligner.student_vocab_size), dtype=torch.float32, device=device)
-        p_first.scatter_add_(1, first_sid.unsqueeze(0).expand(p_t.size(0), -1), p_t)
-        sums = p_first.sum(dim=-1)
-        max_sum_err = (sums - 1.0).abs().max().item()
-        assert max_sum_err < 1e-4, f"Probability conservation violated! err={max_sum_err}"
-        print(f"  [OK] {text!r}: s_len={len(s_ids)-1}, t_len={len(t_ids)-1}, CaseA={n_a}, CaseB={n_b}, sum_err={max_sum_err:.2e}")
+            th = teacher.model(input_ids=t_toks, attention_mask=mask4d, position_ids=t_dep).last_hidden_state
 
-    # Verify concrete Case A + Case B disambiguation on "我已经完成了这个任务"
-    text = "我已经完成了这个任务"
-    s_ids, t_ids, ca, cb_t, cb_g = aligner.align_document(text)
-    t_x = torch.tensor([t_ids[:-1]], dtype=torch.long, device=device)
-    with torch.amp.autocast("cuda", dtype=torch.bfloat16):
-        z_t = teacher.lm_head(teacher.model(input_ids=t_x).last_hidden_state)[0]
-    p_t = F.softmax(z_t.float(), dim=-1)
-    p_first = torch.zeros((p_t.size(0), aligner.student_vocab_size), dtype=torch.float32, device=device)
-    p_first.scatter_add_(1, first_sid.unsqueeze(0).expand(p_t.size(0), -1), p_t)
-
-    # Check the last 2 chars ("任" and "务")
-    id_ren = sp.encode("任", out_type=int)[0]
-    id_wu = sp.encode("务", out_type=int)[0]
-    id_wu2 = sp.encode("物", out_type=int)[0]
-    # Position predicting "任" is index -3 in s_ids[:-1] (s_ids = [BOS, 我, 已, 经, 完, 成, 了, 这, 个, 任, 务, EOS])
-    pos_ren = len(s_ids) - 4  # predicts "任"
-    pos_wu = len(s_ids) - 3   # predicts "务"
-    assert s_ids[pos_ren + 1] == id_ren and s_ids[pos_wu + 1] == id_wu
-    if ca[pos_ren] >= 0:
-        p_ren = float(p_first[ca[pos_ren], id_ren].item())
-        print(f"  [Case A check] After '我已经完成了这个', exact marginalized P('任') = {p_ren:.4f}")
-    if cb_g[pos_wu] > 0:
-        gid = cb_g[pos_wu]
-        q_pos = cb_t[pos_wu]
-        e0, e1 = int(aligner.grp_offsets_np[gid]), int(aligner.grp_offsets_np[gid + 1])
-        u0, u1 = int(aligner.grp_u_offsets_np[gid]), int(aligner.grp_u_offsets_np[gid + 1])
-        uniq_s = aligner.grp_u_sids_np[u0:u1]
-        probs_b = np.zeros(len(uniq_s), dtype=np.float64)
-        for e in range(e0, e1):
-            tid = int(aligner.grp_tids_np[e])
-            lidx = int(aligner.grp_local_idx_np[e])
-            probs_b[lidx] += float(p_t[q_pos, tid].item())
-        mass = probs_b.sum()
-        cond = probs_b / max(1e-12, mass)
-        p_wu = cond[list(uniq_s).index(id_wu)] if id_wu in uniq_s else 0.0
-        p_wu2 = cond[list(uniq_s).index(id_wu2)] if id_wu2 in uniq_s else 0.0
-        print(
-            f"  [Case B check] Inside BPE '任务' after '任' (mass={mass:.4f}, |C|={len(uniq_s)}): "
-            f"P('务'|'任')={p_wu:.4f} vs P('物'|'任')={p_wu2:.4f}"
+        act_steps = [i for i, en in enumerate(seg["exact_node"]) if en >= 0]
+        ex_nodes = torch.tensor([seg["exact_node"][i] for i in act_steps], dtype=torch.long, device=device)
+        ov_s, ov_n, ov_g = [], [], []
+        for m_idx, i in enumerate(act_steps):
+            for on, gid in seg["over_nodes"][i]:
+                ov_s.append(m_idx)
+                ov_n.append(on)
+                ov_g.append(gid)
+        p_tgt = compute_tree_crossing_target_probs(
+            teacher_hidden=th,
+            teacher_lm_head=teacher.lm_head,
+            tree_toks=t_toks,
+            tree_parents=t_par,
+            anc_allow=anc_t,
+            exact_flat_nodes=ex_nodes,
+            over_step_idx=torch.tensor(ov_s, dtype=torch.long, device=device),
+            over_flat_nodes=torch.tensor(ov_n, dtype=torch.long, device=device),
+            over_gids=torch.tensor(ov_g, dtype=torch.long, device=device),
+            tables=tables,
+            v_s=v_s,
         )
-        assert p_wu > p_wu2, f"Expected P('务'|'任') > P('物'|'任'), got {p_wu} vs {p_wu2}"
+        assert not torch.isnan(p_tgt).any().item(), f"NaN in P_T->S on {text!r}"
+        err = (p_tgt.sum(dim=-1) - 1.0).abs().max().item()
+        assert err < 2e-4, f"Probability conservation violated on {text!r}: err={err}"
+        return seg, p_tgt
 
-    # Verify packed teacher doc-boundary isolation when t_bos == t_pad (as in Qwen3!)
-    _, t1a, _, _, _ = aligner.align_document("今天天气真不错")
-    _, t1b, _, _, _ = aligner.align_document("绝对完全彻底不同的随机测试文本")
-    t1b_trim = t1b[: len(t1a) - 1]
-    _, t2, _, _, _ = aligner.align_document("我已经完成了这个任务")
-    doc_ids = [1] * (len(t1a) - 1) + [2] * (len(t2) - 1) + [0, 0]
-    tx_pa = torch.tensor([t1a[:-1] + t2[:-1] + [aligner.t_pad, aligner.t_pad]], dtype=torch.long, device=device)
-    tx_pb = torch.tensor([t1b_trim + t2[:-1] + [aligner.t_pad, aligner.t_pad]], dtype=torch.long, device=device)
-    td_pack = torch.tensor([doc_ids], dtype=torch.long, device=device)
-    tx_alone = torch.tensor([t2[:-1]], dtype=torch.long, device=device)
-    with torch.amp.autocast("cuda", dtype=torch.bfloat16):
-        tm, tp = build_mask_and_pos_from_doc_id(td_pack, dtype=torch.bfloat16)
-        off = len(t1a) - 1
-        ha = teacher.model(input_ids=tx_pa, attention_mask=tm, position_ids=tp).last_hidden_state[0, off : off + len(t2) - 1]
-        hb = teacher.model(input_ids=tx_pb, attention_mask=tm, position_ids=tp).last_hidden_state[0, off : off + len(t2) - 1]
-        hal = teacher.model(input_ids=tx_alone).last_hidden_state[0]
-        leak_diff = (ha - hb).abs().max().item()
-        cos_sim = F.cosine_similarity(teacher.lm_head(ha).float(), teacher.lm_head(hal).float(), dim=-1).min().item()
-    print(f"  [Packed Teacher Doc-Boundary check] cross_doc_leak={leak_diff:.2e} (must be 0), logits_cos_vs_alone={cos_sim:.6f}")
-    assert leak_diff == 0.0, f"Cross-doc attention leaked! diff={leak_diff}"
-    assert cos_sim > 0.999, f"Packed teacher diverged from standalone! cos={cos_sim}"
-    print("=== SELF-TEST PASSED 100% ===", flush=True)
+    # 1. Verify BPE-collapse recovery on `[我们] -> 的` and 2-step `[打电] -> 话`
+    _, p_wm = eval_segment("在日常工作中，我们是同事")
+    sid_de = sp.encode("的", out_type=int)[0]
+    # Prefix "在日常工作中，我们" is step index 9 (`<bos>` + 9 chars)
+    p_de = float(p_wm[9, sid_de].item())
+    assert p_de > 0.02, f"Expected healed P('的'|'...我们') > 0.02, got {p_de}"
+
+    _, p_dd = eval_segment("他正在房间里打电扇")
+    sid_hua = sp.encode("话", out_type=int)[0]
+    p_hua = float(p_dd[8, sid_hua].item())
+    assert p_hua > 0.70, f"Expected 2-step healed P('话'|'...打电') > 0.70, got {p_hua}"
+
+    # 2. Verify partial-UTF-8 `'〇'` recovery on `"公元二〇二五年"` (no leak into `<0xE3>`)
+    _, p_ling = eval_segment("公元二〇二五年")
+    sid_ling = sp.encode("〇", out_type=int)[0]
+    val_ling = float(p_ling[3, sid_ling].item())
+    assert val_ling > 1e-4, f"Expected non-zero healed P('〇'|'公元二') > 1e-4, got {val_ling}"
+
+    # 3. Verify AddedToken exclusion (`151657..151668` never pollute `<th` overshoots),
+    #    NFC byte-mismatch guard (`"豈有此理"` U+F900 rejected), and adversarial code/Emoji safety
+    if aligner.teacher_vocab_size == 151936:
+        assert int(aligner.valid_teacher_np.sum()) == 151644
+        assert int(aligner.g_u_tids_np.max()) < 151643, "AddedToken leaked into overshoot extension table!"
+    assert aligner.align_tree_segment("\uf900有此理", has_eos=True) is None, (
+        "Expected un-normalized NFC byte-swapping CJK compat char U+F900 to be rejected by byte check!"
+    )
+    for adv in [
+        "<table><tr><th>标题</th></tr></table>",
+        "组织峰会”)，则被赋予了重要意义",
+        "def fib(n):\n    if n <= 1:\n        returnq~W`e!R@t#Y$",
+        "InvalidOperationException multiprocessing implementation 🚀😂",
+    ]:
+        seg, p_adv = eval_segment(adv)
+        print(f"  [OK] {adv[:36]!r}... | tree_nodes={len(seg['tree_toks'])}, sum_err={(p_adv.sum(-1)-1).abs().max().item():.2e}")
+
+    print(
+        f"  [Healed Checks OK] P('的'|'...我们')={p_de:.4f}, "
+        f"P('话'|'...打电')={p_hua:.4f}, P('〇'|'公元二')={val_ling:.5f}"
+    )
+    print("=== STAGE 2 SELF-TEST PASSED 100% ===", flush=True)
 
 
 def sync_dir_copy(src: Path, dst: Path | None) -> None:
@@ -809,41 +938,38 @@ def sync_dir_copy(src: Path, dst: Path | None) -> None:
 def main() -> None:
     ap = argparse.ArgumentParser()
     ap.add_argument("--teacher", type=str, default="Qwen/Qwen3-8B-Base")
-    ap.add_argument("--data-dir", type=Path, default=BASE_DIR / "data_v2")
-    ap.add_argument("--tok-model", type=Path, default=BASE_DIR / "out" / "tokenizer_12k" / "tokenizer.model")
+    ap.add_argument("--data-dir", type=Path, default=BASE_DIR / "data_v3")
+    ap.add_argument("--tok-model", type=Path, default=BASE_DIR / "out" / "tokenizer_10k_char" / "tokenizer.model")
     ap.add_argument("--dict-8105", type=Path, default=DEFAULT_DICT_8105)
-    ap.add_argument("--init-from", type=Path, default=None, help="Stage 1 pretrained HF checkpoint (recommended)")
-    ap.add_argument("--out-dir", type=Path, default=BASE_DIR / "out" / "mei-qwen3-10m-kd")
-    ap.add_argument("--sync-dir", type=Path, default=None, help="Optional persistent mirror dir (e.g. Google Drive)")
+    ap.add_argument("--init-from", type=Path, default=None)
+    ap.add_argument("--out-dir", type=Path, default=BASE_DIR / "out" / "mei-15m-kd")
+    ap.add_argument("--sync-dir", type=Path, default=None)
 
-    # Student architecture (only used when --init-from is omitted)
-    ap.add_argument("--n-layers", type=int, default=8)
+    ap.add_argument("--n-layers", type=int, default=12)
     ap.add_argument("--hidden-size", type=int, default=256)
-    ap.add_argument("--intermediate-size", type=int, default=768)
+    ap.add_argument("--intermediate-size", type=int, default=1024)
     ap.add_argument("--num-heads", type=int, default=4)
     ap.add_argument("--num-kv-heads", type=int, default=2)
 
     ap.add_argument("--seq-len", type=int, default=256)
+    ap.add_argument("--tree-len", type=int, default=384)
     ap.add_argument("--batch-size", type=int, default=16)
     ap.add_argument("--grad-accum", type=int, default=8)
-    ap.add_argument("--total-tokens", type=int, default=400_000_000)
+    ap.add_argument("--total-tokens", type=int, default=160_000_000)
     ap.add_argument("--teacher-chunk-size", type=int, default=512)
     ap.add_argument("--num-workers", type=int, default=4)
 
-    ap.add_argument("--max-lr", type=float, default=6.0e-4)
-    ap.add_argument("--min-lr", type=float, default=5.0e-5)
+    ap.add_argument("--max-lr", type=float, default=3.0e-4)
+    ap.add_argument("--min-lr", type=float, default=2.0e-5)
     ap.add_argument("--warmup-ratio", type=float, default=0.04)
     ap.add_argument("--weight-decay", type=float, default=0.05)
 
-    # Loss weights
-    ap.add_argument("--ce-weight", type=float, default=0.25)
-    ap.add_argument("--kd-a-weight", type=float, default=0.75)
-    ap.add_argument("--kd-b-weight", type=float, default=0.25)
-    ap.add_argument("--homo-weight", type=float, default=0.20)
-    ap.add_argument("--mtp-weight", type=float, default=0.10)
-    ap.add_argument("--kd-temp", type=float, default=1.0)
+    ap.add_argument("--kd-weight", type=float, default=1.0)
+    ap.add_argument("--syl-kl-weight", type=float, default=0.20)
+    ap.add_argument("--ce-weight", type=float, default=0.05)
 
     ap.add_argument("--eval-interval", type=int, default=250)
+    ap.add_argument("--max-eval-blocks", type=int, default=0, help="0 = full val_blocks.bin coverage")
     ap.add_argument("--log-interval", type=int, default=25)
     ap.add_argument("--self-test", action="store_true", default=False)
     ap.add_argument("--bench-steps", type=int, default=0)
@@ -858,30 +984,29 @@ def main() -> None:
     device = torch.device("cuda")
     sp = spm.SentencePieceProcessor(model_file=str(args.tok_model))
     vocab_size = sp.vocab_size()
-    bos_id, eos_id, pad_id = sp.bos_id(), sp.eos_id(), sp.pad_id()
+    bos_id, pad_id = sp.bos_id(), sp.pad_id()
 
-    print(f"Loading teacher tokenizer & model: {args.teacher} (BF16) ...", flush=True)
-    t_load = time.time()
+    counts_path = args.data_dir / "char_counts.json"
+    char_counts: dict[str, int] = (
+        json.loads(counts_path.read_text(encoding="utf-8")) if counts_path.exists() else {}
+    )
+
+    print(f"Loading teacher: {args.teacher} (BF16) ...", flush=True)
     teacher_tok = AutoTokenizer.from_pretrained(args.teacher, use_fast=True)
     teacher = load_qwen3_clean(
-        AutoModelForCausalLM,
-        args.teacher,
-        dtype=torch.bfloat16,
-        attn_implementation="sdpa",
+        AutoModelForCausalLM, args.teacher, dtype=torch.bfloat16, attn_implementation="sdpa"
     ).to(device)
     teacher.eval()
     teacher.config.use_cache = False
     for p in teacher.parameters():
         p.requires_grad_(False)
     teacher_vocab_size = int(teacher.lm_head.weight.shape[0])
-    print(f"Teacher loaded in {time.time()-t_load:.1f}s | vocab={teacher_vocab_size}", flush=True)
 
-    t_align = time.time()
-    aligner = CrossTokenizerAligner(teacher_tok, sp, teacher_vocab_size=teacher_vocab_size)
+    aligner = TreeCrossingAligner(teacher_tok, sp, teacher_vocab_size, corpus_char_counts=char_counts)
     tables = aligner.to_device(device)
     print(
-        f"CrossTokenizerAligner built in {time.time()-t_align:.1f}s | "
-        f"Case-B groups={aligner.num_case_b_groups:,} (edges={len(aligner.grp_tids_np):,})",
+        f"TreeCrossingAligner ready | V_T={teacher_vocab_size} (valid={int(aligner.valid_teacher_np.sum())}), "
+        f"V_S={vocab_size}, ext_groups={aligner.num_ext_groups:,}",
         flush=True,
     )
 
@@ -891,12 +1016,10 @@ def main() -> None:
             return
 
     if args.init_from is not None:
-        print(f"Initializing student from Stage 1 checkpoint: {args.init_from}", flush=True)
         student = load_qwen3_clean(
             Qwen3ForCausalLM, args.init_from, dtype=torch.float32, attn_implementation="sdpa"
-        )
+        ).to(device)
         student.config.use_cache = False
-        student = student.to(device)
     else:
         student = build_qwen3_student(
             vocab_size=vocab_size,
@@ -907,31 +1030,20 @@ def main() -> None:
             num_key_value_heads=args.num_kv_heads,
         ).to(device)
 
-    n_params = sum(p.numel() for p in student.parameters())
-    homo_helper = HomophoneLossHelper(sp, dict_8105=args.dict_8105, device=device) if args.homo_weight > 0.0 else None
-    mtp_head = MTPHead(student.config.hidden_size).to(device) if args.mtp_weight > 0.0 else None
+    syl_helper = SyllableBucketLoss(sp, dict_8105=args.dict_8105, device=device)
+    val_path = args.data_dir / "val_blocks.bin"
+    n_val_blocks = val_path.stat().st_size // (2 * args.seq_len)
+    val_blocks = np.memmap(val_path, dtype=np.uint16, mode="r", shape=(n_val_blocks, args.seq_len))
 
-    val_arr = np.memmap(args.data_dir / "val.bin", dtype=np.uint16, mode="r")
     buckets = sorted((args.data_dir / "train_buckets").glob("bucket_*.txt"))
-    assert buckets, f"No train_buckets found in {args.data_dir}"
+    assert buckets, f"No train_buckets in {args.data_dir}"
 
     tokens_per_step = args.batch_size * args.grad_accum * args.seq_len
     total_steps = args.bench_steps if args.bench_steps > 0 else max(1, args.total_tokens // tokens_per_step)
     warmup_steps = max(20, int(total_steps * args.warmup_ratio)) if total_steps > 40 else max(1, total_steps // 4)
 
-    print(
-        f"Stage 2 KD: student={n_params/1e6:.2f}M | tok/step={tokens_per_step:,} | "
-        f"steps={total_steps:,} ({total_steps*tokens_per_step/1e6:.1f}M tok) | "
-        f"weights=(ce={args.ce_weight}, kd_a={args.kd_a_weight}, kd_b={args.kd_b_weight}, "
-        f"homo={args.homo_weight}, mtp={args.mtp_weight}, T={args.kd_temp})",
-        flush=True,
-    )
-
-    all_params = list(student.named_parameters())
-    if mtp_head is not None:
-        all_params += [(f"mtp.{n}", p) for n, p in mtp_head.named_parameters()]
-    decay_params = [p for _, p in all_params if p.requires_grad and p.ndim >= 2]
-    nodecay_params = [p for _, p in all_params if p.requires_grad and p.ndim < 2]
+    decay_params = [p for p in student.parameters() if p.requires_grad and p.ndim >= 2]
+    nodecay_params = [p for p in student.parameters() if p.requires_grad and p.ndim < 2]
     optimizer = torch.optim.AdamW(
         [
             {"params": decay_params, "weight_decay": args.weight_decay},
@@ -943,21 +1055,21 @@ def main() -> None:
         fused=True,
     )
 
-    ds = AlignedPackedDataset(
+    ds = TreeAlignedPackedDataset(
         bucket_paths=buckets,
         teacher_name=args.teacher,
         tok_model_path=args.tok_model,
-        teacher_vocab_size=aligner.teacher_vocab_size,
-        teacher_bytes=aligner.teacher_bytes,
-        student_bytes=aligner.student_bytes,
-        prefix_to_gid=aligner.prefix_to_gid,
+        teacher_vocab_size=teacher_vocab_size,
+        corpus_char_counts=char_counts,
         seq_len=args.seq_len,
+        tree_len=args.tree_len,
         seed=1337,
     )
     loader = DataLoader(
         ds,
         batch_size=args.batch_size,
         num_workers=args.num_workers,
+        collate_fn=collate_tree_batch,
         pin_memory=True,
         prefetch_factor=4 if args.num_workers > 0 else None,
         multiprocessing_context="spawn" if args.num_workers > 0 else None,
@@ -973,9 +1085,18 @@ def main() -> None:
         prog = min(1.0, (step - warmup_steps) / max(1, total_steps - warmup_steps))
         return args.min_lr + 0.5 * (args.max_lr - args.min_lr) * (1.0 + math.cos(math.pi * prog))
 
-    # Baseline eval before step 1 so we see exact delta from Stage 1!
+    best_val_loss = float("inf")
     if args.bench_steps == 0:
-        val0 = evaluate_val_loss(student, val_arr, args.seq_len, 64, 100, device, bos_id=bos_id, eos_id=eos_id)
+        val0 = evaluate_val_loss(
+            student,
+            val_blocks,
+            batch_size=64,
+            max_eval_blocks=args.max_eval_blocks,
+            device=device,
+            bos_id=bos_id,
+            pad_id=pad_id,
+        )
+        best_val_loss = val0
         p0 = run_ime_probe(student, sp, device)
         print(
             f"  [EVAL step=0 (init)] val_loss={val0:.4f} (ppl={math.exp(min(20.0,val0)):.2f}) | "
@@ -983,17 +1104,12 @@ def main() -> None:
             f"Eval4={p0['eval4_ok']}/{p0['eval4_tot']} Short={p0['short_ok']}/{p0['short_tot']}",
             flush=True,
         )
-    best_val_loss = float("inf")
 
     t_start = time.time()
     t_log = time.time()
-    acc = {"tot": 0.0, "ce": 0.0, "kda": 0.0, "kdb": 0.0, "homo": 0.0, "mtp": 0.0}
+    acc = {"kd": 0.0, "syl": 0.0, "ce": 0.0}
     log_steps = 0
-    tot_ca = tot_cb = 0
-
     student.train()
-    if mtp_head is not None:
-        mtp_head.train()
 
     for step in range(1, total_steps + 1):
         lr = get_lr(step - 1)
@@ -1001,76 +1117,100 @@ def main() -> None:
             pg["lr"] = lr
 
         optimizer.zero_grad(set_to_none=True)
-        st = {"tot": 0.0, "ce": 0.0, "kda": 0.0, "kdb": 0.0, "homo": 0.0, "mtp": 0.0}
+        st = {"kd": 0.0, "syl": 0.0, "ce": 0.0}
 
         for _ in range(args.grad_accum):
             batch = next(data_iter)
-            s_in = batch["s_in"].to(device, non_blocking=True)
-            s_tgt = batch["s_tgt"].to(device, non_blocking=True)
-            s_tgt2 = batch["s_tgt2"].to(device, non_blocking=True)
-            s_doc = batch["s_doc"].to(device, non_blocking=True)
-            t_in = batch["t_in"].to(device, non_blocking=True)
-            t_doc = batch["t_doc"].to(device, non_blocking=True)
-            ca_t = batch["case_a_t"].to(device, non_blocking=True)
-            cb_t = batch["case_b_t"].to(device, non_blocking=True)
-            cb_g = batch["case_b_g"].to(device, non_blocking=True)
+            s_x = batch["s_x"].to(device, non_blocking=True)
+            s_y = batch["s_y"].to(device, non_blocking=True)
+            t_toks = batch["t_toks"].to(device, non_blocking=True)
+            t_par = batch["t_parents"].to(device, non_blocking=True)
+            t_dep = batch["t_depths"].to(device, non_blocking=True)
+            t_anc = batch["t_anc"].to(device, non_blocking=True)
+            exact_n = batch["exact_n"].to(device, non_blocking=True)
+            over_quads = batch["over_quads"].to(device, non_blocking=True)
 
-            # 1. Frozen frontier teacher forward (exact explicit doc-boundary causal mask)
+            bsz, l_s = s_x.shape
+            l_t = t_toks.size(1)
+
             with torch.no_grad(), torch.amp.autocast("cuda", dtype=torch.bfloat16):
-                t_mask, t_pos = build_mask_and_pos_from_doc_id(t_doc, dtype=torch.bfloat16)
-                t_hidden = teacher.model(input_ids=t_in, attention_mask=t_mask, position_ids=t_pos).last_hidden_state
+                t_mask4d = build_tree_mask_from_ancestors(t_anc, dtype=torch.bfloat16)
+                t_hidden = teacher.model(
+                    input_ids=t_toks, attention_mask=t_mask4d, position_ids=t_dep
+                ).last_hidden_state
 
-            # 2. Student forward (exact explicit doc-boundary causal mask)
-            with torch.amp.autocast("cuda", dtype=torch.bfloat16):
-                s_mask, s_pos = build_mask_and_pos_from_doc_id(s_doc, dtype=torch.bfloat16)
-                s_hidden = student.model(input_ids=s_in, attention_mask=s_mask, position_ids=s_pos).last_hidden_state
-                s_logits = student.lm_head(s_hidden)
+            # Flatten active KD positions & build compact step indices (zero silent truncation)
+            t_off = (torch.arange(bsz, device=device) * l_t).unsqueeze(1)
+            ex_global = torch.where(exact_n >= 0, exact_n + t_off, torch.full_like(exact_n, -1)).reshape(-1)
+            kd_mask = ex_global >= 0
+            kd_s_pos = torch.nonzero(kd_mask, as_tuple=False).squeeze(-1)
+            s_to_m = torch.full((bsz * l_s,), -1, dtype=torch.long, device=device)
+            s_to_m[kd_s_pos] = torch.arange(kd_s_pos.numel(), device=device)
 
-                ce_loss = F.cross_entropy(s_logits.view(-1, vocab_size), s_tgt.view(-1), ignore_index=-100)
-                kda_loss, kdb_loss, na, nb = compute_exact_kd_losses(
+            if over_quads.size(0) > 0:
+                b_idx_ov = over_quads[:, 0]
+                ov_s_global = over_quads[:, 1] + b_idx_ov * l_s
+                ov_m = s_to_m[ov_s_global]
+                assert bool((ov_m >= 0).all().item()), "Overshoot edge points to inactive student step!"
+                ov_t_global = over_quads[:, 2] + b_idx_ov * l_t
+                ov_gid = over_quads[:, 3]
+            else:
+                ov_m = kd_s_pos.new_empty((0,))
+                ov_t_global = kd_s_pos.new_empty((0,))
+                ov_gid = kd_s_pos.new_empty((0,))
+
+            with torch.no_grad():
+                p_target = compute_tree_crossing_target_probs(
                     teacher_hidden=t_hidden,
                     teacher_lm_head=teacher.lm_head,
-                    student_logits=s_logits,
-                    case_a_t=ca_t,
-                    case_b_t=cb_t,
-                    case_b_g=cb_g,
+                    tree_toks=t_toks,
+                    tree_parents=t_par,
+                    anc_allow=t_anc,
+                    exact_flat_nodes=ex_global[kd_s_pos],
+                    over_step_idx=ov_m,
+                    over_flat_nodes=ov_t_global,
+                    over_gids=ov_gid,
                     tables=tables,
-                    kd_temp=args.kd_temp,
-                    chunk_size=args.teacher_chunk_size,
+                    v_s=vocab_size,
+                    node_chunk=args.teacher_chunk_size,
                 )
-                tot_ca += na
-                tot_cb += nb
+                p_log_p = torch.where(
+                    p_target > 1e-12, p_target * p_target.clamp(min=1e-12).log(), torch.zeros_like(p_target)
+                ).sum(dim=-1)
 
-                loss = args.ce_weight * ce_loss + args.kd_a_weight * kda_loss + args.kd_b_weight * kdb_loss
+            with torch.amp.autocast("cuda", dtype=torch.bfloat16):
+                s_mask4d, s_pos, _, _, _ = derive_block_mask_pos_targets(
+                    s_x, bos_id=bos_id, pad_id=pad_id, dtype=torch.bfloat16
+                )
+                s_hidden = student.model(
+                    input_ids=s_x, attention_mask=s_mask4d, position_ids=s_pos
+                ).last_hidden_state
+                s_logits = student.lm_head(s_hidden)
+                s_flat = s_logits.view(-1, vocab_size)
 
-                if homo_helper is not None:
-                    h_loss = homo_helper.loss(s_logits.view(-1, vocab_size), s_tgt.view(-1))
-                    loss = loss + args.homo_weight * h_loss
+                ce_loss = F.cross_entropy(s_flat, s_y.view(-1), ignore_index=-100)
+                s_kd_logits = s_flat[kd_s_pos]
+                log_p_s = F.log_softmax(s_kd_logits.float(), dim=-1)
+                kd_loss = (p_log_p - (p_target * log_p_s).sum(dim=-1)).clamp(min=0.0).mean()
+
+                if args.syl_kl_weight > 0.0:
+                    syl_loss = syl_helper.soft_kl_loss(s_kd_logits, p_target)
                 else:
-                    h_loss = ce_loss.new_zeros(())
+                    syl_loss = kd_loss.new_zeros(())
 
-                if mtp_head is not None:
-                    mtp_valid = s_tgt2 >= 0
-                    m_loss = mtp_head.loss(s_hidden, student.lm_head.weight, s_tgt2.clamp(min=0), mtp_valid)
-                    loss = loss + args.mtp_weight * m_loss
-                else:
-                    m_loss = ce_loss.new_zeros(())
-
+                loss = (
+                    args.kd_weight * kd_loss
+                    + args.syl_kl_weight * syl_loss
+                    + args.ce_weight * ce_loss
+                )
                 scaled = loss / args.grad_accum
 
             scaled.backward()
-            st["tot"] += float(loss.item()) / args.grad_accum
+            st["kd"] += float(kd_loss.item()) / args.grad_accum
+            st["syl"] += float(syl_loss.item()) / args.grad_accum
             st["ce"] += float(ce_loss.item()) / args.grad_accum
-            st["kda"] += float(kda_loss.item()) / args.grad_accum
-            st["kdb"] += float(kdb_loss.item()) / args.grad_accum
-            st["homo"] += float(h_loss.item()) / args.grad_accum
-            st["mtp"] += float(m_loss.item()) / args.grad_accum
 
-        grad_norm = float(
-            torch.nn.utils.clip_grad_norm_(
-                [p for _, p in all_params if p.requires_grad], 1.0
-            ).item()
-        )
+        grad_norm = float(torch.nn.utils.clip_grad_norm_(student.parameters(), 1.0).item())
         optimizer.step()
 
         for k in acc:
@@ -1084,8 +1224,7 @@ def main() -> None:
             vram_peak = torch.cuda.max_memory_allocated() / (1024 * 1024)
             print(
                 f"KD_BENCH_DONE steps={total_steps} elapsed={elapsed:.2f}s tok/s={tok_s:,.0f} "
-                f"peak_vram={vram_peak:.0f}MB ce={st['ce']:.4f} kdA={st['kda']:.4f} "
-                f"kdB={st['kdb']:.4f} homo={st['homo']:.4f} ca={tot_ca} cb={tot_cb}"
+                f"peak_vram={vram_peak:.0f}MB kd={st['kd']:.4f} syl={st['syl']:.4f} ce={st['ce']:.4f}"
             )
             return
 
@@ -1097,21 +1236,18 @@ def main() -> None:
             seen_m = (step * tokens_per_step) / 1e6
             eta_min = ((total_steps - step) * tokens_per_step / max(1.0, tok_s)) / 60.0
             print(
-                f"step {step:5d}/{total_steps} | tok={seen_m:5.1f}M | ce={acc['ce']/log_steps:.4f} "
-                f"kdA={acc['kda']/log_steps:.4f} kdB={acc['kdb']/log_steps:.4f} "
-                f"homo={acc['homo']/log_steps:.4f} | gnorm={grad_norm:.2f} | "
-                f"lr={lr:.2e} | {tok_s/1e3:5.1f}k tok/s | ETA {eta_min:5.1f}m",
+                f"step {step:5d}/{total_steps} | tok={seen_m:5.1f}M | kd={acc['kd']/log_steps:.4f} "
+                f"syl={acc['syl']/log_steps:.4f} ce={acc['ce']/log_steps:.4f} | "
+                f"gnorm={grad_norm:.2f} | lr={lr:.2e} | {tok_s/1e3:5.1f}k tok/s | ETA {eta_min:5.1f}m",
                 flush=True,
             )
             with open(log_file, "a", encoding="utf-8") as lf:
                 lf.write(json.dumps({
                     "step": step,
                     "tokens": step * tokens_per_step,
+                    "kd": round(acc["kd"] / log_steps, 5),
+                    "syl_kl": round(acc["syl"] / log_steps, 5),
                     "ce": round(acc["ce"] / log_steps, 5),
-                    "kd_a": round(acc["kda"] / log_steps, 5),
-                    "kd_b": round(acc["kdb"] / log_steps, 5),
-                    "homo": round(acc["homo"] / log_steps, 5),
-                    "mtp": round(acc["mtp"] / log_steps, 5),
                     "grad_norm": round(grad_norm, 4),
                     "lr": lr,
                     "tok_per_sec": round(tok_s, 1),
@@ -1124,16 +1260,20 @@ def main() -> None:
 
         if args.bench_steps == 0 and (step % args.eval_interval == 0 or step == total_steps):
             val_loss = evaluate_val_loss(
-                student, val_arr, args.seq_len, 64, 100, device, bos_id=bos_id, eos_id=eos_id
+                student,
+                val_blocks,
+                batch_size=64,
+                max_eval_blocks=args.max_eval_blocks,
+                device=device,
+                bos_id=bos_id,
+                pad_id=pad_id,
             )
             ppl = math.exp(min(20.0, val_loss))
             probe = run_ime_probe(student, sp, device)
             print(
                 f"  [EVAL step={step}] val_loss={val_loss:.4f} (ppl={ppl:.2f}) | "
-                f"IME: SC={probe['sc_ok']}/{probe['sc_tot']} "
-                f"Homo={probe['homo_ok']}/{probe['homo_tot']} "
-                f"Eval4={probe['eval4_ok']}/{probe['eval4_tot']} "
-                f"Short={probe['short_ok']}/{probe['short_tot']}",
+                f"IME: SC={probe['sc_ok']}/{probe['sc_tot']} Homo={probe['homo_ok']}/{probe['homo_tot']} "
+                f"Eval4={probe['eval4_ok']}/{probe['eval4_tot']} Short={probe['short_ok']}/{probe['short_tot']}",
                 flush=True,
             )
             with open(log_file, "a", encoding="utf-8") as lf:
@@ -1154,10 +1294,9 @@ def main() -> None:
             save_hf_checkpoint(student, args.out_dir / "latest_hf", args.tok_model)
             t_log = time.time()
 
-    total_time = time.time() - t_start
     print(
-        f"STAGE2 KD COMPLETE in {total_time/60:.1f} min | best_val_loss={best_val_loss:.4f} "
-        f"(ppl={math.exp(best_val_loss):.2f}) | CaseA_updates={tot_ca:,} CaseB_updates={tot_cb:,}",
+        f"STAGE2 KD COMPLETE in {(time.time()-t_start)/60:.1f} min | best_val_loss={best_val_loss:.4f} "
+        f"(ppl={math.exp(best_val_loss):.2f})",
         flush=True,
     )
 

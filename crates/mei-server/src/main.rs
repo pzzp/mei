@@ -1,6 +1,8 @@
 #![cfg_attr(all(windows, not(debug_assertions)), windows_subsystem = "windows")]
 
 #[cfg(any(windows, test))]
+use mei_core::decoder::LmBackend;
+#[cfg(any(windows, test))]
 use mei_core::loader::{load_engine, EngineFiles};
 #[cfg(any(windows, test))]
 use std::path::{Path, PathBuf};
@@ -12,6 +14,8 @@ struct Args {
     wal: Option<PathBuf>,
     ext_dicts: Vec<PathBuf>,
     page_size: Option<usize>,
+    lm_backend: Option<LmBackend>,
+    neural_model: Option<PathBuf>,
     show_help: bool,
 }
 
@@ -27,6 +31,8 @@ impl Args {
             wal: None,
             ext_dicts: Vec::new(),
             page_size: None,
+            lm_backend: None,
+            neural_model: None,
             show_help: false,
         };
         let mut it = iter.into_iter().map(Into::into);
@@ -57,6 +63,15 @@ impl Args {
                         return Err("--page-size must be >= 1".into());
                     }
                     args.page_size = Some(n);
+                }
+                "--lm" => {
+                    let raw = take_val(inline_val, &mut it)?;
+                    let lm = LmBackend::parse(&raw)
+                        .ok_or_else(|| format!("invalid --lm value: {raw} (expected ngram or neural)"))?;
+                    args.lm_backend = Some(lm);
+                }
+                "--neural-model" => {
+                    args.neural_model = Some(PathBuf::from(take_val(inline_val, &mut it)?));
                 }
                 _ => return Err(format!("unknown argument: {arg}")),
             }
@@ -132,6 +147,33 @@ fn discover_auto_ext_dicts(app_data: Option<&Path>) -> Vec<PathBuf> {
     paths
 }
 
+#[cfg(any(windows, test))]
+fn resolve_neural_model_override(
+    cli_path: Option<&Path>,
+    cfg_path: Option<&Path>,
+    data_dir: &Path,
+    app_data: Option<&Path>,
+) -> Option<PathBuf> {
+    if let Some(p) = cli_path {
+        return Some(p.to_path_buf());
+    }
+    if let Some(p) = cfg_path {
+        return Some(p.to_path_buf());
+    }
+    // `load_engine` auto-discovers `data_dir/zh_neural.gguf` when `None` is passed;
+    // fall back to `%APPDATA%\Mei\models\zh_neural.gguf` when the user placed a personal GGUF there.
+    if data_dir.join("zh_neural.gguf").is_file() {
+        return None;
+    }
+    if let Some(ad) = app_data {
+        let user_gguf = ad.join("Mei").join("models").join("zh_neural.gguf");
+        if user_gguf.is_file() {
+            return Some(user_gguf);
+        }
+    }
+    None
+}
+
 #[cfg(windows)]
 fn run_windows() -> Result<(), Box<dyn std::error::Error>> {
     use mei_server::config::ServerConfig;
@@ -143,7 +185,7 @@ fn run_windows() -> Result<(), Box<dyn std::error::Error>> {
     let args = Args::parse(std::env::args().skip(1))?;
     if args.show_help {
         println!(
-            "Usage: mei-server [--data-dir <dir>] [--wal <path>] [--ext <path>]... [--page-size <n>]"
+            "Usage: mei-server [--data-dir <dir>] [--wal <path>] [--ext <path>]... [--page-size <n>] [--lm <ngram|neural>] [--neural-model <path>]"
         );
         return Ok(());
     }
@@ -172,12 +214,23 @@ fn run_windows() -> Result<(), Box<dyn std::error::Error>> {
     if let Some(ps) = args.page_size {
         config.page_size = ps.clamp(mei_ipc::MIN_CANDIDATES_PER_PAGE, mei_ipc::MAX_CANDIDATES_PER_PAGE);
     }
+    if let Some(lm) = args.lm_backend {
+        config.lm_backend = lm;
+    }
+
+    let neural_override = resolve_neural_model_override(
+        args.neural_model.as_deref(),
+        config.neural_model.as_deref(),
+        &data_dir,
+        app_data.as_deref(),
+    );
 
     let ext_dicts: Vec<PathBuf> = auto_exts.into_iter().chain(args.ext_dicts).collect();
     let (engine, skipped) = load_engine(&EngineFiles {
         data_dir: &data_dir,
         wal: Some(&wal_path),
         ext_dicts: &ext_dicts,
+        neural_model: neural_override.as_deref(),
     })?;
     for s in &skipped {
         eprintln!("mei-server: skipping {}: {}", s.path.display(), s.error);
@@ -294,6 +347,8 @@ mod tests {
         assert_eq!(empty.wal, None);
         assert!(empty.ext_dicts.is_empty());
         assert_eq!(empty.page_size, None);
+        assert_eq!(empty.lm_backend, None);
+        assert_eq!(empty.neural_model, None);
         assert!(!empty.show_help);
 
         let parsed = Args::parse([
@@ -305,6 +360,9 @@ mod tests {
             "--ext=/tmp/b.meidict",
             "--page-size",
             "5",
+            "--lm=neural",
+            "--neural-model",
+            "/tmp/mei-15m.gguf",
         ])
         .unwrap();
         assert_eq!(parsed.data_dir, Some(PathBuf::from("/tmp/compiled")));
@@ -314,8 +372,11 @@ mod tests {
             vec![PathBuf::from("/tmp/a.meidict"), PathBuf::from("/tmp/b.meidict")]
         );
         assert_eq!(parsed.page_size, Some(5));
+        assert_eq!(parsed.lm_backend, Some(LmBackend::Neural));
+        assert_eq!(parsed.neural_model, Some(PathBuf::from("/tmp/mei-15m.gguf")));
 
         assert!(Args::parse(["--page-size", "0"]).is_err());
+        assert!(Args::parse(["--lm", "bogus"]).is_err());
         assert!(Args::parse(["--unknown"]).is_err());
     }
 
@@ -372,6 +433,20 @@ mod tests {
             vec![ext_dir.join("a.MEIDICT"), ext_dir.join("z.meidict")]
         );
 
+        let user_models = app_data.join("Mei").join("models");
+        std::fs::create_dir_all(&user_models).unwrap();
+        let user_gguf = user_models.join("zh_neural.gguf");
+        std::fs::write(&user_gguf, b"gguf").unwrap();
+        assert_eq!(
+            resolve_neural_model_override(None, None, &pd_compiled, Some(&app_data)),
+            Some(user_gguf)
+        );
+        std::fs::write(pd_compiled.join("zh_neural.gguf"), b"gguf").unwrap();
+        assert_eq!(
+            resolve_neural_model_override(None, None, &pd_compiled, Some(&app_data)),
+            None
+        );
+
         let _ = std::fs::remove_dir_all(&base);
     }
 
@@ -420,6 +495,7 @@ mod tests {
             data_dir: &compiled,
             wal: Some(&wal),
             ext_dicts: &[ext_path.clone(), ext_path.clone()],
+            neural_model: None,
         })
         .unwrap();
         assert!(skipped.is_empty());

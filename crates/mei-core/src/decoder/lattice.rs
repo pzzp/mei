@@ -1,7 +1,9 @@
 //! Unified Chinese-English word lattice construction, deduplication, and pruning.
 
 use super::search::eval_unigram_components;
-use super::{DecoderConfig, DedupMap, Lexicon, SmallSyls, WordEdge, USER_OOV_PRIOR_LN};
+use super::{
+    DecoderConfig, DedupMap, Lexicon, LmBackend, SmallSyls, WordEdge, USER_OOV_PRIOR_LN,
+};
 use crate::dag::{EdgeKind, SyllableDag};
 use crate::dict::ZhDict;
 use crate::format::{en_char_to_bit, hash_word};
@@ -148,6 +150,7 @@ impl<'a, 'd> LatticeBuilder<'a, 'd> {
 fn finalize_edges(
     edges: &mut [WordEdge<'_>],
     lm: Option<&StaticLm>,
+    sys_zh: &ZhDict,
     memory: &UserMemory,
     mem_cache: &MemoryEvalCache,
     cfg: &DecoderConfig,
@@ -156,7 +159,8 @@ fn finalize_edges(
         if let Some(lm) = lm {
             e.lm_id = lm.word_id_by_hash(e.text_hash);
         }
-        let (uni_lm_score, uni_static_ln, uni_reading_adj) = eval_unigram_components(e, lm);
+        let (uni_lm_score, uni_static_ln, uni_reading_adj) =
+            eval_unigram_components(e, lm, sys_zh);
         e.uni_lm_score = uni_lm_score;
         e.uni_static_ln = uni_static_ln;
         e.uni_reading_adj = uni_reading_adj;
@@ -190,8 +194,13 @@ pub(super) fn build_word_lattice<'a>(
     collect_zh_edges(input.as_bytes(), dag, lex, memory, cfg, syl_stack, &mut lattice);
     collect_en_edges(input, lex, memory, cfg, &mut lattice);
 
-    finalize_edges(&mut lattice.edges, lex.lm, memory, mem_cache, cfg);
-    prune_lattice_edges(lattice.edges, len, prune_order, prune_keep)
+    finalize_edges(&mut lattice.edges, lex.lm, lex.sys_zh, memory, mem_cache, cfg);
+    let tail_cap = if cfg.lm_backend == LmBackend::Neural && lex.neural_lm.is_some() {
+        16
+    } else {
+        6
+    };
+    prune_lattice_edges(lattice.edges, len, tail_cap, prune_order, prune_keep)
 }
 
 /// Collects Chinese `WordEdge`s from `sys_zh`, `ext_zhs`, jianpin shortcuts, and `UserMemory`.
@@ -368,8 +377,8 @@ fn collect_en_edges<'a>(
                         word,
                         Lang::En,
                         &[],
-                        base_ln + case_pen,
-                        short_pen,
+                        base_ln,
+                        short_pen + case_pen,
                         user_count,
                         explicit_en_case,
                         false,
@@ -393,8 +402,8 @@ fn collect_en_edges<'a>(
                                 typed,
                                 Lang::En,
                                 &[],
-                                base_ln + typed_pen,
-                                0.0,
+                                base_ln,
+                                typed_pen,
                                 uc,
                                 true,
                                 false,
@@ -663,6 +672,7 @@ fn collect_en_edges<'a>(
 fn prune_lattice_edges<'a>(
     edges: Vec<WordEdge<'a>>,
     len: usize,
+    tail_cap: usize,
     order: &mut Vec<(u32, usize)>,
     keep: &mut Vec<bool>,
 ) -> Vec<WordEdge<'a>> {
@@ -687,6 +697,8 @@ fn prune_lattice_edges<'a>(
         let first_e = &edges[order[i].1];
         let cap = if first_e.start == 0 && first_e.end == len {
             16
+        } else if first_e.end == len {
+            tail_cap
         } else if first_e.start == 0 {
             10
         } else {
@@ -1178,6 +1190,6 @@ pub(super) fn collect_exact_zh_edges<'a>(
     }
 
     let mut edges = builder.edges;
-    finalize_edges(&mut edges, lex.lm, memory, mem_cache, cfg);
+    finalize_edges(&mut edges, lex.lm, lex.sys_zh, memory, mem_cache, cfg);
     edges
 }

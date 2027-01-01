@@ -3,14 +3,26 @@
 //! paired punctuation state machine, pagination, and commit-ID-bound rollback).
 
 use crate::decoder::{
-    decode_with_history, Candidate, CandidateKind, DecodeResult, DecoderConfig, Lexicon, TraceStep,
+    decode_with_context, Candidate, CandidateKind, DecodeResult, DecoderConfig, Lexicon, LmBackend,
+    TraceStep,
 };
 use crate::dict::{EnDict, ZhDict};
 use crate::lm::StaticLm;
 use crate::memory::{Lang, LearnedSegment, UserMemory, WalJob};
+use crate::neural::{NeuralError, NeuralLm};
 use crate::syllable::{lookup_exact, lookup_prefix_range, FuzzyFlags};
 use crate::symbols::SymbolTable;
 use std::io;
+use std::path::PathBuf;
+use std::sync::Arc;
+
+/// Maximum characters kept in `Session::neural_context` before clause-aligned prefix trimming
+/// (aligned to `docs/neural-lm-architecture.md` §5.1 so multi-segment `locked_steps` and
+/// multi-byte characters never hit the 224-token `prepare_context` boundary mid-composition).
+const NEURAL_CONTEXT_HIGH_WATER_CHARS: usize = 192;
+const NEURAL_CONTEXT_TRIM_TARGET_CHARS: usize = 136;
+const NEURAL_CONTEXT_TRIM_MIN_CHARS: usize = 112;
+const NEURAL_CONTEXT_TRIM_MAX_CHARS: usize = 156;
 
 /// Returns the number of UTF-16 code units required to encode `s` (for Windows TSF ACP offsets).
 #[inline]
@@ -69,6 +81,10 @@ pub struct Engine {
     ext_zh_dicts: Vec<ZhDict>,
     pub en: Option<EnDict>,
     pub lm: Option<StaticLm>,
+    pub neural_lm: Option<Arc<NeuralLm>>,
+    /// Discovered on-disk GGUF path loaded lazily upon switching to `LmBackend::Neural`
+    /// so default `LmBackend::Ngram` pays zero GGUF startup I/O or RAM.
+    neural_model_path: Option<PathBuf>,
     pub symbols: Option<SymbolTable>,
     memory: UserMemory,
     pub config: DecoderConfig,
@@ -88,6 +104,8 @@ impl Engine {
             ext_zh_dicts: Vec::new(),
             en,
             lm,
+            neural_lm: None,
+            neural_model_path: None,
             symbols: None,
             memory,
             config,
@@ -96,6 +114,73 @@ impl Engine {
 
     pub fn set_symbols(&mut self, symbols: Option<SymbolTable>) {
         self.symbols = symbols;
+    }
+
+    pub fn set_neural_lm(&mut self, neural_lm: Option<Arc<NeuralLm>>) {
+        if let Some(ref lm) = neural_lm {
+            self.neural_model_path = None;
+            crate::decoder::bind_neural_cache(lm);
+        }
+        self.neural_lm = neural_lm;
+    }
+
+    pub fn set_neural_model_path(&mut self, path: Option<PathBuf>) {
+        self.neural_model_path = path;
+    }
+
+    /// Returns `true` when either a `NeuralLm` is already loaded or a GGUF file is registered
+    /// for lazy loading upon switching to `LmBackend::Neural`.
+    #[inline]
+    pub fn has_neural_lm(&self) -> bool {
+        self.neural_lm.is_some() || self.neural_model_path.is_some()
+    }
+
+    /// Materializes any registered lazy `neural_model_path` into `self.neural_lm`.
+    /// Preserves `self.neural_model_path` on transient I/O or validation failure so retrying
+    /// after unlocking or replacing `zh_neural.gguf` succeeds without restarting the daemon.
+    pub fn ensure_neural_lm(&mut self) -> Result<bool, NeuralError> {
+        if self.neural_lm.is_some() {
+            return Ok(true);
+        }
+        let Some(path) = self.neural_model_path.as_deref() else {
+            return Ok(false);
+        };
+        let lm = Arc::new(NeuralLm::open(path)?);
+        crate::decoder::bind_neural_cache(&lm);
+        self.neural_model_path = None;
+        self.neural_lm = Some(lm);
+        Ok(true)
+    }
+
+    #[inline]
+    pub fn lm_backend(&self) -> LmBackend {
+        self.config.lm_backend
+    }
+
+    pub fn try_set_lm_backend(&mut self, backend: LmBackend) -> Result<(), NeuralError> {
+        if backend == LmBackend::Neural {
+            match self.ensure_neural_lm() {
+                Ok(true) => {
+                    self.config.lm_backend = LmBackend::Neural;
+                    Ok(())
+                }
+                Ok(false) => {
+                    self.config.lm_backend = LmBackend::Ngram;
+                    Ok(())
+                }
+                Err(e) => {
+                    self.config.lm_backend = LmBackend::Ngram;
+                    Err(e)
+                }
+            }
+        } else {
+            self.config.lm_backend = LmBackend::Ngram;
+            Ok(())
+        }
+    }
+
+    pub fn set_lm_backend(&mut self, backend: LmBackend) {
+        let _ = self.try_set_lm_backend(backend);
     }
 
     /// Mounts a compiled third-party extension Chinese dictionary at runtime.
@@ -171,6 +256,16 @@ impl Engine {
         self.memory.undo_commit(commit_id)
     }
 
+    /// Pre-warms `context_text` in the active thread's `NeuralKvCache` when `LmBackend::Neural`
+    /// is active (`0 ns` no-op in `LmBackend::Ngram`).
+    pub fn warm_neural_context(&self, context_text: &str) {
+        if self.config.lm_backend == LmBackend::Neural
+            && let Some(nlm) = self.neural_lm.as_deref()
+        {
+            crate::decoder::warm_neural_context(nlm, context_text);
+        }
+    }
+
     pub fn decode_raw(&self, input: &str, prev_context: Option<(&str, Lang)>) -> DecodeResult {
         self.decode_raw_with_history(input, prev_context.as_slice())
     }
@@ -180,14 +275,31 @@ impl Engine {
         input: &str,
         prev_history: &[(&str, Lang)],
     ) -> DecodeResult {
+        self.decode_raw_with_context(input, prev_history, "")
+    }
+
+    pub fn decode_raw_with_context(
+        &self,
+        input: &str,
+        prev_history: &[(&str, Lang)],
+        context_text: &str,
+    ) -> DecodeResult {
         let lex = Lexicon {
             sys_zh: &self.sys_zh,
             ext_zhs: &self.ext_zh_dicts,
             en: self.en.as_ref(),
             lm: self.lm.as_ref(),
+            neural_lm: self.neural_lm.as_deref(),
             symbols: self.symbols.as_ref(),
         };
-        decode_with_history(input, prev_history, &lex, &self.memory, &self.config)
+        decode_with_context(
+            input,
+            prev_history,
+            context_text,
+            &lex,
+            &self.memory,
+            &self.config,
+        )
     }
 }
 
@@ -216,6 +328,9 @@ pub struct Session {
     /// Last 0..=2 committed words in this window (`[oldest..newest]`) for cross-sentence
     /// 2-gram/3-gram LM conditioning and user 2-gram learning.
     committed_history: Vec<(String, Lang)>,
+    /// Rolling multi-clause committed character context (including Chinese punctuation)
+    /// for `NeuralLm` (`Mei-15M`) Prefix-Trie KV-Cache reuse.
+    neural_context: String,
     /// Most recent learned commit in this window eligible for Backspace rollback.
     recent_commit: Option<RecentCommit>,
     /// Per-window input mode (`Zh` vs `En`).
@@ -251,6 +366,7 @@ impl Session {
             page_size: page_size.max(1),
             highlighted: 0,
             committed_history: Vec::with_capacity(2),
+            neural_context: String::new(),
             recent_commit: None,
             input_mode: InputMode::Zh,
             full_width_punct: true,
@@ -310,9 +426,35 @@ impl Session {
         self.full_width_punct = enabled;
     }
 
-    /// Updates digit-adjacency state after a direct (non-composed) character is inserted.
-    pub fn note_direct_char(&mut self, ch: char) {
+    /// Records a directly passed-through character while idle: closes n-gram word context,
+    /// updates digit-adjacency, and appends printable text to `neural_context` (or clears
+    /// on newline/control characters).
+    pub fn note_direct_text(&mut self, ch: char, engine: &mut Engine) {
+        if ch == '\n' || ch == '\r' || ch.is_control() {
+            self.reset_context(engine);
+            return;
+        }
+        engine.confirm_pending_commit();
+        self.recent_commit = None;
+        self.committed_history.clear();
         self.last_was_digit = ch.is_ascii_digit();
+        let mut buf = [0u8; 4];
+        self.append_neural_context(ch.encode_utf8(&mut buf));
+    }
+
+    /// Records committed punctuation (`，`, `。`, `？`, etc.): closes n-gram word context
+    /// while preserving and extending `neural_context` across clauses.
+    pub fn note_committed_punct(&mut self, punct: &str, engine: &mut Engine) {
+        engine.confirm_pending_commit();
+        self.recent_commit = None;
+        self.committed_history.clear();
+        self.last_was_digit = false;
+        self.append_neural_context(punct);
+    }
+
+    #[inline]
+    pub fn neural_context(&self) -> &str {
+        &self.neural_context
     }
 
     /// Pure side-effect-free predicate matching `map_punctuation` (used by TSF `OnTestKeyDown`).
@@ -389,11 +531,12 @@ impl Session {
     }
 
     /// Confirms any pending memory commit and resets this session's cross-sentence context,
-    /// rollback window, and digit-adjacency state (e.g. on punctuation, newline, or cursor jump).
+    /// rollback window, and digit-adjacency state (e.g. on newline, mode switch, or cursor jump).
     pub fn reset_context(&mut self, engine: &mut Engine) {
         engine.confirm_pending_commit();
         self.recent_commit = None;
         self.committed_history.clear();
+        self.neural_context.clear();
         self.last_was_digit = false;
     }
 
@@ -434,6 +577,7 @@ impl Session {
             return None;
         }
         self.last_was_digit = false;
+        self.trim_neural_context_tail(deleted, use_utf16);
         let Some(rc) = self.recent_commit.as_mut() else {
             self.committed_history.clear();
             return None;
@@ -778,8 +922,11 @@ impl Session {
         if cand.kind == CandidateKind::Symbol {
             // Symbols & emojis commit verbatim without polluting `UserMemory` or 2-gram context.
             let committed = self.format_with_locked(&cand.text);
-            self.reset_context(engine);
+            engine.confirm_pending_commit();
+            self.recent_commit = None;
+            self.committed_history.clear();
             self.last_was_digit = false;
+            self.append_neural_context(&committed);
             self.clear();
             return Some(committed);
         }
@@ -838,8 +985,11 @@ impl Session {
             Some(committed)
         } else {
             let committed = self.format_with_locked(&rem);
-            self.reset_context(engine);
+            engine.confirm_pending_commit();
+            self.recent_commit = None;
+            self.committed_history.clear();
             self.last_was_digit = committed.chars().last().is_some_and(|c| c.is_ascii_digit());
+            self.append_neural_context(&committed);
             self.clear();
             Some(committed)
         }
@@ -929,7 +1079,18 @@ impl Session {
             }
         }
 
-        let res = engine.decode_raw_with_history(rem, &prev_buf[..prev_len]);
+        let res = if self.locked_steps.is_empty() {
+            engine.decode_raw_with_context(rem, &prev_buf[..prev_len], &self.neural_context)
+        } else {
+            let mut full_ctx = String::with_capacity(self.neural_context.len() + 32);
+            full_ctx.push_str(&self.neural_context);
+            for (segs, _) in &self.locked_steps {
+                for s in segs {
+                    full_ctx.push_str(&s.word);
+                }
+            }
+            engine.decode_raw_with_context(rem, &prev_buf[..prev_len], &full_ctx)
+        };
         self.candidates = res.candidates;
         self.last_elapsed_us = res.elapsed_us;
         self.last_lattice_edges = res.lattice_edges;
@@ -979,6 +1140,7 @@ impl Session {
             self.committed_history.push((w.clone(), *l));
         }
         self.last_was_digit = committed_text.chars().last().is_some_and(|c| c.is_ascii_digit());
+        self.append_neural_context(&committed_text);
         self.recent_commit = commit_id.filter(|_| char_pos > 0).map(|id| RecentCommit {
             commit_id: id,
             committed_text: committed_text.clone(),
@@ -1004,6 +1166,82 @@ impl Session {
         let committed_text = self.record_commit(engine, &segments, was_multi_step);
         self.clear();
         committed_text
+    }
+
+    fn append_neural_context(&mut self, text: &str) {
+        if text.is_empty() {
+            return;
+        }
+        if let Some(pos) = text.rfind(['\n', '\r']) {
+            self.neural_context.clear();
+            let tail = &text[pos + 1..];
+            if tail.is_empty() {
+                return;
+            }
+            self.neural_context.push_str(tail);
+        } else {
+            self.neural_context.push_str(text);
+        }
+
+        let char_offsets: Vec<(usize, char)> = self.neural_context.char_indices().collect();
+        let total = char_offsets.len();
+        if total <= NEURAL_CONTEXT_HIGH_WATER_CHARS {
+            return;
+        }
+
+        // Clause-aligned sliding window: prefer sentence terminators first, then commas/spaces
+        // leaving `NEURAL_CONTEXT_TRIM_MIN_CHARS..=NEURAL_CONTEXT_TRIM_MAX_CHARS` trailing chars.
+        let lo_idx = total.saturating_sub(NEURAL_CONTEXT_TRIM_MAX_CHARS);
+        let hi_idx = total.saturating_sub(NEURAL_CONTEXT_TRIM_MIN_CHARS);
+        let is_major_break = |c: char| matches!(c, '。' | '？' | '！' | '?' | '!');
+        let is_minor_break =
+            |c: char| matches!(c, '，' | '；' | '：' | ',' | ';' | ':' | ' ');
+
+        let cut_char_idx = (lo_idx..hi_idx)
+            .find(|&i| is_major_break(char_offsets[i].1))
+            .map(|i| i + 1)
+            .or_else(|| {
+                (lo_idx..hi_idx)
+                    .find(|&i| is_minor_break(char_offsets[i].1))
+                    .map(|i| i + 1)
+            })
+            .unwrap_or_else(|| total.saturating_sub(NEURAL_CONTEXT_TRIM_TARGET_CHARS));
+
+        if cut_char_idx > 0 && cut_char_idx < total {
+            let byte_off = char_offsets[cut_char_idx].0;
+            self.neural_context.drain(..byte_off);
+        }
+    }
+
+    fn trim_neural_context_tail(&mut self, deleted: usize, use_utf16: bool) {
+        if self.neural_context.is_empty() || deleted == 0 {
+            return;
+        }
+        let mut rem = deleted;
+        if use_utf16 {
+            for (idx, ch) in self.neural_context.char_indices().rev() {
+                let w = ch.len_utf16();
+                if rem < w {
+                    self.neural_context.clear();
+                    return;
+                }
+                rem -= w;
+                if rem == 0 {
+                    self.neural_context.truncate(idx);
+                    return;
+                }
+            }
+            self.neural_context.clear();
+        } else {
+            for (idx, _) in self.neural_context.char_indices().rev() {
+                rem -= 1;
+                if rem == 0 {
+                    self.neural_context.truncate(idx);
+                    return;
+                }
+            }
+            self.neural_context.clear();
+        }
     }
 }
 

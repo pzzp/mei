@@ -1,16 +1,16 @@
 # MEI 新一代神经语言模型与解码架构方案
 
-> 基于 [experiments/mei-lm/REPORT.md](../experiments/mei-lm/REPORT.md)（`Mei-Qwen3-36M` 实验实测）与第一性原理推演，制定 MEI 从「79 MB 离散 3-gram」彻底演进至「常驻 CPU L3 缓存的超轻纯神经语言模型 + 字节同步解码 + 无卡个人自适应」的完整技术架构与分阶段执行计划。
+> 基于 [experiments/mei-lm/REPORT.md](../experiments/mei-lm/REPORT.md) 实测与第一性原理推演，制定 MEI 从「79 MB 离散 3-gram」彻底演进至「跨端（PC / 轻薄本 / 骁龙 8 Gen 2 手机）极速纯神经语言模型 `Mei-15M` + 字节同步解码 + 无卡个人自适应」的完整技术架构与分阶段执行计划。
 
 ---
 
 ## 1. 核心目标与硬件约束
 
 - **体验北极星**：在日常中文长短句、疑问语气词、同音词消歧、尾字省韵母/简拼与中英代码混输场景下，**绝大多数输入只需按 `Space` 直出第 1 候选**，零异步跳变、零候选闪烁。
-- **主力运行约束（无独显轻薄本纯 CPU 流畅运行）**：
-  - 以 `Intel Core Ultra 5 125U`（15W 低功耗处理器，**12 MB L3 Cache**，无独立显卡）作为基准硬件；
-  - 单键增量解码延迟 **P50 < 2 ms、P99 < 6 ms**，连续退格（`Backspace`）**0 µs**；
-  - 最终淘汰 79 MB 的静态 3-gram 镜像 `zh_lm.meilm`，将神经语言模型本体压缩至 **5.5 ~ 10 MB**（常驻 L3 缓存），进程总常驻内存控制在 **30 ~ 50 MB** 量级。
+- **主力运行约束（桌面 PC + 15W 轻薄本 + 骁龙 8 Gen 2 手机纯 CPU 流畅运行）**：
+  - 放弃多任务下无法驻留的“硬塞 12 MB L3 缓存”假设，直接面向**冷主存读取 + 轻薄本 4 线程 / 手机中核低功耗频点**标定；
+  - 带百字上文单键增量解码延迟：PC **P50 < 2 ms**，骁龙 8 Gen 2 **< 3 ~ 6 ms**，连续退格（`Backspace`）**0 µs**；
+  - 最终淘汰 79 MB 的静态 3-gram 镜像 `zh_lm.meilm`，采用跨平台统一的 **`Mei-15M`（14.43M 参数，`Q8_0 = 14.6 MiB` / `Q4_K_M = 8.6 MiB`，详见 [mei-lm-v3-training-spec.md](./mei-lm-v3-training-spec.md)）**，手机与电脑进程总常驻内存控制在 **40 ~ 55 MB** 量级。
 
 ---
 
@@ -22,7 +22,7 @@
 2. **输入法条件熵远小于开放文本生成**：
    - 通用自回归 LM 需在全词表（16k+）上做开放生成 $P(w_t \mid w_{<t})$（条件熵 ~5 bits/字），约 60% 的 FFN 参数用于死记百科世界事实；
    - 输入法用户已敲出拼音 $x_t$，候选空间被收缩至 **5 ~ 25 个同音字/词**，实际需区分的条件分布 $P(w_t \mid w_{<t}, x_t)$ 有效熵仅 **0.3 ~ 1.0 bit/字**。
-   - **架构推论**：高度可压缩的「句法骨架 + 话题语义场 + 常见搭配流形」完全可由 **8M ~ 12M 参数（Q4 ≈ 5.5 ~ 7 MB）** 的蒸馏小模型承载；不可压缩的稀疏长尾专名与个人习惯应解耦至**非参数外挂层**（静态/扩展词典 + 个人 `kNN-LM`）。
+   - **架构推论**：高度可压缩的「句法骨架 + 话题语义场 + 常见搭配流形」完全可由 **14.4M 参数（`Q8_0` ≈ 14.6 MiB / `Q4_K_M` ≈ 8.6 MiB）** 的纯单字符蒸馏小模型承载；不可压缩的稀疏长尾专名与个人习惯应解耦至**非参数外挂层**（静态/扩展词典 + 个人 `kNN-LM`）。
 
 ### 2.2 明确否决的三条弯路（防过度设计）
 
@@ -53,7 +53,7 @@ flowchart LR
 
     subgraph LeftScore["精确打分项 g (100% 因果只看左)"]
         RootKV --> Trie["Text Prefix Trie\n(64~128 节点会话缓存)"]
-        Trie <--> LM["单字+英文子词 Causal LM\n(36M 过渡 -> 10M 常驻 L3)"]
+        Trie <--> LM["10,240 纯单字符 Causal LM\n(Mei-15M · 14.6 MiB Q8_0)"]
         Dict["ZhDict / EnDict\n(纯条件读音 reading_adj + 宏边)"] --> GScore["累积精确分 g"]
         LM --> GScore
         KNN["Surprise-filtered kNN-LM\n+ 克制版 UserMemory"] --> GScore
@@ -71,21 +71,21 @@ flowchart LR
 
 ### 3.1 精确打分项 $g$：纯文字单字 Causal LM + 独立发音信道
 
-对字节偏移 `p` 处的候选文字路径 $W_{1..t}$（前缀历史 $H_i = [C, w_{<i}]$）：
+对字节偏移 `p` 处由 $M$ 条词图边 $e_{1..M}$（词条 $w_{1..M}$、音节读音 $s_{1..M}$）展开为 $t$ 个单字符 token $W_{1..t}$（前缀历史 $H_i = [C, W_{<i}]$）的候选路径：
 
-$$g(W_{1..t}, X_{0..p}) = \sum_{i=1}^t \Big( \log P_{\text{LM}}(w_i \mid H_i) + \underbrace{\text{reading\_adj}(w_i, s_i) + \text{pinyin\_penalty}(e_i)}_{\text{发音信道项 }\log P_{\text{channel}}(x \mid w)} \Big)$$
+$$g(W_{1..t}, e_{1..M}) = \sum_{i=1}^t \log P_{\text{LM}}(W_i \mid H_i) + \sum_{m=1}^M \underbrace{\Big(\text{reading\_adj}(w_m, s_m) + \text{pinyin\_penalty}(e_m)\Big)}_{\text{词图边发音信道项 }\log P_{\text{channel}}(x \mid w)}$$
 
-1. **100% 单字汉字 + 英文/代码子词词表**（延续 `Mei-Qwen3-36M` 已验证词表铁律）：
-   - **多字汉字 Token = 0**，Top-7500 规范汉字 100% 单 Token，彻底消除多字 BPE 长度偏置；
-   - 每个 `Text Prefix Trie` 节点仅做一次全词表 `log_softmax`（严格消除 Label Bias），同节点下任意 30 个同音字打分均为 **0-Forward 数组按下标取值（~0.04 µs）**。
+1. **100% 纯单字符词表（`vocab_size = 10,240`，`model_type = "char"` + `byte_fallback`）**：
+   - **多字符 Token = 0**（汉字、ASCII 字母数字与标点、拼音带调字母、希腊字母全部为 BMP 单字符 token；Emoji 等非 BMP 字符走 4 字节 `<0xF0..>` 无损回退），彻底消除中英多字子词与大小写的步数长度偏置；
+   - 每个 `Text Prefix Trie` 节点仅做一次全词表 `log_softmax`（严格消除 Label Bias），同节点下任意 30 个同音字打分均为 **0-Forward 数组按下标取值（~0.04 µs）**；纯 Rust 端分词直接退化为 **128 KB `[u16; 65536]` $O(1)$ 静态查表**。
 2. **与 3-gram 彻底解耦的词典发音信道 `reading_adj`**：
    - 改造 `mei-dictc`：编译 `zh_sys.meidict` 时不再依赖 3-gram `lm_sc.arpa` 相减，而是直接对同一词条的不同读音计数归一化，写入纯粹的条件读音对数概率：
      $$\text{reading\_adj}(w, s) = \ln \frac{\text{count}(w, s)}{\sum_{s'} \text{count}(w, s')} \le 0$$
    - **物理行为**：95% 单音字/主读音词及精确多音多字词（`目的 [mu di]`、`银行 [yin hang]`）信道项恒为 `0`，完全交由神经 LM 语义裁决；仅在单字硬拼罕见读音（如打 `wodi` 硬拼单字 `我 + 的[di]`，`reading_adj ≈ -6.5`）或简拼/模糊音/手误（`pinyin_penalty < 0`）时精准拦截错音高频字篡位。
+   - **过渡期词图混合妥协与移除条件**：在 `mei-dictc` 完成独立读音信道重编前，既有 `zh_sys.meidict` 的单字多音 `reading_adj` 为上下文无关边缘概率（无法单独阻断 `yinxing → "银"+"行[xing]"` 等双单字错音拼接）。当前 `crates/mei-core/src/decoder/neural_search.rs` 将该兼容妥协局部圈定在 `NEURAL_LM_WEIGHT = 0.50`（词级 LM 先验与 `Mei-15M` 条件对数概率 `50% : 50%` 几何平均，未评估尾部候选保持未缩放完整 `switch_penalty` 并受单一全局下界 `max_truncated < min_evaluated` 封顶）；待独立条件读音信道落位后即可移除该混合权重退回纯 $P_{\text{LM}}$。
 3. **跨字数切分校准**：
    - 按拼音字节位置建立同步桶 `beams[0..=L]`，使消耗相同字节数的不同切分（如 `0→4` 的 1 字 `先` 与 `0→2→4` 的 2 字 `西安`；`3+3` 的 `反感` 与 `4+2` 的 `方案`）在同一个 `beams[pos]` 桶内同台对比；
-   - 对词典多字词（如 `尴尬`、`西安`）保留**词级宏边**直达词尾字节桶，防止低频首字在中间桶被窄 Beam 误剪；
-   - 在消费完整输入 `pos == L` 处配置单一标定的词界/句长校准项，平衡弱语境下 1 字前缀与 2 字完整词的先验。
+   - 对词典多字词（如 `尴尬`、`西安`）保留**词级宏边**直达词尾字节桶，防止低频首字在中间桶被窄 Beam 误剪；在 `pos == L` 处直接以 $T=1.0$ 全局校准的 $\sum_{i=1}^t \log P_{\text{LM}}(W_i \mid H_i)$ 跨步数公平比较，不加任何人工句长补偿项。
 
 ### 3.2 剩余拼音前瞻项 $h(w_t, X_{p..L})$：微秒级符号后向引导
 
@@ -104,35 +104,28 @@ $$g(W_{1..t}, X_{0..p}) = \sum_{i=1}^t \Big( \log P_{\text{LM}}(w_i \mid H_i) + 
 
 ---
 
-## 4. 模型压缩与训练演进方案（`36M` → 常驻 L3 的 `10M`）
+## 4. 模型规格与两阶段统计自洽训练方案（`Mei-15M`）
 
-### 4.1 硬件 L3 缓存相变与三档模型规格
+### 4.1 跨端冷主存 Roofline 标定与规格定稿
 
-在 `Core Ultra 5 125U`（12 MB L3 Cache）上，36.9 MB 的 `Q8_0` 每次前向均需穿透 DDR5 主存带宽；一旦模型压入 **5.5 ~ 10 MB**，整套权重常驻 L3 Cache（带宽提升 ~5×），单步 forward 可从 `1.5~3 ms` 跌至 **`0.2 ~ 0.5 ms`**：
+多任务环境下两次按键间隔（120~300 ms）足以让前台应用冲刷共享 L3 缓存，且 `Text Prefix Trie` 单键将前沿 $M \approx 4\sim 8$ 个节点合并为 1 次小 Batch 前向、每键仅从主存顺序读一遍权重。直接按冷主存带宽 + 轻薄本 4 线程 / 骁龙 8 Gen 2 低功耗中核频点标定，同时兼顾百字冷启动 Prefill（手机 `< 15 ms`）与后台内存免杀线，跨平台统一底座锁定为 **`Mei-15M`（14.43M 参数）**：
 
-| 阶段规格 | 结构参数 | 主体 / 总参数 | Q8 体积 | Q4 体积 | 运行时定位 |
+| 阶段规格 | 结构参数 | 主体 / 总参数 | Q8_0 体积 | Q4_K_M 体积 | 运行时定位 |
 |---|---|---:|---:|---:|---|
-| **现成基线 (`Mei-Qwen3-36M`)** | `10L × 512D × 1408 FF`, GQA `8:2`, `V=16k` | 28.2M / **36.4M** | 36.9 MB | 23.8 MB | M2 直接验证全链路体验（`llama.cpp` 原生） |
-| **兼容瘦身档 (`Mei-Qwen3-18M`)** | `8L × 384D × 1024 FF`, GQA `6:2`, `V=16k` | 12.6M / **18.7M** | ~19.5 MB | **~12 MB** | 零改推理代码直接兼容 GGUF |
-| **终极 L3 常驻档 (`Mei-10M`)** | `8L × 320D × 768 FF` + 分解嵌入 `16k×128→320` | 8.0M / **10.0M** | **~10.5 MB** | **~5.5 MB** | 常驻 12 MB L3 + `mei-core` 纯 Rust ~400 行 SIMD 推理核（省去 `llama.cpp` ~140 MB RSS） |
+| **第一代实验基线 (`Mei-Qwen3-36M`)** | `10L × 512D × 1408 FF`, GQA `8:2`, `V=16k` | 28.2M / **36.4M** | 36.9 MiB | 23.8 MiB | 前期可行性验证基线（含英文多字符子词） |
+| **跨端统一正式档 (`Mei-15M`)** 🏆 | `12L × 256D × 1024 FF`, GQA `4:2`, `V=10,240` (`CHAR`) | 11.80M / **14.43M** | **14.6 MiB** | **8.6 MiB** | PC / 轻薄本 / 骁龙 8 Gen 2 统一主力档（全 256 超块对齐，零分解妥协） |
 
-*(注：若保持标准 Tied Embedding 不做分解，`8L × 256D × 768 FF, V=12k` 为 **9.4M 参数 / Q4 ~6 MB**，同样可直接走 GGUF 验证。)*
+### 4.2 两阶段统计自洽训练管线（详见 [mei-lm-v3-training-spec.md](./mei-lm-v3-training-spec.md)）
 
-### 4.2 下一代底座训练四大改进（在有 GPU 机器上执行）
-
-针对 `Mei-Qwen3-36M` 实验复盘暴露的短板，下一代 `Mei-10M / 36M-v2` 训练升级以下四点：
-
-1. **语料去 AI 腔与文档注意力隔离**：
-   - 下调 `smoltalk` 等合成助手语料占比，提高真实人类短对话、技术社区讨论、日常口语与中英代码混写比例；
-   - 训练启用严格的 **Document-Boundary Causal Mask**（禁止跨 `<EOS><BOS>` 注意力串味），并显式混入 **10% ~ 15% 从 `<BOS>` 起步的短句样本**，根治零上文极短句（如 `zhendem`、`nimingtianqum`）的分布偏移。
-2. **大模型 Top-K 软标签蒸馏（Knowledge Distillation）**：
-   - 离线或在线提取强中文底座（如 `Qwen3-4B/8B`）的 Top-32/64 软概率分布做 KL 蒸馏，将近义词与稀疏语义流形的几何关系高效压缩进 10M 参数。
-3. **同音子空间对比加权 Loss（Homophone-Focused Loss）**：
-   - 在全词表交叉熵基础上，对目标汉字所属的同音候选集合 $S(\text{pinyin}(w_t))$ 附加局部排序/交叉熵权重：
-     $$\mathcal{L} = (1 - \beta)\mathcal{L}_{\text{KD/CE\_global}} + \beta \mathcal{L}_{\text{CE\_homophone}}$$
-   - 迫使小模型把有限非线性容量集中在“拼音分不开、必须靠语义区分”的决策边界上，同时保留全局交叉熵以确保跨路径概率严格校准（无 Label Bias）。
-4. **开放拼音解码基准扩充**：
-   - 将现有 71 题固定候选集升级为**真实拼音输入 → 完整引擎开放解码评测**，与 `eval/cases.json`（126 题）合并覆盖多音节切分歧义（`xian`/`fangan`/`pingan`）、全简混打、跨句长上下文及高频多音字护栏。
+1. **语料去百科化、中英零空格对齐与 `<BOS>` 块打包**：
+   - 压低书面百科占比（`FineWeb-Edu <= 22%`），聚焦真实人类问答口语与开发者中英混写；以 65% 概率剥离汉字与 ASCII 字母数字间的排版空格，对齐线上零自动空格上屏契约；
+   - 100% 保证每个子文档以 `<BOS>` 锚定 `position_id = 0`（4D 块对角因果掩码严格隔离），长文句中切段绝不追加伪 `<EOS>`，混入 15%~20% `<BOS>` 独立短句（半数剥离句尾标点）。
+2. **Stage 1：全局校准预训练 + 对称音节等价类损失**：
+   - 按 391 个非平凡标准拼音音节固定分母集 $G_\pi$ 计算对称音节交叉熵 $\mathcal{L}_{\text{Syl-CE}}$（严格恰当评分规则，零多音字/配分偏移）+ 训练期 `t+2` MTP 辅助头。
+3. **Stage 2：4D 树形掩码单次前向越界覆盖精确蒸馏（$T = 1.0$）**：
+   - 将教师规范 BPE 主干与词内未闭合单字前缀分支拼入同一棵前缀树，单次教师前向算齐越界覆盖集 $\mathcal{K}_T(h_i)$，在每个字符位置输出全词表严格归一的因果软分布 $P_T^{\to S}(\cdot \mid h_i)$（彻底消除 BPE 边界坍塌与子空间重归一化偏置）。
+4. **开放拼音解码基准验收**：
+   - 将现有 71 题固定候选集与 `eval/cases.json`（126 题）联合升级为**真实拼音输入 → 完整引擎开放解码评测**，直接作为 Stage 1 与 Stage 2 模型的终态验收门禁（不在纯文本 LM 上叠加未经边缘化的原生 BPE 序列似然阶段）。
 
 ---
 
@@ -142,7 +135,7 @@ $$g(W_{1..t}, X_{0..p}) = \sum_{i=1}^t \Big( \log P_{\text{LM}}(w_i \mid H_i) + 
 
 - **Session 滚动上下文（主源）**：`Session` 维护最近 192~256 个字符的已确认文本环，**输入逗号、顿号、分号、句号、问号均不再清空上下文**（保留跨分句与跨句话题连续性；仅在回车换行切段、焦点切换、光标远距跳转时重置或重新同步）。
 - **TSF 光标前文本读取（补源）**：`mei-tsf` 在焦点切入或鼠标点击已有段落中间时，通过 `ITfRange::ShiftStart` + `GetText` 向左读取最多 128~192 字发往 `mei-server` 后台异步 Prefill（Electron/游戏等不支持 `GetText` 的宿主无缝退回 `Session` 缓冲）。
-- **KV-Cache 滑窗位移**：当上下文 token 数逼近 `256` 时，保留首位 `<BOS>` 并裁掉最早的 ~96 tokens、施加 RoPE 位置平移，实现零全量重算的无限连续输入。
+- **上屏后分句滑窗重算（Clean Clause-Aligned Re-Prefill）**：刚切入焦点时仅冷读光标前 `64 ~ 96` 字（手机 `< 13 ms`）；连续打字累积至上屏后若 `Session::neural_context` 超过 **`192` 字**（为组词期 `locked_steps` 与多字节字节回退预留安全窗口，避免组词中途触碰 `224`-token 上限击穿根节点 KV-Cache），退回最近分句标点保留 `112 ~ 156` 字（目标 `136` 字），在写回 IPC 响应之后于后台前置 `<BOS>` 做一次干净 Batch Re-Prefill（PC `< 7 ms` / 手机 `< 15 ms`，避免原地旋转旧 KV 导致的多层残余隐状态漂移）。
 
 ### 5.2 无 GPU 本机持续进化的三层正交个性化
 
@@ -153,9 +146,9 @@ $$g(W_{1..t}, X_{0..p}) = \sum_{i=1}^t \Big( \log P_{\text{LM}}(w_i \mid H_i) + 
    - **克制版 `UserMemory`**：收拢全局 unigram 提权幅度（不再压过上下文语义，根治同音高频词优先级反复翻转），专职负责**词典外新词/OOV 专名召回**、**个人固定搭配**与**退格即忘**。
 2. **准实时自动离线更新层（纯 CPU 随打随学：`Surprise-filtered kNN-LM`）**：
    - **机制**：每次确认上屏推进上文 KV-Cache 时，主干已顺手算出每个位置的前向隐状态 $h_t \in \mathbb{R}^D$。仅当基础模型对用户实际上屏字 $w_t$ 的预测概率偏低（高意外度 / Surprise-filtered）时，将 `(quantize_int8(h_t), w_t, commit_id)` 追加至本地小型向量环（上限 2~5 万条，仅占 **6 ~ 20 MB**）；
-   - **推理融合**：解码时用当前 $h_t$ 做 SIMD Int8 点积检索 Top-K 近邻（`< 0.2 ms`），将个人经验分布与 LM 概率线性插值：
-     $$P_{\text{adapt}}(w \mid H_t) = (1 - \lambda) P_{\text{LM}}(w \mid H_t) + \lambda P_{\text{kNN}}(w \mid h_t)$$
-   - **核心优势**：**零反向传播、零 GPU/PyTorch 依赖、零灾难性遗忘**，具备 512/320 维语义泛化能力，且完美支持退格撤销与手动忘词（按 `commit_id` / `token` 即时删除向量条目）。
+   - **推理融合**：解码时用当前 $h_t \in \mathbb{R}^{256}$ 做 SIMD Int8 点积检索 Top-$K$ 近邻（`< 0.2 ms`），引入相似度门控阈值项 $s_{\text{thresh}}$ 定义自适应插值权重 $\lambda(h_t) = \frac{\sum_{j=1}^K e^{s_j/\tau}}{e^{s_{\text{thresh}}/\tau} + \sum_{j=1}^K e^{s_j/\tau}}$（常规无近邻命中时 $\lambda(h_t) \to 0$，消除常数 $\lambda$ 对多步路径的 $t\ln(1-\lambda)$ 长度惩罚）：
+     $$P_{\text{adapt}}(w \mid H_t) = \big(1 - \lambda(h_t)\big) P_{\text{LM}}(w \mid H_t) + \lambda(h_t) P_{\text{kNN}}(w \mid h_t)$$
+   - **核心优势**：**零反向传播、零 GPU/PyTorch 依赖、零灾难性遗忘**，具备 256 维语义泛化能力，且完美支持退格撤销与手动忘词（按 `commit_id` / `token` 即时删除向量条目）。
 3. **周期后台微调层（可选进阶：插电空闲 CPU 训练 GGUF LoRA）**：
    - 累积充足个人语料（≥ 5~10 万字）后，可在空闲后台训练极轻量 `rank=4~8` LoRA Adapter（`< 500 KB`，主模型只读不动）；
    - **强制安全门控**：必须混入 ≥ 60% 通用回放语料（或加对底座的 KL 正则），且仅当「个人留出集困惑度下降 **且** `eval/cases.json` + 71 题通用基准零退化」时才原子挂载生效。
@@ -186,6 +179,6 @@ $$g(W_{1..t}, X_{0..p}) = \sum_{i=1}^t \Big( \log P_{\text{LM}}(w_i \mid H_i) + 
 ### M4：无卡个人历史持续自适应——`Surprise-filtered kNN-LM`（本机纯 Rust）
 - [ ] 在 `mei-server` 内实现高意外度上屏隐状态 Int8 量化采集、环形持久化存储、SIMD 近邻检索插值，以及与退格撤销 / `Ctrl+Delete` 忘词 / 隐私开关的联动。
 
-### M5：`Mei-10M` L3 常驻蒸馏底座与纯 Rust 推理核（有卡训练 → 全平台收官）
-- [ ] 在 `experiments/mei-lm/` 实现 Document-Boundary Mask、`<BOS>` 短句混合、大模型 Top-K 软蒸馏、同音子空间加权 Loss 与因子分解嵌入，训练 **5.5 ~ 10 MB** 级 `Mei-10M`；
-- [ ] 在 `mei-core` 内置 ~400 行零外部 C++ 依赖的纯 Rust SIMD（AVX2/VNNI）推理内核，彻底卸除 `llama.cpp` 运行时内存基线，达成极简纯 Rust 终极形态。
+### M5：`Mei-15M` 跨端蒸馏底座与纯 Rust 推理核（全平台收官）
+- [ ] 在 `experiments/mei-lm/` 按 [mei-lm-v3-training-spec.md](./mei-lm-v3-training-spec.md) 完成 `10,240` 纯单字符词表、Stage 1 全局校准预训练与 Stage 2 4D 树形掩码越界覆盖精确蒸馏；
+- [ ] 在 `mei-core` 内置 ~400 行零外部 C++ 依赖的纯 Rust SIMD（PC AVX2/VNNI + 手机 ARMv9 `i8mm`）推理内核与 128 KB `O(1)` 单字查表器，彻底卸除 `llama.cpp` 运行时内存基线。

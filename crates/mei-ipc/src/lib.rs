@@ -5,7 +5,7 @@
 
 use std::io::{self, Read, Write};
 
-pub const PROTOCOL_VERSION: u8 = 2;
+pub const PROTOCOL_VERSION: u8 = 3;
 pub const MAX_FRAME_LEN: usize = 64 * 1024;
 /// Candidates-per-page range shared by config, CLI flags and the menu (5 / 7 / 9).
 pub const MIN_CANDIDATES_PER_PAGE: usize = 5;
@@ -15,6 +15,77 @@ pub const MAX_CANDIDATES_PER_PAGE: usize = 9;
 /// popup candidate is clicked. The click itself is armed server-side
 /// (`ServerDispatcher::arm_candidate_click`), so that digit always selects the candidate.
 pub const SYNTHETIC_CLICK_EXTRA_INFO: usize = 0x4D45_4931; // "MEI1"
+
+// Standard Windows Virtual-Key codes (`winuser.h`) shared between `mei-tsf` and `mei-server`
+// so unconsumed-key / navigation context rules stay strictly identical across client and server.
+pub const VK_BACK: u16 = 0x08;
+pub const VK_TAB: u16 = 0x09;
+pub const VK_RETURN: u16 = 0x0D;
+pub const VK_SHIFT: u16 = 0x10;
+pub const VK_CONTROL: u16 = 0x11;
+pub const VK_MENU: u16 = 0x12;
+pub const VK_CAPITAL: u16 = 0x14;
+pub const VK_PRIOR: u16 = 0x21; // PageUp
+pub const VK_NEXT: u16 = 0x22; // PageDown
+pub const VK_END: u16 = 0x23;
+pub const VK_HOME: u16 = 0x24;
+pub const VK_LEFT: u16 = 0x25;
+pub const VK_UP: u16 = 0x26;
+pub const VK_RIGHT: u16 = 0x27;
+pub const VK_DOWN: u16 = 0x28;
+pub const VK_DELETE: u16 = 0x2E;
+pub const VK_LWIN: u16 = 0x5B;
+pub const VK_RWIN: u16 = 0x5C;
+pub const VK_LSHIFT: u16 = 0xA0;
+pub const VK_RSHIFT: u16 = 0xA1;
+pub const VK_LCONTROL: u16 = 0xA2;
+pub const VK_RCONTROL: u16 = 0xA3;
+pub const VK_LMENU: u16 = 0xA4;
+pub const VK_RMENU: u16 = 0xA5;
+
+#[inline]
+pub const fn is_shift_vk(vk: u16) -> bool {
+    matches!(vk, VK_SHIFT | VK_LSHIFT | VK_RSHIFT)
+}
+
+#[inline]
+pub const fn is_non_shift_modifier_vk(vk: u16) -> bool {
+    matches!(
+        vk,
+        VK_CONTROL
+            | VK_LCONTROL
+            | VK_RCONTROL
+            | VK_MENU
+            | VK_LMENU
+            | VK_RMENU
+            | VK_LWIN
+            | VK_RWIN
+            | VK_CAPITAL
+    )
+}
+
+#[inline]
+pub const fn is_modifier_vk(vk: u16) -> bool {
+    is_shift_vk(vk) || is_non_shift_modifier_vk(vk)
+}
+
+#[inline]
+pub const fn is_context_breaking_nav_vk(vk: u16) -> bool {
+    matches!(
+        vk,
+        VK_RETURN
+            | VK_TAB
+            | VK_DELETE
+            | VK_LEFT
+            | VK_RIGHT
+            | VK_UP
+            | VK_DOWN
+            | VK_HOME
+            | VK_END
+            | VK_PRIOR
+            | VK_NEXT
+    )
+}
 
 /// Shared command IDs for the Windows taskbar `中`/`英` right-click menu.
 pub mod menu_cmd {
@@ -30,6 +101,8 @@ pub mod menu_cmd {
     pub const FUZZY_NONE: u32 = 2021;
     pub const FUZZY_COMMON: u32 = 2022;
     pub const FUZZY_ALL: u32 = 2023;
+    pub const LM_NGRAM: u32 = 2026;
+    pub const LM_NEURAL: u32 = 2027;
     pub const FULL_PUNCT: u32 = 2032;
     pub const OPEN_CONFIG_DIR: u32 = 2041;
     pub const EXIT: u32 = 2099;
@@ -73,6 +146,23 @@ impl FuzzyWire {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[repr(u8)]
+pub enum LmBackendWire {
+    Ngram = 0,
+    Neural = 1,
+}
+
+impl LmBackendWire {
+    fn from_u8(v: u8) -> io::Result<Self> {
+        match v {
+            0 => Ok(Self::Ngram),
+            1 => Ok(Self::Neural),
+            _ => Err(invalid_data("invalid LmBackendWire")),
+        }
+    }
+}
+
 /// Snapshot of live settings used to populate checkmarks in the taskbar `中`/`英` right-click menu.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct MenuStateWire {
@@ -81,6 +171,8 @@ pub struct MenuStateWire {
     /// Candidates per page (`5..=9`).
     pub page_size: u8,
     pub fuzzy: FuzzyWire,
+    pub lm_backend: LmBackendWire,
+    pub neural_available: bool,
     pub full_width_punct: bool,
 }
 
@@ -91,6 +183,8 @@ impl Default for MenuStateWire {
             page_keys: PageKeysWire::CommaPeriod,
             page_size: 7,
             fuzzy: FuzzyWire::None,
+            lm_backend: LmBackendWire::Ngram,
+            neural_available: false,
             full_width_punct: true,
         }
     }
@@ -801,6 +895,8 @@ pub fn encode_response(resp: &Response) -> io::Result<Vec<u8>> {
             e.u8(m.page_keys as u8);
             e.u8(m.page_size);
             e.u8(m.fuzzy as u8);
+            e.u8(m.lm_backend as u8);
+            e.bool(m.neural_available);
             e.bool(m.full_width_punct);
             e.finish()
         }
@@ -864,6 +960,8 @@ pub fn decode_response(buf: &[u8]) -> io::Result<Response> {
             page_keys: PageKeysWire::from_u8(d.u8()?)?,
             page_size: d.u8()?,
             fuzzy: FuzzyWire::from_u8(d.u8()?)?,
+            lm_backend: LmBackendWire::from_u8(d.u8()?)?,
+            neural_available: d.bool()?,
             full_width_punct: d.bool()?,
         }),
         _ => return Err(invalid_data("unknown Response tag")),
@@ -982,6 +1080,8 @@ mod tests {
                 page_keys: PageKeysWire::Both,
                 page_size: 9,
                 fuzzy: FuzzyWire::Common,
+                lm_backend: LmBackendWire::Neural,
+                neural_available: true,
                 full_width_punct: false,
             }),
         ];

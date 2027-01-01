@@ -3,6 +3,7 @@
 
 mod lattice;
 mod mix;
+mod neural_search;
 mod search;
 #[cfg(test)]
 mod tests;
@@ -12,10 +13,12 @@ use crate::dict::{EnDict, ZhDict};
 use crate::format::FastHashMap;
 use crate::lm::StaticLm;
 use crate::memory::{Lang, LearnedSegment, MemoryEvalCache, UserMemory};
+use crate::neural::{NeuralKvCache, NeuralLm};
 use crate::syllable::SyllableId;
 use crate::symbols::SymbolTable;
 use std::cell::RefCell;
 use std::collections::BinaryHeap;
+use std::sync::Mutex;
 use std::time::Instant;
 
 use self::search::{AStarNode, DpState, IncomingArc, LayerStateSnap, PrevContext};
@@ -74,6 +77,39 @@ thread_local! {
     static DECODE_WS: RefCell<DecodeWorkspace> = RefCell::new(DecodeWorkspace::default());
 }
 
+/// Process-wide shared Radix KV-Cache (`0` bytes allocated until `LmBackend::Neural` runs).
+/// Shared across `mei-server` client pipe threads & UI thread so memory stays strictly bounded
+/// to one single `~22 MiB` cache regardless of open application windows and cross-thread warmups hit.
+static NEURAL_KV_WS: Mutex<NeuralKvCache> = Mutex::new(NeuralKvCache::new());
+
+/// Selectable language-model scoring backend.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum LmBackend {
+    /// Default zero-copy 3-gram FST (`zh_lm.meilm`).
+    #[default]
+    Ngram,
+    /// Pure single-character `Mei-15M` (`Qwen3`) neural causal LM (`zh_neural.gguf`).
+    Neural,
+}
+
+impl LmBackend {
+    #[inline]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Ngram => "ngram",
+            Self::Neural => "neural",
+        }
+    }
+
+    pub fn parse(raw: &str) -> Option<Self> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "ngram" | "3gram" | "3-gram" | "static" | "default" => Some(Self::Ngram),
+            "neural" | "mei-15m" | "mei15m" | "qwen3" | "gguf" => Some(Self::Neural),
+            _ => None,
+        }
+    }
+}
+
 /// Stack-inlined syllable list (max 8 syllables, matching `walk_zh_dict` depth cap)
 /// eliminating per-edge `Vec<SyllableId>` heap allocations during lattice construction.
 #[derive(Debug, Clone, Copy)]
@@ -110,6 +146,8 @@ impl SmallSyls {
 #[derive(Debug, Clone)]
 pub struct DecoderConfig {
     pub dag: DagConfig,
+    /// Active language-model backend (`Ngram` default vs `Neural` `Mei-15M`).
+    pub lm_backend: LmBackend,
     /// Beam width kept at each byte position during Forward Viterbi.
     pub beam_width: usize,
     /// Number of full-sentence paths extracted via Backward A*.
@@ -138,6 +176,7 @@ impl Default for DecoderConfig {
     fn default() -> Self {
         Self {
             dag: DagConfig::default(),
+            lm_backend: LmBackend::Ngram,
             beam_width: 12,
             nbest_sentences: 2,
             code_switch_penalty: -2.2,
@@ -239,6 +278,7 @@ pub struct Lexicon<'a> {
     pub ext_zhs: &'a [ZhDict],
     pub en: Option<&'a EnDict>,
     pub lm: Option<&'a StaticLm>,
+    pub neural_lm: Option<&'a NeuralLm>,
     pub symbols: Option<&'a SymbolTable>,
 }
 
@@ -251,7 +291,7 @@ pub fn decode(
     memory: &UserMemory,
     cfg: &DecoderConfig,
 ) -> DecodeResult {
-    decode_with_history(input, prev_context.as_slice(), lex, memory, cfg)
+    decode_with_context(input, prev_context.as_slice(), "", lex, memory, cfg)
 }
 
 /// Decodes `input` conditioned on up to the last two confirmed preceding words
@@ -260,6 +300,19 @@ pub fn decode(
 pub fn decode_with_history(
     input: &str,
     prev_history: &[(&str, Lang)],
+    lex: &Lexicon<'_>,
+    memory: &UserMemory,
+    cfg: &DecoderConfig,
+) -> DecodeResult {
+    decode_with_context(input, prev_history, "", lex, memory, cfg)
+}
+
+/// Decodes `input` conditioned on `prev_history` (for n-gram & user-bigram adaptation)
+/// and `context_text` (rolling multi-clause character history up to 224 tokens for `NeuralLm`).
+pub fn decode_with_context(
+    input: &str,
+    prev_history: &[(&str, Lang)],
+    context_text: &str,
     lex: &Lexicon<'_>,
     memory: &UserMemory,
     cfg: &DecoderConfig,
@@ -304,10 +357,30 @@ pub fn decode_with_history(
     let mem_cache = memory.eval_cache();
     let (mut candidates, lattice_edges, top_trace) = DECODE_WS.with(|cell| {
         if let Ok(mut ws) = cell.try_borrow_mut() {
-            decode_with_workspace(raw_input, eff_input, prev_history, lex, memory, &mem_cache, cfg, &mut ws)
+            decode_with_workspace(
+                raw_input,
+                eff_input,
+                prev_history,
+                context_text,
+                lex,
+                memory,
+                &mem_cache,
+                cfg,
+                &mut ws,
+            )
         } else {
             let mut ws = DecodeWorkspace::default();
-            decode_with_workspace(raw_input, eff_input, prev_history, lex, memory, &mem_cache, cfg, &mut ws)
+            decode_with_workspace(
+                raw_input,
+                eff_input,
+                prev_history,
+                context_text,
+                lex,
+                memory,
+                &mem_cache,
+                cfg,
+                &mut ws,
+            )
         }
     });
 
@@ -327,11 +400,32 @@ pub fn decode_with_history(
     }
 }
 
+/// Pre-allocates and binds the shared `NeuralKvCache` when `NeuralLm` is loaded so the first
+/// live keystroke never pays `17 MiB` buffer page-fault latency inside `decode_with_context`.
+pub(crate) fn bind_neural_cache(neural_lm: &NeuralLm) {
+    if let Ok(mut kv_cache) = NEURAL_KV_WS.lock() {
+        kv_cache.bind(neural_lm);
+    }
+}
+
+/// Pre-warms `context_text` into the shared `NeuralKvCache` during post-commit idle gaps
+/// (`docs/mei-lm-v3-training-spec.md` §1.3) so the next keystroke starts with history KV ready.
+pub fn warm_neural_context(neural_lm: &NeuralLm, context_text: &str) {
+    if context_text.is_empty() {
+        return;
+    }
+    let toks = neural_lm.encode(context_text);
+    if let Ok(mut kv_cache) = NEURAL_KV_WS.lock() {
+        let _ = kv_cache.prepare_context(neural_lm, &toks);
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn decode_with_workspace(
     raw_input: &str,
     eff_input: &str,
     prev_history: &[(&str, Lang)],
+    context_text: &str,
     lex: &Lexicon<'_>,
     memory: &UserMemory,
     mem_cache: &MemoryEvalCache,
@@ -352,6 +446,28 @@ fn decode_with_workspace(
         &mut ws.prune_keep,
     );
     let lattice_edges = edges.len();
+
+    if cfg.lm_backend == LmBackend::Neural
+        && let Some(neural_lm) = lex.neural_lm
+    {
+        let mut kv_cache = NEURAL_KV_WS.lock().unwrap_or_else(|e| e.into_inner());
+        let (candidates, top_trace) = neural_search::decode_neural_with_workspace(
+            raw_input,
+            eff_input,
+            prev_history,
+            context_text,
+            neural_lm,
+            &edges,
+            lex,
+            memory,
+            mem_cache,
+            cfg,
+            ws,
+            &mut kv_cache,
+        );
+        return (candidates, lattice_edges, top_trace);
+    }
+
     let init_ctx = PrevContext::from_history(prev_history, lex.lm, memory);
 
     let nbest_paths =

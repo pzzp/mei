@@ -8,14 +8,15 @@ use std::mem::ManuallyDrop;
 use std::rc::Rc;
 use std::sync::{Arc, Mutex};
 
-use mei_ipc::{InputModeWire, KeyModifiers, KeyResponse, MenuStateWire, menu_cmd};
+use mei_ipc::{
+    InputModeWire, KeyModifiers, KeyResponse, MenuStateWire, is_shift_vk, menu_cmd,
+};
 use windows::Win32::Foundation::{E_INVALIDARG, FALSE, LPARAM, TRUE, WPARAM};
 use windows::Win32::System::Com::{CLSCTX_INPROC_SERVER, CoCreateInstance};
 use windows::Win32::System::Variant::{VARIANT, VT_I4};
 use windows::Win32::UI::Input::KeyboardAndMouse::{
-    GetKeyState, GetKeyboardState, ToUnicode, VK_BACK, VK_CAPITAL, VK_CONTROL, VK_LBUTTON,
-    VK_LCONTROL, VK_LMENU, VK_LSHIFT, VK_LWIN, VK_MBUTTON, VK_MENU, VK_RBUTTON, VK_RCONTROL,
-    VK_RMENU, VK_RSHIFT, VK_RWIN, VK_SHIFT,
+    GetKeyState, GetKeyboardState, ToUnicode, VK_CAPITAL, VK_CONTROL, VK_LBUTTON, VK_LCONTROL,
+    VK_LMENU, VK_LWIN, VK_MBUTTON, VK_MENU, VK_RBUTTON, VK_RCONTROL, VK_RMENU, VK_RWIN, VK_SHIFT,
 };
 use windows::Win32::UI::TextServices::{
     CLSID_TF_CategoryMgr, GUID_COMPARTMENT_EMPTYCONTEXT,
@@ -34,17 +35,13 @@ use windows::Win32::UI::TextServices::{
 use windows_core::{BOOL, Error, GUID, IUnknown, IUnknownImpl, Interface, Ref, Result, implement};
 
 use crate::display_attr::{MeiDisplayAttributeInfo, MeiEnumDisplayAttributeInfo};
-use crate::edit_session::{ApplyKeyEditSession, CommittedSpan, EndEditAction, TF_INVALID_GUIDATOM};
+use crate::edit_session::{ApplyKeyEditSession, TF_INVALID_GUIDATOM};
 use crate::guids::{GUID_MEI_DISPLAY_ATTR_INPUT, GUID_MEI_DISPLAY_ATTR_LOCKED};
 use crate::ipc_client::IpcClient;
 use crate::lang_bar::{LangBarCallbacks, LangBarState, MeiLangBarButton, notify_lang_bar_sinks};
+use crate::span_tracker::{CommittedSpan, EndEditAction};
 use crate::ui_element::{CandidateSnapshot, MeiCandidateListUIElement};
 use crate::{catch_unwind_bool, catch_unwind_res, dll_add_ref, dll_release, lock_or_recover};
-
-#[inline]
-fn is_shift_vk(vk: u16) -> bool {
-    vk == VK_SHIFT.0 || vk == VK_LSHIFT.0 || vk == VK_RSHIFT.0
-}
 
 #[inline]
 fn is_any_mouse_button_down() -> bool {
@@ -76,9 +73,10 @@ struct ServiceState {
     /// Set when `OnTestKeyUp(VK_SHIFT)` already executed the bare-Shift toggle so the
     /// immediately following `OnKeyUp(VK_SHIFT)` returns `TRUE` with zero extra IPC.
     shift_up_handled: bool,
-    /// Stashed `KeyResponse` from the single key execution in `OnTestKeyDown` so `OnKeyDown`
-    /// applies the document edit session strictly in `OnKeyDown` with zero second IPC.
-    pending_key_response: Option<(u16, KeyResponse)>,
+    /// Stashed `(vk, lparam, KeyResponse)` from the single key execution in `OnTestKeyDown` so
+    /// an immediately following `OnKeyDown` for the same physical keystroke either applies the
+    /// document edit session (`eaten`) or returns `FALSE` (`!eaten`) with zero duplicate IPC.
+    pending_key_response: Option<(u16, isize, KeyResponse)>,
     /// Last popup anchor `(left, top, bottom, dpi)` sent via `UpdateCaretRect` during the
     /// active composition; suppresses redundant IPCs & repaints when only `right` grows.
     last_caret_anchor: Option<(i32, i32, i32, u32)>,
@@ -236,26 +234,48 @@ impl MeiTextService_Impl {
         self.advise_text_edit_sink(top_ctx);
     }
 
-    fn report_key_backspace(&self) {
-        if let Some(span) = lock_or_recover(&self.committed_span).as_mut() {
-            span.reported_deleted = span.reported_deleted.saturating_add(1);
-        }
-        lock_or_recover(&self.state).ipc.committed_backspace(1);
-    }
-
-    fn handle_unconsumed_keydown(&self, vk: u16, modifiers: KeyModifiers) {
-        if vk == VK_BACK.0
-            && !modifiers.shift()
+    fn handle_unconsumed_keydown(
+        &self,
+        context: &ITfContext,
+        vk: u16,
+        ch: Option<char>,
+        modifiers: KeyModifiers,
+        input_mode: InputModeWire,
+    ) {
+        if input_mode == InputModeWire::Zh
             && !modifiers.has_shortcut_mod()
-            && lock_or_recover(&self.composition).is_none()
+            && ch.is_some_and(|c| !c.is_control())
+            && lock_or_recover(&self.state).text_edit_sink_ctx.as_ref() != Some(context)
         {
-            self.report_key_backspace();
-        } else if vk != VK_BACK.0 && !is_shift_vk(vk) && !modifiers.has_shortcut_mod() {
-            *lock_or_recover(&self.committed_span) = None;
+            self.advise_text_edit_sink(Some(context.clone()));
+        }
+        let has_edit_sink =
+            lock_or_recover(&self.state).text_edit_sink_ctx.as_ref() == Some(context);
+        let composing = lock_or_recover(&self.composition).is_some();
+        let action = CommittedSpan::on_unconsumed_keydown(
+            &mut lock_or_recover(&self.committed_span),
+            composing,
+            has_edit_sink,
+            input_mode,
+            vk,
+            ch,
+            modifiers,
+        );
+        match action {
+            EndEditAction::None => {}
+            EndEditAction::CommittedBackspace(n) => {
+                lock_or_recover(&self.state).ipc.committed_backspace(n);
+            }
+            EndEditAction::ContextReset => {
+                lock_or_recover(&self.state).ipc.context_reset();
+            }
         }
     }
 
     fn apply_key_response(&self, context: &ITfContext, kr: KeyResponse) {
+        if kr.input_mode == InputModeWire::En {
+            *lock_or_recover(&self.committed_span) = None;
+        }
         self.sync_input_mode_ui(kr.input_mode);
         let composing = kr.preedit.is_some();
         let has_composition = lock_or_recover(&self.composition).is_some();
@@ -665,13 +685,15 @@ impl ITfKeyEventSink_Impl for MeiTextService_Impl {
                 return Ok(FALSE);
             }
 
-            // Defensive flush if a non-standard host skipped `OnKeyDown` after `OnTestKeyDown`.
+            // Defensive flush if a non-standard host skipped `OnKeyDown` after `OnTestKeyDown -> TRUE`.
             let stale_kr = {
                 let mut st = lock_or_recover(&self.state);
                 st.shift_up_handled = false;
-                st.pending_key_response.take()
+                st.pending_key_response
+                    .take()
+                    .and_then(|(_, _, kr)| kr.eaten.then_some(kr))
             };
-            if let Some((_, kr)) = stale_kr {
+            if let Some(kr) = stale_kr {
                 self.apply_key_response(context, kr);
             }
 
@@ -679,9 +701,9 @@ impl ITfKeyEventSink_Impl for MeiTextService_Impl {
             let modifiers = extract_modifiers_keydown(lparam);
             let ch = translate_key_char(vk, lparam, modifiers);
 
-            // Execute the key once here so `OnKeyDown` avoids a redundant second IPC,
-            // while stashing the `KeyResponse` so document edits still happen strictly inside
-            // `OnKeyDown` per the TSF `ITfKeyEventSink` contract.
+            // Execute the key once here so `OnKeyDown` never sends a redundant second IPC,
+            // while stashing `(vk, lparam, kr)` so `eaten` document edits still run strictly inside
+            // `OnKeyDown` and `!eaten` keys are never re-dispatched if the host also calls `OnKeyDown`.
             let Some(kr) = lock_or_recover(&self.state)
                 .ipc
                 .send_key_event(vk, ch, modifiers, false)
@@ -690,15 +712,12 @@ impl ITfKeyEventSink_Impl for MeiTextService_Impl {
             };
 
             self.sync_input_mode_ui(kr.input_mode);
-
-            if kr.eaten {
-                lock_or_recover(&self.state).pending_key_response = Some((vk, kr));
-                return Ok(TRUE);
+            let eaten = kr.eaten;
+            if !eaten {
+                self.handle_unconsumed_keydown(context, vk, ch, modifiers, kr.input_mode);
             }
-
-            self.handle_unconsumed_keydown(vk, modifiers);
-
-            Ok(FALSE)
+            lock_or_recover(&self.state).pending_key_response = Some((vk, lparam.0, kr));
+            Ok(BOOL::from(eaten))
         })
     }
 
@@ -716,13 +735,16 @@ impl ITfKeyEventSink_Impl for MeiTextService_Impl {
                 let mut st = lock_or_recover(&self.state);
                 st.shift_up_handled = false;
                 match st.pending_key_response.take() {
-                    Some((pvk, kr)) if pvk == vk => Some(kr),
+                    Some((pvk, plp, kr)) if pvk == vk && (kr.eaten || plp == lparam.0) => Some(kr),
                     _ => None,
                 }
             };
             if let Some(kr) = stashed {
-                self.apply_key_response(context, kr);
-                return Ok(TRUE);
+                let eaten = kr.eaten;
+                if eaten {
+                    self.apply_key_response(context, kr);
+                }
+                return Ok(BOOL::from(eaten));
             }
 
             // Fallback when a host calls `OnKeyDown` directly without `OnTestKeyDown`.
@@ -737,9 +759,10 @@ impl ITfKeyEventSink_Impl for MeiTextService_Impl {
             };
 
             let eaten = kr.eaten;
+            let input_mode = kr.input_mode;
             self.apply_key_response(context, kr);
             if !eaten {
-                self.handle_unconsumed_keydown(vk, modifiers);
+                self.handle_unconsumed_keydown(context, vk, ch, modifiers, input_mode);
             }
             Ok(BOOL::from(eaten))
         })
@@ -760,6 +783,16 @@ impl ITfKeyEventSink_Impl for MeiTextService_Impl {
             }
 
             let vk = (wparam.0 & 0xFFFF) as u16;
+            {
+                let mut st = lock_or_recover(&self.state);
+                if st
+                    .pending_key_response
+                    .as_ref()
+                    .is_some_and(|(_, _, kr)| !kr.eaten)
+                {
+                    st.pending_key_response = None;
+                }
+            }
             if !is_shift_vk(vk) {
                 return Ok(FALSE);
             }
@@ -797,6 +830,16 @@ impl ITfKeyEventSink_Impl for MeiTextService_Impl {
             }
 
             let vk = (wparam.0 & 0xFFFF) as u16;
+            {
+                let mut st = lock_or_recover(&self.state);
+                if st
+                    .pending_key_response
+                    .as_ref()
+                    .is_some_and(|(_, _, kr)| !kr.eaten)
+                {
+                    st.pending_key_response = None;
+                }
+            }
             if !is_shift_vk(vk) {
                 return Ok(FALSE);
             }
@@ -962,15 +1005,26 @@ impl ITfTextEditSink_Impl for MeiTextService_Impl {
         peditrecord: Ref<ITfEditRecord>,
     ) -> Result<()> {
         catch_unwind_res(|| {
+            {
+                let mut st = lock_or_recover(&self.state);
+                if st
+                    .pending_key_response
+                    .as_ref()
+                    .is_some_and(|(_, _, kr)| !kr.eaten)
+                {
+                    st.pending_key_response = None;
+                }
+            }
             if self.own_edit_depth.get() > 0 {
                 if let Some(span) = lock_or_recover(&self.committed_span).as_mut() {
                     span.awaiting_own_end_edit = false;
                 }
                 return Ok(());
             }
-            if lock_or_recover(&self.composition).is_some()
-                || lock_or_recover(&self.committed_span).is_none()
-            {
+            if lock_or_recover(&self.composition).is_some() {
+                return Ok(());
+            }
+            if lock_or_recover(&self.committed_span).is_none() {
                 return Ok(());
             }
             let (Ok(context), Ok(edit_record)) = (pic.ok(), peditrecord.ok()) else {

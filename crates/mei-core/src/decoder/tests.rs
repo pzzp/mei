@@ -297,6 +297,7 @@ fn b4_secondary_sentence_rule_and_en_prefix_guard() {
         ext_zhs: &[],
         en: Some(&en),
         lm: Some(&lm),
+        neural_lm: None,
         symbols: None,
     };
     let mem = UserMemory::in_memory(MemoryConfig::default());
@@ -348,6 +349,7 @@ fn ngram_hit_never_penalizes_uncalibrated_ext_word_supported_by_context() {
         ext_zhs: &ext_zhs,
         en: None,
         lm: Some(&lm),
+        neural_lm: None,
         symbols: None,
     };
     let mem = UserMemory::in_memory(MemoryConfig::default());
@@ -422,6 +424,7 @@ fn m2_user_dict_merge_preserves_calibrated_static_score_and_prune_uses_lm() {
         ext_zhs: &[],
         en: None,
         lm: Some(&lm_boost),
+        neural_lm: None,
         symbols: None,
     };
     let cfg = DecoderConfig {
@@ -466,6 +469,7 @@ fn m3_lm_oov_single_char_tombstone_demotes_and_keeps_reading_adj_clean() {
         ext_zhs: &[],
         en: None,
         lm: Some(&lm),
+        neural_lm: None,
         symbols: None,
     };
     let mut mem = UserMemory::in_memory(MemoryConfig::default());
@@ -526,6 +530,7 @@ fn m4_top_trace_aligns_on_raw_ascii_supplemental_winner_and_disable_flag() {
         ext_zhs: &[],
         en: None,
         lm: Some(&lm),
+        neural_lm: None,
         symbols: None,
     };
     let mem = UserMemory::in_memory(MemoryConfig::default());
@@ -602,6 +607,7 @@ fn uppercase_oov_does_not_swallow_following_pinyin_and_populates_segment_spans()
         ext_zhs: &[],
         en: Some(&en),
         lm: Some(&lm),
+        neural_lm: None,
         symbols: None,
     };
     let mem = UserMemory::in_memory(MemoryConfig::default());
@@ -665,6 +671,7 @@ fn m5_backward_suffix_scores_english_tail_without_zh_to_en_penalty() {
         ext_zhs: &[],
         en: Some(&en),
         lm: None,
+        neural_lm: None,
         symbols: None,
     };
     let mem = UserMemory::in_memory(MemoryConfig::default());
@@ -677,5 +684,35 @@ fn m5_backward_suffix_scores_english_tail_without_zh_to_en_penalty() {
         pos_yong < pos_yongru,
         "prefix followed by English suffix must not suffer fake Zh->En penalty in suffix_h: {:?}",
         res.candidates.iter().map(|c| (&c.text, c.score)).collect::<Vec<_>>()
+    );
+}
+
+#[test]
+fn calibrated_zh_dict_marginalizes_uninterned_polyphones_without_prefix_collision() {
+    // `make_zh_dict` appends every posting string at a distinct `str_off` without interning.
+    // Even without `StaticLm`, `ZhDict` must recover `reading_adj = -ln(2)` on `"处"` (`chu` / `cu`).
+    let zh = make_zh_dict(
+        &[("处", "chu", -8.0), ("处", "cu", -8.0)],
+        FLAG_LM_CALIBRATED,
+    );
+    let lex = Lexicon {
+        sys_zh: &zh,
+        ext_zhs: &[],
+        en: None,
+        lm: None,
+        neural_lm: None,
+        symbols: None,
+    };
+    let mem = UserMemory::in_memory(MemoryConfig::default());
+    let cfg = DecoderConfig {
+        include_trace: true,
+        ..Default::default()
+    };
+    let res = decode("chu", None, &lex, &mem, &cfg);
+    assert_eq!(res.candidates[0].text, "处");
+    assert!(
+        (res.top_trace[0].reading_adj - (-std::f32::consts::LN_2)).abs() < 0.02,
+        "uninterned calibrated polyphone must marginalize to -ln(2), got {}",
+        res.top_trace[0].reading_adj
     );
 }

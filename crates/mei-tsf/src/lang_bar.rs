@@ -12,7 +12,7 @@ use std::ptr;
 use std::rc::Rc;
 use std::sync::Mutex;
 
-use mei_ipc::{FuzzyWire, InputModeWire, MenuStateWire, PageKeysWire, menu_cmd};
+use mei_ipc::{FuzzyWire, InputModeWire, LmBackendWire, MenuStateWire, PageKeysWire, menu_cmd};
 use windows::Win32::Foundation::{COLORREF, E_FAIL, E_INVALIDARG, E_POINTER, POINT, RECT, TRUE};
 use windows::Win32::Graphics::Gdi::{
     ANTIALIASED_QUALITY, BI_RGB, BITMAPINFO, BITMAPINFOHEADER, CLIP_DEFAULT_PRECIS, CreateBitmap,
@@ -26,8 +26,8 @@ use windows::Win32::UI::TextServices::{
     ITfLangBarItemSink, ITfMenu, ITfSource, ITfSource_Impl, TF_LANGBARITEMINFO, TF_LBI_CLK_LEFT,
     TF_LBI_CLK_RIGHT, TF_LBI_ICON, TF_LBI_STATUS, TF_LBI_STATUS_HIDDEN, TF_LBI_STYLE_BTN_BUTTON,
     TF_LBI_STYLE_BTN_MENU, TF_LBI_STYLE_SHOWNINTRAY, TF_LBI_STYLE_TEXTCOLORICON, TF_LBI_TEXT,
-    TF_LBI_TOOLTIP, TF_LBMENUF_CHECKED, TF_LBMENUF_RADIOCHECKED, TF_LBMENUF_SEPARATOR,
-    TF_LBMENUF_SUBMENU, TfLBIClick,
+    TF_LBI_TOOLTIP, TF_LBMENUF_CHECKED, TF_LBMENUF_GRAYED, TF_LBMENUF_RADIOCHECKED,
+    TF_LBMENUF_SEPARATOR, TF_LBMENUF_SUBMENU, TfLBIClick,
 };
 use windows::Win32::UI::WindowsAndMessaging::{CreateIconIndirect, HICON, ICONINFO};
 use windows_core::{
@@ -389,6 +389,32 @@ impl ITfLangBarItemButton_Impl for MeiLangBarButton_Impl {
                         0
                     },
                 );
+            }
+
+            if let Some(sub) = add_tf_submenu(menu, "语言模型") {
+                add_tf_item(
+                    &sub,
+                    menu_cmd::LM_NGRAM,
+                    "3-gram 统计模型 (默认)",
+                    if ms.lm_backend == LmBackendWire::Ngram {
+                        TF_LBMENUF_RADIOCHECKED
+                    } else {
+                        0
+                    },
+                );
+                let (neural_label, neural_flags) = if ms.neural_available {
+                    (
+                        "Mei-15M 神经语言模型",
+                        if ms.lm_backend == LmBackendWire::Neural {
+                            TF_LBMENUF_RADIOCHECKED
+                        } else {
+                            0
+                        },
+                    )
+                } else {
+                    ("Mei-15M 神经语言模型 (未安装 zh_neural.gguf)", TF_LBMENUF_GRAYED)
+                };
+                add_tf_item(&sub, menu_cmd::LM_NEURAL, neural_label, neural_flags);
             }
 
             add_tf_separator(menu);

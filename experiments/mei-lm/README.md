@@ -1,20 +1,23 @@
-# Mei-LM Experiment: Custom Ultra-Light IME Language Model (`Mei-Qwen3-36M`)
+# Mei-LM (`Mei-15M` v3): Pure Single-Character IME Language Model Pipeline
 
-End-to-end reproducible experiment training a purpose-built **36.38M-parameter** Chinese + ZH/EN code-mixed causal language model (`Qwen3` GQA architecture + 16,000 char-level Chinese / English-code SentencePiece vocabulary) for ultra-low-latency IME contextual reranking on both laptop CPUs and desktop GPUs via `llama.cpp` GGUF.
+End-to-end training, 4D tree-masked exact cross-tokenizer distillation, GGUF quantization, and 71-case IME benchmark pipeline for **`Mei-15M`** (`14,425,856` params: `12L × 256D × 1024 FF`, GQA `4Q:2KV`, `head_dim = 64`, QK-Norm, SwiGLU, RoPE, tied `10,240` BMP single-char + byte-fallback SentencePiece `CHAR` vocabulary).
 
-See [REPORT.md](./REPORT.md) for the complete training curve, 71-case IME accuracy breakdown, and CPU/GPU latency comparison against `mei-core` 3-gram, `RWKV7-0.1B`, `Gemma-3-270M`, `Qwen3-0.6B-Base`, and `MiniMind2-26M`.
+- Mathematical specification & verification gates: [`docs/mei-lm-v3-training-spec.md`](../../docs/mei-lm-v3-training-spec.md)
+- Runtime context & cross-platform deployment architecture: [`docs/neural-lm-architecture.md`](../../docs/neural-lm-architecture.md)
+- Stage 1 full pretraining & 71-case benchmark report: [`REPORT.md`](./REPORT.md)
 
 ## Pipeline Overview
 
-1. **Corpus preparation** ([prepare_data.py](./prepare_data.py)):
-   - Curates open Chinese + colloquial Q&A + dialogue/coding corpora (`Zhihu-KOL`, `smoltalk-chinese`, `Fineweb-Edu-Chinese-V2.1` `4_5` & `3_4`) into 32 shuffled buckets with deterministic 99% / 1% document-level train/val split.
-2. **Tokenizer** ([train_tokenizer.py](./train_tokenizer.py)):
-   - Trains a 16,000-vocab SentencePiece Unigram tokenizer (`add_dummy_prefix=False`, `byte_fallback=True`, `identity` normalization) with **0 multi-char CJK tokens**, **100% single-token coverage of the top 7,500 standard Chinese characters**, and ~6k English/code subwords.
-3. **Binary encoding** ([tokenize_corpus.py](./tokenize_corpus.py)):
-   - Parallel document-shuffled encoding into `uint16` memmap binaries (`data/train.bin`, `data/val.bin`).
-4. **Pretraining** ([train_qwen3_mini.py](./train_qwen3_mini.py)):
-   - Trains `Mei-Qwen3-36M` (`10L × 512D × 1408 FF`, GQA `8Q:2KV`, QK-Norm, SwiGLU, RoPE, tied 16k embeddings) in BF16 with FlashAttention SDPA + `torch.compile` + cosine LR decay, logging periodic held-out perplexity and live IME probes.
-5. **GGUF export & quantization** ([export_gguf.py](./export_gguf.py)):
-   - Exports HuggingFace checkpoint to F16 GGUF (setting `tokenizer.ggml.add_space_prefix=False` for bit-exact Python/C++ tokenization parity) and quantizes to `Q8_0` and `Q4_K_M` via `llama-quantize`.
-6. **Unified 71-case IME benchmark** ([eval_ime_bench.cpp](./eval_ime_bench.cpp), [run_all_evals.sh](./run_all_evals.sh)):
-   - Evaluates 5 suites (single-char context, full-sentence rerank incl. all 4 `mei-cli eval` misses, 2-char homophones, user trailing-prefix/jianpin, and 20 strictly unseen generalization cases) plus synced CPU-4T & GPU Trie-collapsed latency.
+1. **Raw data download** ([`download_data.py`](./download_data.py)):
+   - Downloads open Chinese Q&A + coding/everyday Parquet shards (`Zhihu-KOL`, `smoltalk-chinese`, `Fineweb-Edu-Chinese-V2.1`) and `8105.dict.yaml`.
+2. **NFC cleanup, zero-leakage split & CJK-ASCII zero-space augmentation** ([`prepare_data.py`](./prepare_data.py)):
+   - Applies Unicode `NFC` normalization and `U+2581 -> ' '`, enforces `FineWeb-Edu <= 21.5%`, groups `Zhihu-KOL` multi-answer rows by shared question `INSTRUCTION` for `0.00%` train/val text leakage, strips single padding spaces between CJK and ASCII alnum (`p = 0.65`), emits mutually-exclusive 50/50 terminated vs incomplete `<BOS>` short utterances, and exports `char_counts.json`.
+3. **Deterministic `10,240` pure single-char BMP tokenizer** ([`train_tokenizer.py`](./train_tokenizer.py)):
+   - Trains `SentencePiece(model_type="char", vocab_size=10240, byte_fallback=True)` with **0 multi-char pieces**, **0 non-BMP single tokens**, **100% coverage of `8105 ∪ Qwen3` BMP Hanzi + 95 printable ASCII**, and exports the 128 KB `bmp_to_id.bin` $O(1)$ lookup table (`0 / 63,488` mismatches across Python SentencePiece, `BMP_TO_ID`, and C++ `llama_tokenize`).
+4. **Character-level clause splitting & `<BOS>` block packing** ([`tokenize_corpus.py`](./tokenize_corpus.py)):
+   - Splits long documents at character-level clause boundaries without appending fake mid-document `<EOS>` and packs `<BOS>`-prefixed segments via Best-Fit + in-RAM global shuffle into single-array `uint16[N_blocks, 256]` binaries (`train_blocks.bin`, `val_blocks.bin`).
+5. **Stage 1 calibrated pretraining** ([`train_qwen3_mini.py`](./train_qwen3_mini.py)):
+   - Trains `Mei-15M` with online 4D block-diagonal causal masking, untruncated symmetric 391-syllable equivalence-bucket CE (`SyllableBucketLoss`, Fisher-consistent proper scoring rule, weight `0.20`), and training-only `t+2` `MTPHead` (weight `0.10`).
+6. **Stage 2 4D tree-masked exact crossing-cover distillation** ([`train_distill.py`](./train_distill.py), [`run_colab_v2.sh`](./run_colab_v2.sh), [`colab_mei_15m_kd.ipynb`](./colab_mei_15m_kd.ipynb)):
+   - Single-pass Teacher Prefix Trie forward (`T = 1.0`) with full log-evidence convex combination (`alpha_i = softmax(tilde_ell_i)`), Laplace-smoothed causal byte-overhang projection (`Pi_psi`), Rao-Blackwellized Syllable Soft-KL (`0.20`), and ground-truth CE (`0.05`).
+7. **GGUF export & 71-case IME benchmark** ([`export_gguf.py`](./export_gguf.py), [`eval_ime_bench.cpp`](./eval_ime_bench.cpp), [`run_all_evals.sh`](./run_all_evals.sh)).

@@ -10,7 +10,7 @@ use crossterm::execute;
 use crossterm::terminal::{
     disable_raw_mode, enable_raw_mode, EnterAlternateScreen, LeaveAlternateScreen,
 };
-use mei_core::decoder::CandidateKind;
+use mei_core::decoder::{CandidateKind, LmBackend};
 use mei_core::memory::Lang;
 use mei_core::session::{Engine, InputMode, Session};
 use mei_core::syllable::FuzzyFlags;
@@ -69,6 +69,7 @@ impl TuiApp {
     fn new(engine: Engine) -> Self {
         let config = ServerConfig {
             fuzzy: engine.config.dag.fuzzy,
+            lm_backend: engine.lm_backend(),
             ..ServerConfig::default()
         };
         let mut dispatcher = ServerDispatcher::with_config(engine, config, None);
@@ -109,27 +110,28 @@ impl TuiApp {
         let alt = key.modifiers.contains(KeyModifiers::ALT);
 
         // TUI-only shell commands (quit / clear / forget alias / telemetry / live toggles).
-        if ctrl && !alt {
-            if let KeyCode::Char(c) = key.code {
-                match c.to_ascii_lowercase() {
-                    'c' | 'q' => {
-                        self.should_quit = true;
-                        return;
-                    }
-                    'l' => {
-                        self.document.clear();
-                        self.dispatcher.handle(Request::ContextReset {
-                            session_id: self.session_id,
-                        });
-                        self.status_toast = "已清空文本区".into();
-                        return;
-                    }
-                    'd' => {
-                        self.forget_highlighted();
-                        return;
-                    }
-                    _ => {}
+        if ctrl
+            && !alt
+            && let KeyCode::Char(c) = key.code
+        {
+            match c.to_ascii_lowercase() {
+                'c' | 'q' => {
+                    self.should_quit = true;
+                    return;
                 }
+                'l' => {
+                    self.document.clear();
+                    self.dispatcher.handle(Request::ContextReset {
+                        session_id: self.session_id,
+                    });
+                    self.status_toast = "已清空文本区".into();
+                    return;
+                }
+                'd' => {
+                    self.forget_highlighted();
+                    return;
+                }
+                _ => {}
             }
         }
         if !ctrl && !alt {
@@ -201,6 +203,30 @@ impl TuiApp {
                         "手误容错：{}",
                         if enabled { "开启" } else { "关闭" }
                     );
+                    return;
+                }
+                KeyCode::F(5) => {
+                    if !self.engine().has_neural_lm() {
+                        self.status_toast =
+                            "未检测到 zh_neural.gguf — 请放入 data/compiled/zh_neural.gguf 或传 --neural-model".into();
+                        return;
+                    }
+                    let next = match self.engine().lm_backend() {
+                        LmBackend::Ngram => LmBackend::Neural,
+                        LmBackend::Neural => LmBackend::Ngram,
+                    };
+                    let mut cfg = self.dispatcher.config().clone();
+                    cfg.lm_backend = next;
+                    self.dispatcher.apply_config(cfg);
+                    let actual = self.engine().lm_backend();
+                    self.status_toast = if actual != next {
+                        "神经语言模型加载失败 — 已保持 3-gram 统计模型".into()
+                    } else {
+                        match actual {
+                            LmBackend::Ngram => "语言模型已切换为：3-gram 统计模型 (默认)".into(),
+                            LmBackend::Neural => "语言模型已切换为：Mei-15M 神经语言模型".into(),
+                        }
+                    };
                     return;
                 }
                 _ => {}
@@ -465,8 +491,12 @@ fn draw_ui(f: &mut ratatui::Frame<'_>, app: &TuiApp) {
         InputMode::En => "EN 直出",
         InputMode::Zh => "全拼 + 中英混输",
     };
+    let lm_tag = match engine.lm_backend() {
+        LmBackend::Ngram => "3-gram",
+        LmBackend::Neural => "Mei-15M",
+    };
     let title = format!(
-        " MEI 输入法模拟器 [{mode_tag}]  |  主库: {} 词  扩展库: {}  用户记忆: {} 词 ",
+        " MEI 输入法模拟器 [{mode_tag} | {lm_tag}]  |  主库: {} 词  扩展库: {}  用户记忆: {} 词 ",
         engine.sys_zh.posting_count(),
         engine.ext_dict_names().len(),
         engine.memory().zh_word_count() + engine.memory().en_word_count(),
@@ -625,17 +655,26 @@ fn draw_ui(f: &mut ratatui::Frame<'_>, app: &TuiApp) {
             "常用"
         };
         let stats = Line::from(vec![
-            Span::styled(" 延迟: ", Style::default().fg(Color::DarkGray)),
+            Span::styled(" 模型: ", Style::default().fg(Color::DarkGray)),
+            Span::styled(
+                match engine.lm_backend() {
+                    LmBackend::Ngram => "3-gram",
+                    LmBackend::Neural => "Mei-15M",
+                },
+                Style::default().fg(Color::Cyan).add_modifier(Modifier::BOLD),
+            ),
+            Span::styled("  |  延迟: ", Style::default().fg(Color::DarkGray)),
             Span::styled(
                 format!("{} µs", session.last_elapsed_us()),
                 Style::default().fg(Color::Green).add_modifier(Modifier::BOLD),
             ),
             Span::styled(
                 format!(
-                    "  |  词图边数: {}  |  模糊音: {}  |  手误容错: {}  |  2-gram记忆: {}",
+                    "  |  词图边数: {}  |  模糊音: {}  |  手误容错: {}  |  上文窗: {} 字  |  2-gram记忆: {}",
                     session.last_lattice_edges(),
                     fuzzy_str,
                     if engine.config.dag.enable_typo_repair { "开" } else { "关" },
+                    session.neural_context().chars().count(),
                     engine.memory().bigram_count(),
                 ),
                 Style::default().fg(Color::Gray),
@@ -684,7 +723,7 @@ fn draw_ui(f: &mut ratatui::Frame<'_>, app: &TuiApp) {
 
     // 4. Footer Keybindings Help.
     let help = Paragraph::new(Line::from(Span::styled(
-        " Space/1-7 选词 | Enter 原文 | ↑↓/Tab 高亮 | ←→/Home/End 光标 | ,/./PgUp/PgDn 翻页 | Ctrl+Del/Ctrl+D 忘词 | F1 中英 | F2 遥测 | F3 模糊音 | F4 纠错 | Ctrl+L 清屏 | Ctrl+Q 退出 ",
+        " Space/1-7 选词 | Enter 原文 | ↑↓/Tab 高亮 | ←→/Home/End 光标 | ,/./PgUp/PgDn 翻页 | Ctrl+Del/Ctrl+D 忘词 | F1 中英 | F2 遥测 | F3 模糊音 | F4 纠错 | F5 切模型 | Ctrl+L 清屏 | Ctrl+Q 退出 ",
         Style::default().fg(Color::DarkGray),
     )))
     .block(Block::default().borders(Borders::ALL));
@@ -909,5 +948,14 @@ mod tests {
         assert!(app.document.is_empty());
         app.handle_key(press(KeyCode::Char(',')));
         assert_eq!(app.session().page(), 0);
+    }
+
+    #[test]
+    fn tui_f5_warns_when_neural_model_absent() {
+        let mut app = TuiApp::new(test_engine());
+        assert_eq!(app.engine().lm_backend(), LmBackend::Ngram);
+        app.handle_key(press(KeyCode::F(5)));
+        assert_eq!(app.engine().lm_backend(), LmBackend::Ngram);
+        assert!(app.status_toast.contains("zh_neural.gguf"));
     }
 }

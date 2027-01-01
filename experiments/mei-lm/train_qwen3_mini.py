@@ -1,16 +1,13 @@
 #!/usr/bin/env python3
-"""Stage 1 Pretraining for Mei-Qwen3 (v2: doc-boundary mask + homophone loss + optional MTP).
+"""Stage 1 Calibrated Pretraining for Mei-15M (`12L x 256D x 1024 FF`, GQA `4:2`, `V = 10,240`).
 
-Trains a pure single-char Chinese + English/code Qwen3ForCausalLM (default:
-`Mei-Qwen3-10M`: 8L x 256D x 768 FF, GQA 4Q:2KV, hd=64, V=12288 -> 9.44M params,
-~10.0 MB Q8_0 / ~5.6 MB Q4_K_M — 100% L3-cache resident on laptop CPUs).
-
-Improvements over v1:
-  - Strict 4D Document-Boundary Causal Mask + per-document reset RoPE `position_ids`
-  - Masks EOS -> next-doc BOS transitions (`ignore_index=-100`)
-  - Homophone-Focused auxiliary CE from `8105.dict.yaml` (`--homo-weight`)
-  - Lightweight training-only `t+2` MTP auxiliary head (`--mtp-weight`, stripped at export)
-  - Clean checkpoint resume (`--init-from`) & optional mirror dir (`--sync-dir`, e.g. Google Drive)
+Implements Sections 3, 4.3, 5.1, and 6 of `docs/mei-lm-v3-training-spec.md`:
+  - Reads `<BOS>`-anchored packed `train_blocks.bin` / `val_blocks.bin` (`uint16[N_blocks, 256]`)
+    with shuffled full-epoch permutations (zero mid-document `<BOS>`-less slices!).
+  - Online 4D block-diagonal causal mask + per-segment RoPE reset + strict `y` / `y2` masking.
+  - Untruncated symmetric 391-syllable Proper Scoring Rule (`SyllableBucketLoss`) + `t+2` MTP.
+  - `--self-test` verifies Section 6 Gates 1, 2, 3 (tokenizer invariants, `0.0` cross-doc leak,
+    `m-2/m-1` `y2` masking, and FP64 Fisher stationary-point gradient `< 1e-12`).
 """
 
 from __future__ import annotations
@@ -30,10 +27,10 @@ from transformers import Qwen3ForCausalLM
 
 from mei_lm_common import (
     DEFAULT_DICT_8105,
-    HomophoneLossHelper,
     MTPHead,
-    build_doc_causal_mask_and_pos,
+    SyllableBucketLoss,
     build_qwen3_student,
+    derive_block_mask_pos_targets,
     evaluate_val_loss,
     load_qwen3_clean,
     run_ime_probe,
@@ -52,37 +49,135 @@ def sync_dir_copy(src: Path, dst: Path | None) -> None:
     shutil.copytree(src, dst)
 
 
+def run_self_test(
+    model: Qwen3ForCausalLM,
+    syl_helper: SyllableBucketLoss,
+    mtp_head: MTPHead | None,
+    sp: spm.SentencePieceProcessor,
+    seq_len: int,
+    device: torch.device,
+) -> None:
+    print("=== RUNNING MEI-15M STAGE 1 VERIFICATION GATES (SECTION 6) ===", flush=True)
+    v_size = sp.vocab_size()
+    bos_id, eos_id, pad_id = sp.bos_id(), sp.eos_id(), sp.pad_id()
+
+    # Gate 1: Tokenizer invariants
+    n_char = n_byte = 0
+    for tid in range(v_size):
+        if sp.is_control(tid) or sp.is_unknown(tid):
+            continue
+        if sp.is_byte(tid):
+            n_byte += 1
+        else:
+            p = " " if sp.id_to_piece(tid) == "\u2581" else sp.id_to_piece(tid)
+            assert len(p) == 1 and ord(p) <= 0xFFFF, f"Invalid piece at {tid}: {p!r}"
+            n_char += 1
+    assert v_size == 10_240 and n_byte == 256 and n_char == 9_980
+    print(f"  [Gate 1 OK] vocab={v_size}, bmp_single_chars={n_char}, byte_pieces={n_byte}, multi_char=0")
+
+    # Gate 2: Block mask isolation + y/y2 boundary masking + PAD backward NaN immunity
+    x_a = torch.full((2, seq_len), pad_id, dtype=torch.long, device=device)
+    # Doc 1 occupies [0..79] (`m = 80`), Doc 2 occupies [80..199], PAD occupies [200..255]
+    x_a[:, 0] = bos_id
+    x_a[:, 1:79] = torch.randint(260, v_size, (2, 78), device=device)
+    x_a[:, 79] = eos_id
+    x_a[:, 80] = bos_id
+    x_a[:, 81:199] = torch.randint(260, v_size, (2, 118), device=device)
+    x_a[:, 199] = eos_id
+
+    x_b = x_a.clone()
+    x_b[:, 1:79] = torch.randint(260, v_size, (2, 78), device=device)
+
+    m_a, p_a, d_a, y_a, y2_a = derive_block_mask_pos_targets(x_a, bos_id=bos_id, pad_id=pad_id, dtype=torch.float32)
+    assert int(p_a[0, 0].item()) == 0 and int(p_a[0, 80].item()) == 0
+    assert int(y_a[0, 79].item()) == -100 and int(y_a[0, 199].item()) == -100
+    assert int(y2_a[0, 78].item()) == -100 and int(y2_a[0, 79].item()) == -100, "m-2/m-1 y2 mask failed!"
+    assert int(y2_a[0, 198].item()) == -100 and int(y2_a[0, 199].item()) == -100
+    assert bool((y_a[:, 200:] == -100).all()) and bool((y2_a[:, 200:] == -100).all())
+
+    raw = model._orig_mod if hasattr(model, "_orig_mod") else model
+    raw.eval()
+    with torch.no_grad():
+        lg_a = raw(input_ids=x_a, attention_mask=m_a, position_ids=p_a).logits
+        lg_b = raw(input_ids=x_b, attention_mask=m_a, position_ids=p_a).logits
+        leak_fp32 = (lg_a[:, 80:200] - lg_b[:, 80:200]).abs().max().item()
+    assert leak_fp32 == 0.0, f"Cross-document attention leaked in FP32! diff={leak_fp32}"
+
+    raw.train()
+    raw.zero_grad(set_to_none=True)
+    with torch.amp.autocast("cuda", dtype=torch.bfloat16):
+        m_bf, p_bf, _, y_bf, y2_bf = derive_block_mask_pos_targets(x_a, bos_id=bos_id, pad_id=pad_id, dtype=torch.bfloat16)
+        h = raw.model(input_ids=x_a, attention_mask=m_bf, position_ids=p_bf).last_hidden_state
+        lg = raw.lm_head(h)
+        loss = F.cross_entropy(lg.view(-1, v_size), y_bf.view(-1), ignore_index=-100)
+        loss = loss + 0.2 * syl_helper.ce_loss(lg.view(-1, v_size), y_bf.view(-1))
+        if mtp_head is not None:
+            loss = loss + 0.1 * mtp_head.loss(h, raw.lm_head.weight, y2_bf)
+    loss.backward()
+    has_nan = any(p.grad is not None and torch.isnan(p.grad).any().item() for p in raw.parameters())
+    raw.zero_grad(set_to_none=True)
+    assert not has_nan, "NaN gradient detected on padded multi-doc block!"
+    print(f"  [Gate 2 OK] cross_doc_leak={leak_fp32:.1e}, y2[m-2,m-1]==-100, pad_nan_grad=False")
+
+    # Gate 3: Theorem 1 FP64 Fisher stationary-point verification across all 10,240 tokens!
+    gen = torch.Generator(device=device).manual_seed(2027)
+    z_star = torch.randn((v_size,), dtype=torch.float64, device=device, generator=gen)
+    p_star = torch.softmax(z_star, dim=0)
+    z_var = z_star.clone().detach().requires_grad_(True)
+
+    # Exact expectation E_{W ~ P*}[ell_Syl(z, W)] over all V tokens
+    all_targets = torch.arange(v_size, dtype=torch.long, device=device)
+    b_mat = syl_helper.tok_buckets[all_targets]  # [V, K_max]
+    w_idx, k_idx = torch.nonzero(b_mat >= 0, as_tuple=True)
+    b_ids = b_mat[w_idx, k_idx]
+    g_tids = syl_helper.bucket_tids[b_ids]
+    g_mask = syl_helper.bucket_mask[b_ids]
+    g_z = z_var[g_tids].masked_fill(~g_mask, float("-inf"))
+    lse = torch.logsumexp(g_z, dim=-1)
+    ell_per_pair = lse - z_var[w_idx]
+    exp_loss = (p_star[w_idx] * ell_per_pair).sum()
+    (grad_z,) = torch.autograd.grad(exp_loss, z_var)
+    max_grad = float(grad_z.abs().max().item())
+    assert max_grad < 1e-12, f"Theorem 1 stationary point violated! max_grad={max_grad}"
+    print(
+        f"  [Gate 3 OK] SyllableBucketLoss buckets={syl_helper.num_buckets}, "
+        f"max_size={syl_helper.max_bucket_size}, FP64 stationary ||grad||_inf={max_grad:.3e}"
+    )
+    print("=== ALL STAGE 1 VERIFICATION GATES PASSED 100% ===", flush=True)
+
+
 def main() -> None:
     ap = argparse.ArgumentParser()
-    ap.add_argument("--data-dir", type=Path, default=BASE_DIR / "data_v2")
-    ap.add_argument("--tok-model", type=Path, default=BASE_DIR / "out" / "tokenizer_12k" / "tokenizer.model")
+    ap.add_argument("--data-dir", type=Path, default=BASE_DIR / "data_v3")
+    ap.add_argument("--tok-model", type=Path, default=BASE_DIR / "out" / "tokenizer_10k_char" / "tokenizer.model")
     ap.add_argument("--dict-8105", type=Path, default=DEFAULT_DICT_8105)
-    ap.add_argument("--out-dir", type=Path, default=BASE_DIR / "out" / "mei-qwen3-10m-s1")
-    ap.add_argument("--sync-dir", type=Path, default=None, help="Optional persistent mirror dir (e.g. Google Drive)")
-    ap.add_argument("--init-from", type=Path, default=None, help="Optional HF checkpoint dir to initialize weights")
+    ap.add_argument("--out-dir", type=Path, default=BASE_DIR / "out" / "mei-15m-s1")
+    ap.add_argument("--sync-dir", type=Path, default=None)
+    ap.add_argument("--init-from", type=Path, default=None)
 
-    # Default Mei-Qwen3-10M (9.44M params -> ~10.0 MB Q8_0 / ~5.6 MB Q4_K_M)
-    ap.add_argument("--n-layers", type=int, default=8)
+    # Mei-15M defaults (`12L x 256D x 1024 FF, GQA 4:2, V = 10,240 -> 14.43M params`)
+    ap.add_argument("--n-layers", type=int, default=12)
     ap.add_argument("--hidden-size", type=int, default=256)
-    ap.add_argument("--intermediate-size", type=int, default=768)
+    ap.add_argument("--intermediate-size", type=int, default=1024)
     ap.add_argument("--num-heads", type=int, default=4)
     ap.add_argument("--num-kv-heads", type=int, default=2)
     ap.add_argument("--seq-len", type=int, default=256)
-    ap.add_argument("--batch-size", type=int, default=128)
-    ap.add_argument("--grad-accum", type=int, default=2)
-    ap.add_argument("--total-tokens", type=int, default=1_500_000_000)
+    ap.add_argument("--batch-size", type=int, default=64)
+    ap.add_argument("--grad-accum", type=int, default=4)
+    ap.add_argument("--total-tokens", type=int, default=1_350_000_000)
 
-    ap.add_argument("--max-lr", type=float, default=2.5e-3)
-    ap.add_argument("--min-lr", type=float, default=2.0e-4)
+    ap.add_argument("--max-lr", type=float, default=1.8e-3)
+    ap.add_argument("--min-lr", type=float, default=1.2e-4)
     ap.add_argument("--warmup-ratio", type=float, default=0.03)
     ap.add_argument("--weight-decay", type=float, default=0.1)
-    ap.add_argument("--homo-weight", type=float, default=0.15)
+    ap.add_argument("--homo-weight", type=float, default=0.20)
     ap.add_argument("--mtp-weight", type=float, default=0.10)
-    ap.add_argument("--no-doc-mask", action="store_true", default=False)
 
     ap.add_argument("--eval-interval", type=int, default=500)
+    ap.add_argument("--max-eval-blocks", type=int, default=0, help="0 = full val_blocks.bin coverage")
     ap.add_argument("--log-interval", type=int, default=50)
     ap.add_argument("--compile", action="store_true", default=False)
+    ap.add_argument("--self-test", action="store_true", default=False)
     ap.add_argument("--bench-steps", type=int, default=0)
     args = ap.parse_args()
 
@@ -95,22 +190,14 @@ def main() -> None:
     device = torch.device("cuda")
     sp = spm.SentencePieceProcessor(model_file=str(args.tok_model))
     vocab_size = sp.vocab_size()
-    bos_id, eos_id = sp.bos_id(), sp.eos_id()
-
-    train_arr = np.memmap(args.data_dir / "train.bin", dtype=np.uint16, mode="r")
-    val_arr = np.memmap(args.data_dir / "val.bin", dtype=np.uint16, mode="r")
-
-    tokens_per_step = args.batch_size * args.grad_accum * args.seq_len
-    total_steps = args.bench_steps if args.bench_steps > 0 else max(1, args.total_tokens // tokens_per_step)
-    warmup_steps = max(20, int(total_steps * args.warmup_ratio)) if total_steps > 40 else max(1, total_steps // 4)
+    bos_id, pad_id = sp.bos_id(), sp.pad_id()
 
     if args.init_from is not None:
         print(f"Initializing student from {args.init_from}", flush=True)
         model = load_qwen3_clean(
             Qwen3ForCausalLM, args.init_from, dtype=torch.float32, attn_implementation="sdpa"
-        )
+        ).to(device)
         model.config.use_cache = False
-        model = model.to(device)
     else:
         model = build_qwen3_student(
             vocab_size=vocab_size,
@@ -124,27 +211,39 @@ def main() -> None:
     n_params = sum(p.numel() for p in model.parameters())
     n_non_embd = n_params - model.model.embed_tokens.weight.numel()
 
-    homo_helper = (
-        HomophoneLossHelper(sp, dict_8105=args.dict_8105, device=device)
-        if args.homo_weight > 0.0
-        else None
-    )
+    syl_helper = SyllableBucketLoss(sp, dict_8105=args.dict_8105, device=device)
     mtp_head = MTPHead(model.config.hidden_size).to(device) if args.mtp_weight > 0.0 else None
 
+    if args.self_test:
+        run_self_test(model, syl_helper, mtp_head, sp, args.seq_len, device)
+        if args.bench_steps == 0 and args.total_tokens == 0:
+            return
+
+    train_path = args.data_dir / "train_blocks.bin"
+    val_path = args.data_dir / "val_blocks.bin"
+    assert train_path.exists() and val_path.exists(), f"Missing packed blocks in {args.data_dir}"
+    n_train_blocks = train_path.stat().st_size // (2 * args.seq_len)
+    n_val_blocks = val_path.stat().st_size // (2 * args.seq_len)
+    train_blocks = np.memmap(train_path, dtype=np.uint16, mode="r", shape=(n_train_blocks, args.seq_len))
+    val_blocks = np.memmap(val_path, dtype=np.uint16, mode="r", shape=(n_val_blocks, args.seq_len))
+
+    tokens_per_step = args.batch_size * args.grad_accum * args.seq_len
+    total_steps = args.bench_steps if args.bench_steps > 0 else max(1, args.total_tokens // tokens_per_step)
+    warmup_steps = max(20, int(total_steps * args.warmup_ratio)) if total_steps > 40 else max(1, total_steps // 4)
+
     print(
-        f"Mei-Qwen3 Stage1: L={model.config.num_hidden_layers} D={model.config.hidden_size} "
+        f"Mei-15M Stage1: L={model.config.num_hidden_layers} D={model.config.hidden_size} "
         f"FF={model.config.intermediate_size} H={model.config.num_attention_heads}:{model.config.num_key_value_heads} "
-        f"V={vocab_size} | params={n_params/1e6:.2f}M (non-embd={n_non_embd/1e6:.2f}M)",
+        f"V={vocab_size} | params={n_params/1e6:.2f}M (body={n_non_embd/1e6:.2f}M, {100*n_non_embd/n_params:.1f}%)",
         flush=True,
     )
     print(
-        f"Data: train={len(train_arr)/1e6:.1f}M tok, val={len(val_arr)/1e6:.1f}M tok | "
-        f"tok/step={tokens_per_step:,} | total_steps={total_steps:,} ({total_steps*tokens_per_step/1e6:.1f}M tok) | "
-        f"doc_mask={not args.no_doc_mask} homo_w={args.homo_weight} mtp_w={args.mtp_weight}",
+        f"Packed blocks: train={n_train_blocks:,} ({n_train_blocks*args.seq_len/1e6:.1f}M slots), "
+        f"val={n_val_blocks:,} | tok/step={tokens_per_step:,} | steps={total_steps:,} "
+        f"({total_steps*tokens_per_step/1e6:.1f}M tok) | syl_buckets={syl_helper.num_buckets} "
+        f"syl_w={args.homo_weight} mtp_w={args.mtp_weight}",
         flush=True,
     )
-    if homo_helper is not None:
-        print(f"HomophoneLossHelper active on {homo_helper.n_active} single-char Hanzi tokens", flush=True)
 
     all_params = list(model.named_parameters())
     if mtp_head is not None:
@@ -162,12 +261,7 @@ def main() -> None:
         fused=True,
     )
 
-    if args.compile:
-        print("Compiling student transformer backbone with torch.compile ...", flush=True)
-        backbone = torch.compile(model.model)
-    else:
-        backbone = model.model
-
+    backbone = torch.compile(model.model) if args.compile else model.model
     args.out_dir.mkdir(parents=True, exist_ok=True)
     log_file = args.out_dir / "train_log.jsonl"
 
@@ -177,36 +271,24 @@ def main() -> None:
         prog = min(1.0, (step - warmup_steps) / max(1, total_steps - warmup_steps))
         return args.min_lr + 0.5 * (args.max_lr - args.min_lr) * (1.0 + math.cos(math.pi * prog))
 
-    n_train = len(train_arr)
-    max_start = max(1, n_train - args.seq_len - 2)
-    stream_stride = max(1, max_start // args.batch_size)
-    stream_pos = (np.arange(args.batch_size, dtype=np.int64) * stream_stride) % max_start
+    epoch_rng = np.random.default_rng(42)
+    perm = epoch_rng.permutation(n_train_blocks)
+    cursor = 0
 
-    def next_microbatch() -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
-        nonlocal stream_pos
-        xs = np.empty((args.batch_size, args.seq_len), dtype=np.int64)
-        ys = np.empty((args.batch_size, args.seq_len), dtype=np.int64)
-        y2s = np.empty((args.batch_size, args.seq_len), dtype=np.int64)
-        for b in range(args.batch_size):
-            p = int(stream_pos[b])
-            if p + args.seq_len + 2 >= n_train:
-                p = 0
-            chunk = train_arr[p : p + args.seq_len + 2].astype(np.int64)
-            xs[b] = chunk[:-2]
-            ys[b] = chunk[1:-1]
-            y2s[b] = chunk[2:]
-            stream_pos[b] = p + args.seq_len
-        return (
-            torch.from_numpy(xs).to(device, non_blocking=True),
-            torch.from_numpy(ys).to(device, non_blocking=True),
-            torch.from_numpy(y2s).to(device, non_blocking=True),
-        )
+    def next_microbatch() -> torch.Tensor:
+        nonlocal perm, cursor
+        if cursor + args.batch_size > n_train_blocks:
+            perm = epoch_rng.permutation(n_train_blocks)
+            cursor = 0
+        sel = perm[cursor : cursor + args.batch_size]
+        cursor += args.batch_size
+        x_np = np.asarray(train_blocks[sel], dtype=np.int64)
+        return torch.from_numpy(x_np).to(device, non_blocking=True)
 
-    use_doc_mask = not args.no_doc_mask
     best_val_loss = float("inf")
     t_start = time.time()
     t_log = time.time()
-    sum_tot = sum_ce = sum_homo = sum_mtp = 0.0
+    sum_tot = sum_ce = sum_syl = sum_mtp = 0.0
     log_steps = 0
 
     model.train()
@@ -219,34 +301,30 @@ def main() -> None:
             pg["lr"] = lr
 
         optimizer.zero_grad(set_to_none=True)
-        step_tot = step_ce = step_homo = step_mtp = 0.0
+        step_tot = step_ce = step_syl = step_mtp = 0.0
 
         for _ in range(args.grad_accum):
-            x, y, y2 = next_microbatch()
-            y_masked = torch.where(x == eos_id, torch.full_like(y, -100), y)
+            x = next_microbatch()
             with torch.amp.autocast("cuda", dtype=torch.bfloat16):
-                if use_doc_mask:
-                    mask4d, pos_ids, _ = build_doc_causal_mask_and_pos(x, bos_id=bos_id, dtype=torch.bfloat16)
-                    backbone_out = backbone(input_ids=x, attention_mask=mask4d, position_ids=pos_ids)
-                else:
-                    backbone_out = backbone(input_ids=x)
-
-                h = backbone_out.last_hidden_state
+                mask4d, pos_ids, _, y, y2 = derive_block_mask_pos_targets(
+                    x, bos_id=bos_id, pad_id=pad_id, dtype=torch.bfloat16
+                )
+                h = backbone(input_ids=x, attention_mask=mask4d, position_ids=pos_ids).last_hidden_state
                 logits = model.lm_head(h)
 
-                ce_loss = F.cross_entropy(logits.view(-1, vocab_size), y_masked.view(-1), ignore_index=-100)
+                y_flat = y.view(-1)
+                n_valid = (y_flat >= 0).sum()
+                ce_loss = F.cross_entropy(logits.view(-1, vocab_size), y_flat, ignore_index=-100)
                 loss = ce_loss
 
-                if homo_helper is not None:
-                    h_loss = homo_helper.loss(logits.view(-1, vocab_size), y_masked.view(-1))
-                    loss = loss + args.homo_weight * h_loss
+                if args.homo_weight > 0.0:
+                    s_loss = syl_helper.ce_loss(logits.view(-1, vocab_size), y_flat, n_valid=n_valid)
+                    loss = loss + args.homo_weight * s_loss
                 else:
-                    h_loss = ce_loss.new_zeros(())
+                    s_loss = ce_loss.new_zeros(())
 
                 if mtp_head is not None:
-                    # Strictly inside same document: neither x[t] nor y[t] is EOS, and y2[t] is not BOS
-                    mtp_valid = (x != eos_id) & (y != eos_id) & (y2 != bos_id)
-                    m_loss = mtp_head.loss(h, model.lm_head.weight, y2, mtp_valid)
+                    m_loss = mtp_head.loss(h, model.lm_head.weight, y2)
                     loss = loss + args.mtp_weight * m_loss
                 else:
                     m_loss = ce_loss.new_zeros(())
@@ -256,7 +334,7 @@ def main() -> None:
             scaled.backward()
             step_tot += float(loss.item()) / args.grad_accum
             step_ce += float(ce_loss.item()) / args.grad_accum
-            step_homo += float(h_loss.item()) / args.grad_accum
+            step_syl += float(s_loss.item()) / args.grad_accum
             step_mtp += float(m_loss.item()) / args.grad_accum
 
         grad_norm = float(
@@ -268,7 +346,7 @@ def main() -> None:
 
         sum_tot += step_tot
         sum_ce += step_ce
-        sum_homo += step_homo
+        sum_syl += step_syl
         sum_mtp += step_mtp
         log_steps += 1
 
@@ -279,7 +357,7 @@ def main() -> None:
             vram_peak = torch.cuda.max_memory_allocated() / (1024 * 1024)
             print(
                 f"BENCH_DONE steps={total_steps} elapsed={elapsed:.2f}s tok/s={tok_s:,.0f} "
-                f"peak_vram={vram_peak:.0f}MB ce={step_ce:.4f} homo={step_homo:.4f} mtp={step_mtp:.4f}"
+                f"peak_vram={vram_peak:.0f}MB ce={step_ce:.4f} syl={step_syl:.4f} mtp={step_mtp:.4f}"
             )
             return
 
@@ -292,7 +370,7 @@ def main() -> None:
             eta_min = ((total_steps - step) * tokens_per_step / max(1.0, tok_s)) / 60.0
             print(
                 f"step {step:5d}/{total_steps} | tok={seen_m:6.1f}M | ce={sum_ce/log_steps:.4f} "
-                f"homo={sum_homo/log_steps:.4f} mtp={sum_mtp/log_steps:.4f} | "
+                f"syl={sum_syl/log_steps:.4f} mtp={sum_mtp/log_steps:.4f} | "
                 f"gnorm={grad_norm:.2f} | lr={lr:.2e} | {tok_s/1e3:6.1f}k tok/s | ETA {eta_min:5.1f}m",
                 flush=True,
             )
@@ -302,21 +380,26 @@ def main() -> None:
                     "tokens": step * tokens_per_step,
                     "train_tot": round(sum_tot / log_steps, 5),
                     "train_ce": round(sum_ce / log_steps, 5),
-                    "train_homo": round(sum_homo / log_steps, 5),
+                    "train_syl": round(sum_syl / log_steps, 5),
                     "train_mtp": round(sum_mtp / log_steps, 5),
                     "grad_norm": round(grad_norm, 4),
                     "lr": lr,
                     "tok_per_sec": round(tok_s, 1),
                     "elapsed_sec": round(now - t_start, 1),
                 }) + "\n")
-            sum_tot = sum_ce = sum_homo = sum_mtp = 0.0
+            sum_tot = sum_ce = sum_syl = sum_mtp = 0.0
             log_steps = 0
             t_log = now
 
         if args.bench_steps == 0 and (step % args.eval_interval == 0 or step == total_steps):
             val_loss = evaluate_val_loss(
-                model, val_arr, args.seq_len, min(args.batch_size, 64), n_batches=100,
-                device=device, bos_id=bos_id, eos_id=eos_id, use_doc_mask=use_doc_mask,
+                model,
+                val_blocks,
+                batch_size=64,
+                max_eval_blocks=args.max_eval_blocks,
+                device=device,
+                bos_id=bos_id,
+                pad_id=pad_id,
             )
             ppl = math.exp(min(20.0, val_loss))
             probe = run_ime_probe(model, sp, device)

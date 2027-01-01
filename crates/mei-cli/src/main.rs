@@ -2,6 +2,7 @@ mod eval;
 mod tui;
 
 use clap::{Parser, Subcommand, ValueEnum};
+use mei_core::decoder::LmBackend;
 use mei_core::dict::EnDict;
 use mei_core::lm::StaticLm;
 use mei_core::loader::{load_engine as load_shared_engine, EngineFiles};
@@ -43,6 +44,23 @@ impl From<FuzzyArg> for FuzzyFlags {
 
 pub(crate) fn parse_fuzzy_str(raw: &str) -> Result<FuzzyFlags, String> {
     FuzzyArg::from_str(raw, false).map(FuzzyFlags::from)
+}
+
+#[derive(Clone, Copy, Debug, ValueEnum)]
+pub(crate) enum LmArg {
+    /// Default zero-copy 3-gram statistical LM (`zh_lm.meilm`).
+    Ngram,
+    /// Pretrained `Mei-15M` (`Qwen3`) pure-character neural LM (`zh_neural.gguf`).
+    Neural,
+}
+
+impl From<LmArg> for LmBackend {
+    fn from(arg: LmArg) -> Self {
+        match arg {
+            LmArg::Ngram => LmBackend::Ngram,
+            LmArg::Neural => LmBackend::Neural,
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, ValueEnum)]
@@ -102,6 +120,12 @@ enum Commands {
         ext_dicts: Vec<PathBuf>,
         #[arg(long, value_enum, default_value_t = FuzzyArg::None)]
         fuzzy: FuzzyArg,
+        /// Initial language-model backend (`ngram` default vs `neural` `Mei-15M`; toggle live via `F5`).
+        #[arg(long, value_enum, default_value_t = LmArg::Ngram)]
+        lm: LmArg,
+        /// Optional path to `Mei-15M` GGUF model (defaults to `<data-dir>/zh_neural.gguf`).
+        #[arg(long)]
+        neural_model: Option<PathBuf>,
     },
 
     /// Run offline accuracy evaluation and P50/P99 latency benchmark.
@@ -115,6 +139,12 @@ enum Commands {
         /// Optional user WAL replayed (read-only) so latency reflects a populated UserMemory.
         #[arg(long)]
         wal: Option<PathBuf>,
+        /// Language-model backend (`ngram` default vs `neural` `Mei-15M`).
+        #[arg(long, value_enum, default_value_t = LmArg::Ngram)]
+        lm: LmArg,
+        /// Optional path to `Mei-15M` GGUF model (defaults to `<data-dir>/zh_neural.gguf`).
+        #[arg(long)]
+        neural_model: Option<PathBuf>,
         #[arg(short, long)]
         verbose: bool,
     },
@@ -128,10 +158,19 @@ enum Commands {
         wal: Option<PathBuf>,
         #[arg(long)]
         prev: Option<String>,
+        /// Rolling multi-clause character context for `--lm neural` (e.g. `"参加婚礼的时候，"`).
+        #[arg(long)]
+        context: Option<String>,
         #[arg(long = "ext")]
         ext_dicts: Vec<PathBuf>,
         #[arg(long, value_enum, default_value_t = FuzzyArg::None)]
         fuzzy: FuzzyArg,
+        /// Language-model backend (`ngram` default vs `neural` `Mei-15M`).
+        #[arg(long, value_enum, default_value_t = LmArg::Ngram)]
+        lm: LmArg,
+        /// Optional path to `Mei-15M` GGUF model (defaults to `<data-dir>/zh_neural.gguf`).
+        #[arg(long)]
+        neural_model: Option<PathBuf>,
     },
 }
 
@@ -169,8 +208,16 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             wal,
             ext_dicts,
             fuzzy,
+            lm,
+            neural_model,
         } => {
-            let mut engine = load_engine(&data_dir, Some(&wal), &ext_dicts)?;
+            let mut engine = load_engine(
+                &data_dir,
+                Some(&wal),
+                &ext_dicts,
+                lm.into(),
+                neural_model.as_deref(),
+            )?;
             engine.set_fuzzy(fuzzy.into());
             tui::run_tui(engine)?;
             Ok(())
@@ -180,9 +227,17 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             cases,
             ext_dicts,
             wal,
+            lm,
+            neural_model,
             verbose,
         } => {
-            let mut engine = load_engine(&data_dir, wal.as_deref(), &ext_dicts)?;
+            let mut engine = load_engine(
+                &data_dir,
+                wal.as_deref(),
+                &ext_dicts,
+                lm.into(),
+                neural_model.as_deref(),
+            )?;
             eval::run_eval(&mut engine, &cases, verbose)
         }
         Commands::Trace {
@@ -190,13 +245,22 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             data_dir,
             wal,
             prev,
+            context,
             ext_dicts,
             fuzzy,
+            lm,
+            neural_model,
         } => {
-            let mut engine = load_engine(&data_dir, wal.as_deref(), &ext_dicts)?;
+            let mut engine = load_engine(
+                &data_dir,
+                wal.as_deref(),
+                &ext_dicts,
+                lm.into(),
+                neural_model.as_deref(),
+            )?;
             engine.set_fuzzy(fuzzy.into());
             engine.config.include_trace = true;
-            eval::print_trace(&engine, &input, prev.as_deref());
+            eval::print_trace(&engine, &input, prev.as_deref(), context.as_deref());
             Ok(())
         }
     }
@@ -532,24 +596,47 @@ fn load_engine(
     data_dir: &Path,
     wal_path: Option<&Path>,
     ext_paths: &[PathBuf],
+    lm_backend: LmBackend,
+    explicit_neural_model: Option<&Path>,
 ) -> Result<Engine, Box<dyn std::error::Error>> {
     let t0 = Instant::now();
-    let (engine, skipped) = load_shared_engine(&EngineFiles {
+    let (mut engine, skipped) = load_shared_engine(&EngineFiles {
         data_dir,
         wal: wal_path,
         ext_dicts: ext_paths,
+        neural_model: explicit_neural_model,
     })?;
     if let Some(bad) = skipped.first() {
         return Err(format!("failed to load {}: {}", bad.path.display(), bad.error).into());
     }
+    if lm_backend == LmBackend::Neural && !engine.has_neural_lm() {
+        return Err(format!(
+            "--lm neural requested, but no neural GGUF model was found at {}/zh_neural.gguf (pass --neural-model <path>.gguf)",
+            data_dir.display()
+        )
+        .into());
+    }
+    engine.try_set_lm_backend(lm_backend)?;
 
+    let neural_desc = match engine.neural_lm.as_deref() {
+        Some(nlm) => format!(
+            "{}L×{}D V={}",
+            nlm.num_layers(),
+            nlm.hidden_size(),
+            nlm.vocab_size()
+        ),
+        None if engine.has_neural_lm() => "ready (lazy)".to_string(),
+        None => "none".to_string(),
+    };
     eprintln!(
-        "Loaded engine in {:.2}ms (zh={} postings, en={}, lm={} bi / {} tri)",
+        "Loaded engine in {:.2}ms (zh={} postings, en={}, lm={} bi / {} tri, neural={}, active_lm={})",
         t0.elapsed().as_secs_f64() * 1000.0,
         engine.sys_zh.posting_count(),
         engine.en.as_ref().map_or(0, EnDict::posting_count),
         engine.lm.as_ref().map_or(0, StaticLm::bigram_count),
         engine.lm.as_ref().map_or(0, StaticLm::trigram_count),
+        neural_desc,
+        engine.lm_backend().as_str(),
     );
     Ok(engine)
 }

@@ -14,12 +14,14 @@ use std::path::{Path, PathBuf};
 /// Asset locations for one engine.
 pub struct EngineFiles<'a> {
     /// Directory holding `zh_sys.meidict` (required) and optional `en_sys.meidict`,
-    /// `zh_lm.meilm`, `symbols.meisym`.
+    /// `zh_lm.meilm`, `zh_neural.gguf`, `symbols.meisym`.
     pub data_dir: &'a Path,
     /// User WAL to replay and append to (`None` = in-memory, nothing persisted).
     pub wal: Option<&'a Path>,
     /// Extension dictionaries mounted in order (duplicates by canonical path are ignored).
     pub ext_dicts: &'a [PathBuf],
+    /// Optional explicit GGUF neural model override (`None` auto-discovers `data_dir/zh_neural.gguf`).
+    pub neural_model: Option<&'a Path>,
 }
 
 /// Optional attachment (symbols table or extension dictionary) that failed to load and
@@ -39,6 +41,7 @@ pub fn load_engine(
     let en_path = files.data_dir.join("en_sys.meidict");
     let lm_path = files.data_dir.join("zh_lm.meilm");
     let sym_path = files.data_dir.join("symbols.meisym");
+    let explicit_neural = files.neural_model.map(Path::to_path_buf);
 
     let (sys_zh_res, en_res, lm_res, sym_res, mem_res) = std::thread::scope(|s| {
         let h_zh = s.spawn(|| ZhDict::open(&zh_path));
@@ -71,6 +74,23 @@ pub fn load_engine(
         DecoderConfig::default(),
     );
     let mut skipped = Vec::new();
+    // Always register GGUF paths lazily so default `LmBackend::Ngram` pays zero GGUF I/O or RAM,
+    // regardless of whether the GGUF resides in `data_dir`, `%APPDATA%`, or a custom path.
+    if let Some(p) = explicit_neural {
+        if p.is_file() {
+            engine.set_neural_model_path(Some(p));
+        } else {
+            skipped.push(SkippedAsset {
+                path: p,
+                error: "neural GGUF model file not found".to_string(),
+            });
+        }
+    } else {
+        let default_neural_path = files.data_dir.join("zh_neural.gguf");
+        if default_neural_path.is_file() {
+            engine.set_neural_model_path(Some(default_neural_path));
+        }
+    }
     match sym_res {
         Ok(sym) => engine.set_symbols(sym),
         Err(err) => skipped.push(SkippedAsset {

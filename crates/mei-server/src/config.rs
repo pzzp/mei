@@ -3,10 +3,11 @@
 //! Uses a plain `key = value` format with zero external parser dependencies so it stays
 //! human-editable and is atomically written when changed from the system tray menu.
 
+use mei_core::decoder::LmBackend;
 use mei_core::syllable::FuzzyFlags;
 use std::fs::{self, File};
 use std::io::{self, Write};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -50,6 +51,8 @@ pub struct ServerConfig {
     pub page_keys: PageKeys,
     pub page_size: usize,
     pub fuzzy: FuzzyFlags,
+    pub lm_backend: LmBackend,
+    pub neural_model: Option<PathBuf>,
     pub full_width_punct: bool,
 }
 
@@ -59,6 +62,8 @@ impl Default for ServerConfig {
             page_keys: PageKeys::CommaPeriod,
             page_size: 7,
             fuzzy: FuzzyFlags::NONE,
+            lm_backend: LmBackend::Ngram,
+            neural_model: None,
             full_width_punct: true,
         }
     }
@@ -101,6 +106,16 @@ impl ServerConfig {
                     "all" => cfg.fuzzy = FuzzyFlags::ALL,
                     _ => {}
                 },
+                "lm_backend" | "lm" => {
+                    if let Some(lm) = LmBackend::parse(val) {
+                        cfg.lm_backend = lm;
+                    }
+                }
+                "neural_model" => {
+                    if !val.is_empty() {
+                        cfg.neural_model = Some(PathBuf::from(val));
+                    }
+                }
                 "full_width_punct" => {
                     if let Ok(b) = val.parse::<bool>() {
                         cfg.full_width_punct = b;
@@ -120,6 +135,10 @@ impl ServerConfig {
         } else {
             "none"
         };
+        let neural_model_line = match &self.neural_model {
+            Some(p) => format!("neural_model = \"{}\"\n", p.to_string_lossy()),
+            None => "# neural_model = \"\"\n".to_string(),
+        };
         format!(
             "# MEI 配置（可在任务栏「中/英」图标右键菜单中修改，或手动编辑后重启 mei-server）\n\
              # 翻页快捷键: comma_period (,/.), minus_equal (-/=), both (同时启用)\n\
@@ -128,11 +147,17 @@ impl ServerConfig {
              page_size = {}\n\
              # 模糊音: none / common / all\n\
              fuzzy = {}\n\
+             # 语言模型: ngram (默认 3-gram 统计模型) / neural (Mei-15M 神经语言模型)\n\
+             lm_backend = {}\n\
+             # 可选自定义 GGUF 神经模型路径（默认自动加载 data/compiled/zh_neural.gguf）\n\
+             {}\
              # 中文全角标点: true / false\n\
              full_width_punct = {}\n",
             self.page_keys.as_str(),
             self.page_size.clamp(mei_ipc::MIN_CANDIDATES_PER_PAGE, mei_ipc::MAX_CANDIDATES_PER_PAGE),
             fuzzy,
+            self.lm_backend.as_str(),
+            neural_model_line,
             self.full_width_punct,
         )
     }
@@ -182,12 +207,16 @@ mod tests {
         assert_eq!(def.page_keys, PageKeys::CommaPeriod);
         assert_eq!(def.page_size, 7);
         assert_eq!(def.fuzzy, FuzzyFlags::NONE);
+        assert_eq!(def.lm_backend, LmBackend::Ngram);
+        assert_eq!(def.neural_model, None);
         assert!(def.full_width_punct);
 
         let custom = ServerConfig {
             page_keys: PageKeys::Both,
             page_size: 9,
             fuzzy: FuzzyFlags::COMMON,
+            lm_backend: LmBackend::Neural,
+            neural_model: Some(PathBuf::from("C:/ProgramData/Mei/compiled/zh_neural.gguf")),
             full_width_punct: false,
         };
         let parsed = ServerConfig::parse_str(&custom.to_toml_string());

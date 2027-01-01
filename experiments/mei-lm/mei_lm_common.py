@@ -1,14 +1,14 @@
 #!/usr/bin/env python3
-"""Shared orthogonal primitives for Mei-LM v2 pretraining & cross-tokenizer distillation.
+"""Shared orthogonal primitives for Mei-15M pretraining & 4D tree-masked distillation.
 
-Contains:
-  1. `build_qwen3_student`: Standard Qwen3ForCausalLM (100% GGUF / llama.cpp compatible).
-  2. `build_doc_causal_mask_and_pos`: Exact block-diagonal document-boundary attention mask
-     + per-document reset RoPE `position_ids` (verified zero cross-doc leakage).
-  3. `HomophoneLossHelper`: Exact pinyin-group homophone CE from `8105.dict.yaml`.
-  4. `MTPHead`: Lightweight training-only `t+2` auxiliary prediction head (stripped at export).
-  5. `run_ime_probe`: Held-out live IME accuracy probe (never trained on).
-  6. `save_hf_checkpoint`: Clean pure-Qwen3 HF + SentencePiece export.
+Implements Sections 3, 4.3, 5.1, 5.2(4) of `docs/mei-lm-v3-training-spec.md`:
+  1. `build_qwen3_student`: `Mei-15M` (`12L x 256D x 1024 FF`, GQA `4Q:2KV`, `hd=64`, `V=10,240`).
+  2. `derive_block_mask_pos_targets`: Online derivation of `doc_id`, `pos_ids`, 4D block-diagonal
+     causal mask, `y`, and `y2` (strictly masking `m-2` & `m-1`) from single `x: uint16[B, L]`.
+  3. `SyllableBucketLoss`: Untruncated symmetric 391-syllable equivalence-bucket Proper Scoring Rule
+     (`ce_loss` for Stage 1 and Rao-Blackwellized `soft_kl_loss` for Stage 2).
+  4. `MTPHead`: Training-only `t+2` auxiliary head reusing tied `lm_head.weight`.
+  5. `evaluate_val_loss` & `run_ime_probe`: Full-coverage block validation & held-out IME probes.
 """
 
 from __future__ import annotations
@@ -29,7 +29,6 @@ from transformers import Qwen3Config, Qwen3ForCausalLM
 BASE_DIR = Path(__file__).resolve().parent
 DEFAULT_DICT_8105 = BASE_DIR.parent.parent / "data" / "raw" / "rime-ice" / "cn_dicts" / "8105.dict.yaml"
 
-# Strictly held-out live IME probes (tracking real semantics during training)
 SINGLE_CHAR_PROBES = [
     ("有办法改进", "吗", ["吗", "每", "没", "名", "买", "卖", "米", "美", "满", "某", "门", "面", "马", "明", "目"]),
     ("我经常打疑问句，最后输入一个字，有办法改进", "吗", ["吗", "每", "没", "名", "买", "卖", "米", "美", "满", "某", "门", "面", "马", "明", "目"]),
@@ -67,10 +66,10 @@ SHORT_BOS_PROBES = [
 
 
 def build_qwen3_student(
-    vocab_size: int,
-    n_layers: int = 8,
+    vocab_size: int = 10_240,
+    n_layers: int = 12,
     hidden_size: int = 256,
-    intermediate_size: int = 768,
+    intermediate_size: int = 1024,
     num_attention_heads: int = 4,
     num_key_value_heads: int = 2,
     max_position_embeddings: int = 512,
@@ -106,103 +105,89 @@ def build_qwen3_student(
 
 
 def load_qwen3_clean(model_cls, pretrained_path, **kwargs):
-    """Load HF causal LM without hub-kernel network side-effects across transformers 4.x & 5.x."""
     major = int(transformers.__version__.split(".")[0])
     if major >= 5:
         kwargs.setdefault("use_kernels", False)
-    else:
-        if "dtype" in kwargs:
-            kwargs["torch_dtype"] = kwargs.pop("dtype")
+    elif "dtype" in kwargs:
+        kwargs["torch_dtype"] = kwargs.pop("dtype")
     return model_cls.from_pretrained(pretrained_path, **kwargs)
 
 
-def build_mask_and_pos_from_doc_id(
-    doc_id: torch.Tensor,
+def derive_block_mask_pos_targets(
+    x: torch.Tensor,
+    bos_id: int = 1,
+    pad_id: int = 3,
     dtype: torch.dtype = torch.bfloat16,
-) -> tuple[torch.Tensor, torch.Tensor]:
-    """Compute exact per-document RoPE `position_ids` and 4D block-diagonal causal mask
-    from explicit integer `doc_id` (`1, 2, ...` for real documents, `0` for padding).
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+    """Derive exact `(mask4d, pos_ids, doc_id, y, y2)` online from single block tensor `x [B, L]`.
 
-    Works identically even when a tokenizer aliases `bos_token_id == eos_token_id == pad_token_id`
-    (as in Qwen3 where all three are `<|endoftext|>` = 151643).
+    Enforces Section 4.3 invariants:
+      - `doc_id > 0` on active segments, `doc_id == 0` on `PAD_ID`.
+      - `pos_ids` resets strictly to `0` at every `BOS_ID`.
+      - 4D block-diagonal causal mask prevents cross-segment & PAD leakage while keeping
+        main diagonal allowed on PAD rows so softmax never encounters all-`-inf` NaN.
+      - `y` masks segment-final step `m - 1`; `y2` masks BOTH `m - 2` and `m - 1`.
     """
-    bsz, seq_len = doc_id.shape
-    device = doc_id.device
+    bsz, seq_len = x.shape
+    device = x.device
     idx = torch.arange(seq_len, device=device)
 
-    # Document starts at position 0 or wherever doc_id changes
-    prev = torch.cat([torch.zeros((bsz, 1), dtype=doc_id.dtype, device=device), doc_id[:, :-1]], dim=1)
-    is_start = (doc_id != prev) & (doc_id > 0)
-    starts = torch.where(is_start, idx.unsqueeze(0), torch.zeros_like(doc_id))
-    doc_start = starts.cummax(dim=1).values
-    pos_ids = torch.where(doc_id > 0, (idx.unsqueeze(0) - doc_start).clamp(min=0), torch.zeros_like(doc_id))
+    is_bos = x == bos_id
+    valid = x != pad_id
+    raw_doc = is_bos.cumsum(dim=1)
+    doc_id = torch.where(valid, raw_doc, torch.zeros_like(raw_doc))
 
-    causal = idx.unsqueeze(0) <= idx.unsqueeze(1)  # [L, L]: allow k <= q
+    starts = torch.where(is_bos, idx.unsqueeze(0), torch.zeros_like(x))
+    doc_start = starts.cummax(dim=1).values
+    pos_ids = torch.where(doc_id > 0, (idx.unsqueeze(0) - doc_start).clamp(min=0), torch.zeros_like(x))
+
+    causal = idx.unsqueeze(0) <= idx.unsqueeze(1)
     same_doc = (doc_id.unsqueeze(2) == doc_id.unsqueeze(1)) & (doc_id.unsqueeze(2) > 0)
     eye = torch.eye(seq_len, dtype=torch.bool, device=device).unsqueeze(0)
     allow = (same_doc & causal.unsqueeze(0)) | eye
+    mask4d = torch.where(allow.unsqueeze(1), 0.0, torch.finfo(dtype).min).to(dtype)
 
-    neg_val = torch.finfo(dtype).min
-    mask4d = torch.where(allow.unsqueeze(1), 0.0, neg_val).to(dtype)
-    return mask4d, pos_ids
+    y = torch.full_like(x, -100)
+    same_next1 = (doc_id[:, :-1] > 0) & (doc_id[:, :-1] == doc_id[:, 1:])
+    y[:, :-1] = torch.where(same_next1, x[:, 1:], y[:, :-1])
+
+    y2 = torch.full_like(x, -100)
+    same_next2 = (doc_id[:, :-2] > 0) & (doc_id[:, :-2] == doc_id[:, 2:])
+    y2[:, :-2] = torch.where(same_next2, x[:, 2:], y2[:, :-2])
+
+    return mask4d, pos_ids, doc_id, y, y2
 
 
-def build_doc_causal_mask_and_pos(
-    input_ids: torch.Tensor,
-    bos_id: int,
+def build_tree_mask_from_ancestors(
+    allow_3d: torch.Tensor,
     dtype: torch.dtype = torch.bfloat16,
-    pad_id: int | None = None,
-) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
-    """Compute exact per-document RoPE `position_ids`, `doc_id`, and 4D causal mask.
-
-    Every occurrence of `bos_id` starts a fresh document with `position_id = 0` and
-    strictly blocks attention to tokens from earlier documents.
-    """
-    bsz, seq_len = input_ids.shape
-    device = input_ids.device
-    idx = torch.arange(seq_len, device=device)
-
-    is_bos = input_ids == bos_id
-    doc_id = is_bos.cumsum(dim=1)  # [B, L]
-    starts = torch.where(is_bos, idx.unsqueeze(0), torch.zeros_like(input_ids))
-    doc_start = starts.cummax(dim=1).values
-    pos_ids = (idx.unsqueeze(0) - doc_start).clamp(min=0)
-
-    causal = idx.unsqueeze(0) <= idx.unsqueeze(1)  # [L, L]: allow k <= q
-    same_doc = doc_id.unsqueeze(2) == doc_id.unsqueeze(1)  # [B, L, L]
-    allow = same_doc & causal.unsqueeze(0)
-    if pad_id is not None:
-        valid_k = (input_ids != pad_id).unsqueeze(1)  # [B, 1, L]
-        # Keep diagonal allowed on padded query rows to avoid all-(-inf) softmax NaN
-        eye = torch.eye(seq_len, dtype=torch.bool, device=device).unsqueeze(0)
-        allow = (allow & valid_k) | eye
-
-    neg_val = torch.finfo(dtype).min
-    mask4d = torch.where(allow.unsqueeze(1), 0.0, neg_val).to(dtype)
-    return mask4d, pos_ids, doc_id
+) -> torch.Tensor:
+    """Convert `[B, L, L]` boolean tree-ancestor mask (with diagonal `True`) into 4D SDPA mask."""
+    return torch.where(allow_3d.unsqueeze(1), 0.0, torch.finfo(dtype).min).to(dtype)
 
 
-class HomophoneLossHelper:
-    """Exact pinyin homophone-group cross-entropy built from `8105.dict.yaml`.
+class SyllableBucketLoss:
+    """Untruncated symmetric syllable-equivalence-bucket Proper Scoring Rule (`Theorem 1`).
 
-    For each single-char Hanzi token `v` in the student vocabulary, maps `v` to
-    the top-`max_group` single-char Hanzi tokens sharing any frequent reading
-    (`weight >= 0.05 * max_reading_weight`, matching rime-ice's polyphone rule).
+    Builds fixed non-trivial syllable buckets `G_pi` (`|G_pi| >= 2`, `Pi = 391`, max `|G_pi| = 130`)
+    over all BMP characters in `8105.dict.yaml` (`ord(ch) <= 0xFFFF`).
     """
 
     def __init__(
         self,
         sp: spm.SentencePieceProcessor,
         dict_8105: Path = DEFAULT_DICT_8105,
-        max_group: int = 64,
         device: torch.device = torch.device("cuda"),
     ) -> None:
         vocab_size = sp.vocab_size()
         char_to_tid: dict[str, int] = {}
         for tid in range(vocab_size):
+            if sp.is_control(tid) or sp.is_unknown(tid) or sp.is_byte(tid):
+                continue
             p = sp.id_to_piece(tid)
-            if len(p) == 1 and ("\u4e00" <= p <= "\u9fff"):
-                char_to_tid[p] = tid
+            ch = " " if p == "\u2581" else p
+            if len(ch) == 1 and ord(ch) <= 0xFFFF:
+                char_to_tid[ch] = tid
 
         char_readings: dict[str, dict[str, int]] = defaultdict(dict)
         in_body = False
@@ -218,79 +203,127 @@ class HomophoneLossHelper:
                 if len(parts) < 2:
                     continue
                 ch, py = parts[0], parts[1].strip()
-                if ch in char_to_tid:
+                if len(ch) == 1 and ord(ch) <= 0xFFFF and ch in char_to_tid:
                     w = int(parts[2]) if len(parts) >= 3 and parts[2].isdigit() else 1
                     char_readings[ch][py] = max(char_readings[ch].get(py, 0), w)
 
-        py_to_tids: dict[str, list[tuple[int, int]]] = defaultdict(list)
-        kept_readings: dict[str, list[str]] = {}
+        py_to_tids: dict[str, list[int]] = defaultdict(list)
         for ch, rd in char_readings.items():
             max_w = max(rd.values())
-            kept = [py for py, w in rd.items() if w >= max_w * 0.05 or w == max_w]
-            kept_readings[ch] = kept
             tid = char_to_tid[ch]
-            for py in kept:
-                py_to_tids[py].append((rd[py], tid))
+            for py, w in rd.items():
+                if w >= max_w * 0.05 or w == max_w:
+                    py_to_tids[py].append(tid)
 
-        group_ids = np.zeros((vocab_size, max_group), dtype=np.int64)
-        group_mask = np.zeros((vocab_size, max_group), dtype=np.bool_)
-        has_group = np.zeros(vocab_size, dtype=np.bool_)
-        n_active = 0
+        buckets = sorted(
+            [(py, sorted(set(tids))) for py, tids in py_to_tids.items() if len(set(tids)) >= 2],
+            key=lambda kv: kv[0],
+        )
+        self.num_buckets = len(buckets)
+        self.max_bucket_size = max(len(tids) for _, tids in buckets)
 
-        for ch, kept in kept_readings.items():
-            tid = char_to_tid[ch]
-            # Merge all homophones across frequent readings, deduped by max weight
-            cand_w: dict[int, int] = {}
-            for py in kept:
-                for w, ctid in py_to_tids[py]:
-                    if ctid != tid:
-                        cand_w[ctid] = max(cand_w.get(ctid, 0), w)
-            if not cand_w:
-                continue
-            others = [ctid for ctid, _ in sorted(cand_w.items(), key=lambda kv: (-kv[1], kv[0]))]
-            members = [tid] + others[: max_group - 1]
-            # Slot 0 is ALWAYS the target token itself -> target index in CE is 0!
-            group_ids[tid, : len(members)] = members
-            group_mask[tid, : len(members)] = True
-            has_group[tid] = True
-            n_active += 1
+        bucket_tids = np.zeros((self.num_buckets, self.max_bucket_size), dtype=np.int64)
+        bucket_mask = np.zeros((self.num_buckets, self.max_bucket_size), dtype=np.bool_)
+        tok_to_b: list[list[int]] = [[] for _ in range(vocab_size)]
 
-        self.group_ids = torch.from_numpy(group_ids).to(device)
-        self.group_mask = torch.from_numpy(group_mask).to(device)
-        self.has_group = torch.from_numpy(has_group).to(device)
-        self.n_active = n_active
+        for b_idx, (_, tids) in enumerate(buckets):
+            bucket_tids[b_idx, : len(tids)] = tids
+            bucket_mask[b_idx, : len(tids)] = True
+            for tid in tids:
+                tok_to_b[tid].append(b_idx)
 
-    def loss(self, logits_flat: torch.Tensor, targets_flat: torch.Tensor) -> torch.Tensor:
-        """Compute mean homophone-group cross-entropy over Hanzi target positions.
+        self.max_k = max(len(bs) for bs in tok_to_b)
+        tok_buckets = np.full((vocab_size, self.max_k), -1, dtype=np.int64)
+        for tid, bs in enumerate(tok_to_b):
+            if bs:
+                tok_buckets[tid, : len(bs)] = bs
 
-        Args:
-            logits_flat: [N, V] student logits
-            targets_flat: [N] target token IDs (negative / ignore_index cleanly excluded)
-        """
-        valid_id = targets_flat >= 0
-        safe_targets = targets_flat.clamp(min=0)
-        active = valid_id & self.has_group[safe_targets]
-        if not active.any():
+        self.n_active_chars = sum(1 for bs in tok_to_b if bs)
+        self.bucket_tids = torch.from_numpy(bucket_tids).to(device)      # [Pi, G_max]
+        self.bucket_mask = torch.from_numpy(bucket_mask).to(device)      # [Pi, G_max]
+        self.tok_buckets = torch.from_numpy(tok_buckets).to(device)      # [V, K_max]
+
+    def ce_loss(
+        self,
+        logits_flat: torch.Tensor,
+        targets_flat: torch.Tensor,
+        n_valid: torch.Tensor | int | None = None,
+    ) -> torch.Tensor:
+        """Exact symmetric syllable-bucket CE divided by deterministic `N_valid` (`Section 5.1`)."""
+        valid_pos = targets_flat >= 0
+        if not valid_pos.any():
             return logits_flat.new_zeros(())
 
-        t_act = safe_targets[active]  # [M]
-        l_act = logits_flat[active]  # [M, V]
-        g_ids = self.group_ids[t_act]  # [M, G]
-        g_mask = self.group_mask[t_act]  # [M, G]
+        if n_valid is None:
+            denom = valid_pos.sum().clamp(min=1).to(torch.float32)
+        elif isinstance(n_valid, torch.Tensor):
+            denom = n_valid.clamp(min=1).to(torch.float32)
+        else:
+            denom = float(max(1, n_valid))
 
-        g_logits = l_act.gather(dim=-1, index=g_ids).float()
-        g_logits = g_logits.masked_fill(~g_mask, -1e9)
-        # Slot 0 is guaranteed to be `t_act` itself
-        zero_targets = torch.zeros(g_logits.size(0), dtype=torch.long, device=g_logits.device)
-        return F.cross_entropy(g_logits, zero_targets)
+        pos_idx = torch.nonzero(valid_pos, as_tuple=False).squeeze(-1)
+        t_valid = targets_flat[pos_idx]                                  # [N_val]
+        b_mat = self.tok_buckets[t_valid]                                # [N_val, K_max]
+        pair_pos_local, pair_k = torch.nonzero(b_mat >= 0, as_tuple=True)
+        if pair_pos_local.numel() == 0:
+            return logits_flat.new_zeros(())
+
+        orig_pos = pos_idx[pair_pos_local]                               # [M_pairs]
+        b_ids = b_mat[pair_pos_local, pair_k]                            # [M_pairs]
+        tgt_ids = t_valid[pair_pos_local]                                # [M_pairs]
+
+        g_tids = self.bucket_tids[b_ids]                                 # [M_pairs, G_max]
+        g_mask = self.bucket_mask[b_ids]                                 # [M_pairs, G_max]
+
+        g_logits = logits_flat[orig_pos.unsqueeze(1), g_tids].float()
+        g_logits = g_logits.masked_fill(~g_mask, float("-inf"))
+        lse = torch.logsumexp(g_logits, dim=-1)
+        z_tgt = logits_flat[orig_pos, tgt_ids].float()
+        return (lse - z_tgt).sum() / denom
+
+    def soft_kl_loss(
+        self,
+        logits_flat: torch.Tensor,
+        target_probs_flat: torch.Tensor,
+    ) -> torch.Tensor:
+        """Exact Rao-Blackwellized syllable Soft-KL (`Section 5.2(4)`):
+        `mean_i sum_{pi : P_T(G_pi|h_i) > 1e-12} P_T(G_pi|h_i) * KL(P_T(.|h_i,G_pi) || P_S(.|h_i,G_pi))`.
+        """
+        if logits_flat.numel() == 0:
+            return logits_flat.new_zeros(())
+
+        # Gather `[M, Pi, G_max]` in chunks to keep extra VRAM < 64 MB
+        n_rows = logits_flat.size(0)
+        total = logits_flat.new_zeros((), dtype=torch.float32)
+        b_tids_flat = self.bucket_tids.view(-1)                          # [Pi * G_max]
+        mask_b = self.bucket_mask.unsqueeze(0)                           # [1, Pi, G_max]
+        pi, gmax = self.num_buckets, self.max_bucket_size
+
+        for start in range(0, n_rows, 256):
+            end = min(n_rows, start + 256)
+            m = end - start
+            z_sub = logits_flat[start:end, b_tids_flat].float().view(m, pi, gmax)
+            z_sub = z_sub.masked_fill(~mask_b, float("-inf"))
+            log_p_s_cond = z_sub - torch.logsumexp(z_sub, dim=-1, keepdim=True)
+
+            with torch.no_grad():
+                p_sub = target_probs_flat[start:end, b_tids_flat].float().view(m, pi, gmax)
+                p_sub = torch.where(mask_b, p_sub, torch.zeros_like(p_sub))
+                p_g = p_sub.sum(dim=-1, keepdim=True)                    # [m, pi, 1]
+                active_g = p_g > 1e-12
+                p_cond = torch.where(active_g, p_sub / p_g.clamp(min=1e-12), torch.zeros_like(p_sub))
+                p_log_p = torch.where(p_cond > 1e-12, p_cond * p_cond.clamp(min=1e-12).log(), torch.zeros_like(p_cond)).sum(dim=-1)
+
+            ce = -(p_cond * torch.where(mask_b, log_p_s_cond, torch.zeros_like(log_p_s_cond))).sum(dim=-1)
+            kl = (p_log_p + ce).clamp(min=0.0)                           # [m, pi]
+            weighted = torch.where(active_g.squeeze(-1), p_g.squeeze(-1) * kl, torch.zeros_like(kl))
+            total = total + weighted.sum()
+
+        return total / float(n_rows)
 
 
 class MTPHead(nn.Module):
-    """Training-only Multi-Token Prediction (t+2) auxiliary head.
-
-    Uses the student's tied `lm_head` weight without mutating `Qwen3ForCausalLM`,
-    so saved HF / GGUF checkpoints remain 100% pure Qwen3 with zero extra tensors.
-    """
+    """Training-only `t+2` auxiliary head reusing tied `lm_head` weight."""
 
     def __init__(self, hidden_size: int) -> None:
         super().__init__()
@@ -302,68 +335,78 @@ class MTPHead(nn.Module):
         self,
         hidden_states: torch.Tensor,
         lm_head_weight: torch.Tensor,
-        targets_t2: torch.Tensor,
-        valid_mask: torch.Tensor,
+        y2: torch.Tensor,
     ) -> torch.Tensor:
-        """Predict token at t+2 from hidden state at t where `valid_mask` holds."""
-        if not valid_mask.any():
+        valid = y2 >= 0
+        if not valid.any():
             return hidden_states.new_zeros(())
-        h_sel = self.proj(self.norm(hidden_states[valid_mask]))
+        h_sel = self.proj(self.norm(hidden_states[valid]))
         logits_t2 = F.linear(h_sel, lm_head_weight)
-        return F.cross_entropy(logits_t2.float(), targets_t2[valid_mask])
+        return F.cross_entropy(logits_t2.float(), y2[valid])
 
 
 @torch.no_grad()
 def evaluate_val_loss(
-    model: torch.nn.Module,
-    val_arr: np.memmap,
-    seq_len: int,
-    batch_size: int,
-    n_batches: int,
-    device: torch.device,
+    model: nn.Module,
+    val_blocks: np.ndarray,
+    batch_size: int = 64,
+    max_eval_blocks: int = 0,
+    device: torch.device = torch.device("cuda"),
     bos_id: int = 1,
-    eos_id: int = 2,
-    use_doc_mask: bool = True,
+    pad_id: int = 3,
 ) -> float:
+    """Evaluate exact token-weighted validation cross-entropy across `val_blocks [N_val, L]`.
+
+    Uses a batch-size-independent block count (`max_eval_blocks <= 0` evaluates 100% of `val_blocks`)
+    so Stage 1 and Stage 2 evaluate on the exact same validation set regardless of training microbatch.
+    """
     raw = model._orig_mod if hasattr(model, "_orig_mod") else model
+    was_training = model.training
     raw.eval()
-    total_loss = 0.0
-    stride = (len(val_arr) - seq_len - 1) // max(1, n_batches * batch_size)
-    stride = max(1, min(stride, seq_len))
-    pos = 0
-    for _ in range(n_batches):
-        xs = np.empty((batch_size, seq_len), dtype=np.int64)
-        ys = np.empty((batch_size, seq_len), dtype=np.int64)
-        for b in range(batch_size):
-            if pos + seq_len + 1 >= len(val_arr):
-                pos = 0
-            chunk = val_arr[pos : pos + seq_len + 1].astype(np.int64)
-            xs[b] = chunk[:-1]
-            ys[b] = chunk[1:]
-            pos += stride
-        x_t = torch.from_numpy(xs).to(device, non_blocking=True)
-        y_t = torch.from_numpy(ys).to(device, non_blocking=True)
-        # Do not predict next doc's BOS from previous doc's EOS
-        y_masked = torch.where(x_t == eos_id, torch.full_like(y_t, -100), y_t)
+
+    n_blocks = val_blocks.shape[0]
+    n_eval_blocks = min(n_blocks, max_eval_blocks) if max_eval_blocks > 0 else n_blocks
+    indices = (
+        np.linspace(0, n_blocks - 1, num=n_eval_blocks, dtype=np.int64)
+        if n_eval_blocks < n_blocks
+        else np.arange(n_blocks, dtype=np.int64)
+    )
+
+    total_nll = 0.0
+    total_toks = 0
+    for start in range(0, n_eval_blocks, batch_size):
+        sel = indices[start : start + batch_size]
+        x_np = np.asarray(val_blocks[sel], dtype=np.int64)
+        x_t = torch.from_numpy(x_np).to(device, non_blocking=True)
         with torch.amp.autocast("cuda", dtype=torch.bfloat16):
-            if use_doc_mask:
-                mask4d, pos_ids, _ = build_doc_causal_mask_and_pos(x_t, bos_id=bos_id, dtype=torch.bfloat16)
-                logits = raw(input_ids=x_t, attention_mask=mask4d, position_ids=pos_ids).logits
-            else:
-                logits = raw(input_ids=x_t).logits
-            loss = F.cross_entropy(logits.view(-1, logits.size(-1)), y_masked.view(-1), ignore_index=-100)
-        total_loss += float(loss.item())
-    model.train()
-    return total_loss / n_batches
+            mask4d, pos_ids, _, y_t, _ = derive_block_mask_pos_targets(
+                x_t, bos_id=bos_id, pad_id=pad_id, dtype=torch.bfloat16
+            )
+            logits = raw(input_ids=x_t, attention_mask=mask4d, position_ids=pos_ids).logits
+            n_val = int((y_t >= 0).sum().item())
+            if n_val > 0:
+                nll = F.cross_entropy(
+                    logits.view(-1, logits.size(-1)).float(),
+                    y_t.view(-1),
+                    ignore_index=-100,
+                    reduction="sum",
+                )
+                total_nll += float(nll.item())
+                total_toks += n_val
+
+    if was_training:
+        model.train()
+    return total_nll / max(1, total_toks)
 
 
 @torch.no_grad()
 def run_ime_probe(
-    model: torch.nn.Module,
+    model: nn.Module,
     sp: spm.SentencePieceProcessor,
     device: torch.device,
 ) -> dict[str, int]:
     raw = model._orig_mod if hasattr(model, "_orig_mod") else model
+    was_training = model.training
     raw.eval()
     bos = sp.bos_id()
 
@@ -405,7 +448,8 @@ def run_ime_probe(
         if best == exp:
             short_ok += 1
 
-    raw.train()
+    if was_training:
+        raw.train()
     return {
         "sc_ok": sc_ok,
         "sc_tot": len(SINGLE_CHAR_PROBES),

@@ -246,9 +246,29 @@ fn handle_client(
             Request::OpenMenu { x, y, .. } => Some((None, Some((x, y)))),
             _ => None,
         };
-        let (resp, ui_state) = {
+        let key_ch = match &req {
+            Request::KeyEvent {
+                ch,
+                is_key_up: false,
+                ..
+            } => *ch,
+            _ => None,
+        };
+        let (resp, ui_state, warmup) = {
             let mut d = dispatcher.lock().unwrap_or_else(|e| e.into_inner());
-            d.handle(req)
+            let (resp, ui_state) = d.handle(req);
+            let warmup = match &resp {
+                Response::Key(kr)
+                    if kr.commit_text.is_some()
+                        || (!kr.eaten
+                            && kr.input_mode == mei_ipc::InputModeWire::Zh
+                            && key_ch.is_some_and(|c| !c.is_control())) =>
+                {
+                    d.pending_neural_warmup()
+                }
+                _ => None,
+            };
+            (resp, ui_state, warmup)
         };
         if let Some(id) = destroyed_id {
             owned_sessions.retain(|&s| s != id);
@@ -256,11 +276,14 @@ fn handle_client(
         if let Response::SessionCreated { session_id, .. } = resp {
             owned_sessions.push(session_id);
         }
-        // Reply to the host TSF client before waking the Direct2D UI thread so
-        // inline preedit / committed text lands with minimal critical-path latency.
+        // Reply to the host TSF client before waking the Direct2D UI thread or pre-warming
+        // `NeuralKvCache` so inline preedit / committed text lands with zero prefill blocking.
         let write_ok = mei_ipc::write_response(&mut pipe, &resp).is_ok();
         if let Some(state) = ui_state {
             ui.post_state(state);
+        }
+        if let Some((nlm, ctx)) = warmup {
+            mei_core::decoder::warm_neural_context(&nlm, &ctx);
         }
         if matches!(resp, Response::Ack)
             && let Some((cmd_opt, open_opt)) = menu_action
