@@ -678,6 +678,153 @@ def collate_tree_batch(items: list[dict[str, np.ndarray]]) -> dict[str, torch.Te
     return out
 
 
+def emit_tree_pack(
+    segs: list[dict],
+    *,
+    s_pad: int,
+    t_pad: int,
+    l_s: int,
+    l_t: int,
+) -> dict[str, np.ndarray]:
+    """Pack a list of tree-aligned segments into one fixed-shape `[l_s]` / `[l_t]` block."""
+    s_x = np.full(l_s, s_pad, dtype=np.int64)
+    s_y = np.full(l_s, -100, dtype=np.int64)
+    t_toks = np.full(l_t, t_pad, dtype=np.int64)
+    t_parents = np.full(l_t, -2, dtype=np.int64)  # -2 = PAD, -1 = Tree Root!
+    t_depths = np.zeros(l_t, dtype=np.int64)
+    t_anc = np.eye(l_t, dtype=np.bool_)
+    exact_n = np.full(l_s, -1, dtype=np.int64)
+    over_pairs: list[tuple[int, int, int]] = []  # (s_pos, t_pos, gid)
+
+    s_off = t_off = 0
+    for seg in segs:
+        ns = len(seg["s_in"])
+        nt = len(seg["tree_toks"])
+        s_x[s_off : s_off + ns] = seg["s_in"]
+        s_y[s_off : s_off + ns] = seg["s_tgt"]
+
+        t_toks[t_off : t_off + nt] = seg["tree_toks"]
+        t_depths[t_off : t_off + nt] = seg["tree_depths"]
+        for k_loc, p_loc in enumerate(seg["tree_parents"]):
+            q = t_off + k_loc
+            if p_loc < 0:
+                t_parents[q] = -1
+            else:
+                pg = t_off + p_loc
+                t_parents[q] = pg
+                t_anc[q, t_off : q] = t_anc[pg, t_off : q]
+            t_anc[q, q] = True
+
+        for i_loc, en in enumerate(seg["exact_node"]):
+            if en >= 0:
+                s_pos = s_off + i_loc
+                exact_n[s_pos] = t_off + en
+                for on_loc, gid in seg["over_nodes"][i_loc]:
+                    over_pairs.append((s_pos, t_off + on_loc, gid))
+
+        s_off += ns
+        t_off += nt
+
+    assert s_off <= l_s and t_off <= l_t
+    if over_pairs:
+        over_arr = np.asarray(over_pairs, dtype=np.int64)
+    else:
+        over_arr = np.empty((0, 3), dtype=np.int64)
+
+    return {
+        "s_x": s_x,
+        "s_y": s_y,
+        "t_toks": t_toks,
+        "t_parents": t_parents,
+        "t_depths": t_depths,
+        "t_anc": t_anc,
+        "exact_n": exact_n,
+        "over_pairs": over_arr,
+    }
+
+
+def parse_rs_clauses(path: Path, max_chars: int) -> list[tuple[str, bool]]:
+    """Expand an `RS`/`US`-delimited corpus file into `(clause_text, has_eos)` pairs."""
+    clauses: list[tuple[str, bool]] = []
+    with open(path, "r", encoding="utf-8") as f:
+        recs = [r for r in f.read().split(RS) if r]
+    for rec in recs:
+        if US in rec:
+            fl, txt = rec.split(US, 1)
+            has_eos = fl == "1"
+        else:
+            txt, has_eos = rec, True
+        clauses.extend(split_text_clauses(txt, has_eos, max_chars=max_chars))
+    return clauses
+
+
+def build_val_s2_batches(
+    val_docs_path: Path,
+    aligner: TreeCrossingAligner,
+    *,
+    max_clauses: int,
+    seq_len: int,
+    tree_len: int,
+    batch_size: int,
+) -> tuple[list[dict[str, torch.Tensor]], int, int]:
+    """Deterministically sample `val_docs.txt` clauses at uniform stride and pack in one finite pass."""
+    all_clauses = parse_rs_clauses(val_docs_path, max_chars=seq_len - 24)
+    assert all_clauses, f"No validation clauses found in {val_docs_path}"
+    n_sel = min(len(all_clauses), max_clauses) if max_clauses > 0 else len(all_clauses)
+    sel_idx = (
+        np.linspace(0, len(all_clauses) - 1, num=n_sel, dtype=np.int64)
+        if n_sel < len(all_clauses)
+        else np.arange(len(all_clauses), dtype=np.int64)
+    )
+
+    packed_blocks: list[dict[str, np.ndarray]] = []
+    open_bins: list[list] = []
+    aligned_clauses = 0
+
+    for idx in sel_idx:
+        c_txt, c_eos = all_clauses[int(idx)]
+        al = aligner.align_tree_segment(c_txt, c_eos, max_student_len=seq_len, max_tree_nodes=tree_len)
+        if al is None:
+            continue
+        aligned_clauses += 1
+        ns, nt = len(al["s_in"]), len(al["tree_toks"])
+
+        best_idx = -1
+        best_rem_s = seq_len + 1
+        for b_idx, (us, ut, _) in enumerate(open_bins):
+            if us + ns <= seq_len and ut + nt <= tree_len:
+                rem_s = seq_len - (us + ns)
+                if rem_s < best_rem_s:
+                    best_rem_s = rem_s
+                    best_idx = b_idx
+
+        if best_idx >= 0:
+            b_entry = open_bins[best_idx]
+            b_entry[0] += ns
+            b_entry[1] += nt
+            b_entry[2].append(al)
+            if (seq_len - b_entry[0] < 6) or (tree_len - b_entry[1] < 10):
+                open_bins.pop(best_idx)
+                packed_blocks.append(
+                    emit_tree_pack(b_entry[2], s_pad=aligner.s_pad, t_pad=aligner.t_pad, l_s=seq_len, l_t=tree_len)
+                )
+        else:
+            open_bins.append([ns, nt, [al]])
+
+    for _, _, segs in open_bins:
+        packed_blocks.append(
+            emit_tree_pack(segs, s_pad=aligner.s_pad, t_pad=aligner.t_pad, l_s=seq_len, l_t=tree_len)
+        )
+
+    assert packed_blocks, f"No valid tree-aligned validation blocks built from {val_docs_path}"
+    val_bs = max(1, min(batch_size, 16))
+    batches = [
+        collate_tree_batch(packed_blocks[start : start + val_bs])
+        for start in range(0, len(packed_blocks), val_bs)
+    ]
+    return batches, aligned_clauses, len(packed_blocks)
+
+
 class TreeAlignedPackedDataset(IterableDataset):
     """Streams corpus documents, aligns per-segment Teacher Prefix Tries, and Best-Fit packs `[L_S]` / `[L_T]`."""
 
@@ -722,62 +869,6 @@ class TreeAlignedPackedDataset(IterableDataset):
         my_buckets = self.bucket_paths[wid::nw] or self.bucket_paths
         L_S, L_T = self.seq_len, self.tree_len
 
-        def emit_pack(segs: list[dict]) -> dict[str, np.ndarray]:
-            s_x = np.full(L_S, aligner.s_pad, dtype=np.int64)
-            s_y = np.full(L_S, -100, dtype=np.int64)
-            t_toks = np.full(L_T, aligner.t_pad, dtype=np.int64)
-            t_parents = np.full(L_T, -2, dtype=np.int64)  # -2 = PAD, -1 = Tree Root!
-            t_depths = np.zeros(L_T, dtype=np.int64)
-            t_anc = np.eye(L_T, dtype=np.bool_)
-            exact_n = np.full(L_S, -1, dtype=np.int64)
-            over_pairs: list[tuple[int, int, int]] = []  # (s_pos, t_pos, gid)
-
-            s_off = t_off = 0
-            for seg in segs:
-                ns = len(seg["s_in"])
-                nt = len(seg["tree_toks"])
-                s_x[s_off : s_off + ns] = seg["s_in"]
-                s_y[s_off : s_off + ns] = seg["s_tgt"]
-
-                t_toks[t_off : t_off + nt] = seg["tree_toks"]
-                t_depths[t_off : t_off + nt] = seg["tree_depths"]
-                for k_loc, p_loc in enumerate(seg["tree_parents"]):
-                    q = t_off + k_loc
-                    if p_loc < 0:
-                        t_parents[q] = -1
-                    else:
-                        pg = t_off + p_loc
-                        t_parents[q] = pg
-                        t_anc[q, t_off : q] = t_anc[pg, t_off : q]
-                    t_anc[q, q] = True
-
-                for i_loc, en in enumerate(seg["exact_node"]):
-                    if en >= 0:
-                        s_pos = s_off + i_loc
-                        exact_n[s_pos] = t_off + en
-                        for on_loc, gid in seg["over_nodes"][i_loc]:
-                            over_pairs.append((s_pos, t_off + on_loc, gid))
-
-                s_off += ns
-                t_off += nt
-
-            assert s_off <= L_S and t_off <= L_T
-            if over_pairs:
-                over_arr = np.asarray(over_pairs, dtype=np.int64)
-            else:
-                over_arr = np.empty((0, 3), dtype=np.int64)
-
-            return {
-                "s_x": s_x,
-                "s_y": s_y,
-                "t_toks": t_toks,
-                "t_parents": t_parents,
-                "t_depths": t_depths,
-                "t_anc": t_anc,
-                "exact_n": exact_n,
-                "over_pairs": over_arr,
-            }
-
         # Open bins `[used_s, used_t, seg_list]` for Best-Fit multi-bin packing (>95% token utilization)
         open_bins: list[list] = []
 
@@ -818,7 +909,9 @@ class TreeAlignedPackedDataset(IterableDataset):
                             b_entry[2].append(al)
                             if (L_S - b_entry[0] < 6) or (L_T - b_entry[1] < 10):
                                 open_bins.pop(best_idx)
-                                yield emit_pack(b_entry[2])
+                                yield emit_tree_pack(
+                                    b_entry[2], s_pad=aligner.s_pad, t_pad=aligner.t_pad, l_s=L_S, l_t=L_T
+                                )
                         else:
                             if len(open_bins) >= self.max_open_bins:
                                 fullest_idx = max(
@@ -826,7 +919,9 @@ class TreeAlignedPackedDataset(IterableDataset):
                                     key=lambda idx: (open_bins[idx][0] / L_S, open_bins[idx][1] / L_T),
                                 )
                                 full_bin = open_bins.pop(fullest_idx)
-                                yield emit_pack(full_bin[2])
+                                yield emit_tree_pack(
+                                    full_bin[2], s_pad=aligner.s_pad, t_pad=aligner.t_pad, l_s=L_S, l_t=L_T
+                                )
                             open_bins.append([ns, nt, [al]])
 
 
@@ -935,6 +1030,175 @@ def sync_dir_copy(src: Path, dst: Path | None) -> None:
     shutil.copytree(src, dst)
 
 
+def forward_s2_batch(
+    batch: dict[str, torch.Tensor],
+    *,
+    teacher: torch.nn.Module,
+    student: torch.nn.Module,
+    tables: dict[str, torch.Tensor],
+    syl_helper: SyllableBucketLoss,
+    vocab_size: int,
+    bos_id: int,
+    pad_id: int,
+    teacher_chunk_size: int,
+    kd_weight: float,
+    syl_kl_weight: float,
+    ce_weight: float,
+    device: torch.device,
+) -> tuple[torch.Tensor, float, float, float, int, int]:
+    """Single orthogonal Stage-2 batch forward shared by training and held-out validation."""
+    s_x = batch["s_x"].to(device, non_blocking=True)
+    s_y = batch["s_y"].to(device, non_blocking=True)
+    t_toks = batch["t_toks"].to(device, non_blocking=True)
+    t_par = batch["t_parents"].to(device, non_blocking=True)
+    t_dep = batch["t_depths"].to(device, non_blocking=True)
+    t_anc = batch["t_anc"].to(device, non_blocking=True)
+    exact_n = batch["exact_n"].to(device, non_blocking=True)
+    over_quads = batch["over_quads"].to(device, non_blocking=True)
+
+    bsz, l_s = s_x.shape
+    l_t = t_toks.size(1)
+
+    with torch.no_grad(), torch.amp.autocast("cuda", dtype=torch.bfloat16):
+        t_mask4d = build_tree_mask_from_ancestors(t_anc, dtype=torch.bfloat16)
+        t_hidden = teacher.model(
+            input_ids=t_toks, attention_mask=t_mask4d, position_ids=t_dep
+        ).last_hidden_state
+
+    # Flatten active KD positions & build compact step indices (zero silent truncation)
+    t_off = (torch.arange(bsz, device=device) * l_t).unsqueeze(1)
+    ex_global = torch.where(exact_n >= 0, exact_n + t_off, torch.full_like(exact_n, -1)).reshape(-1)
+    kd_mask = ex_global >= 0
+    kd_s_pos = torch.nonzero(kd_mask, as_tuple=False).squeeze(-1)
+    n_kd = int(kd_s_pos.numel())
+    assert n_kd > 0, "Expected at least one active UTF-8 boundary KD step per packed batch!"
+    s_to_m = torch.full((bsz * l_s,), -1, dtype=torch.long, device=device)
+    s_to_m[kd_s_pos] = torch.arange(n_kd, device=device)
+
+    if over_quads.size(0) > 0:
+        b_idx_ov = over_quads[:, 0]
+        ov_s_global = over_quads[:, 1] + b_idx_ov * l_s
+        ov_m = s_to_m[ov_s_global]
+        assert bool((ov_m >= 0).all().item()), "Overshoot edge points to inactive student step!"
+        ov_t_global = over_quads[:, 2] + b_idx_ov * l_t
+        ov_gid = over_quads[:, 3]
+    else:
+        ov_m = kd_s_pos.new_empty((0,))
+        ov_t_global = kd_s_pos.new_empty((0,))
+        ov_gid = kd_s_pos.new_empty((0,))
+
+    with torch.no_grad():
+        p_target = compute_tree_crossing_target_probs(
+            teacher_hidden=t_hidden,
+            teacher_lm_head=teacher.lm_head,
+            tree_toks=t_toks,
+            tree_parents=t_par,
+            anc_allow=t_anc,
+            exact_flat_nodes=ex_global[kd_s_pos],
+            over_step_idx=ov_m,
+            over_flat_nodes=ov_t_global,
+            over_gids=ov_gid,
+            tables=tables,
+            v_s=vocab_size,
+            node_chunk=teacher_chunk_size,
+        )
+        p_log_p = torch.where(
+            p_target > 1e-12, p_target * p_target.clamp(min=1e-12).log(), torch.zeros_like(p_target)
+        ).sum(dim=-1)
+
+    with torch.amp.autocast("cuda", dtype=torch.bfloat16):
+        s_mask4d, s_pos, _, _, _ = derive_block_mask_pos_targets(
+            s_x, bos_id=bos_id, pad_id=pad_id, dtype=torch.bfloat16
+        )
+        s_hidden = student.model(
+            input_ids=s_x, attention_mask=s_mask4d, position_ids=s_pos
+        ).last_hidden_state
+        s_logits = student.lm_head(s_hidden)
+        s_flat = s_logits.view(-1, vocab_size)
+
+        y_flat = s_y.view(-1)
+        n_ce = int((y_flat != -100).sum().item())
+        assert n_ce > 0, "Expected at least one valid CE target token per packed batch!"
+        ce_loss = F.cross_entropy(s_flat.float(), y_flat, ignore_index=-100)
+        s_kd_logits = s_flat[kd_s_pos]
+        log_p_s = F.log_softmax(s_kd_logits.float(), dim=-1)
+        kd_loss = (p_log_p - (p_target * log_p_s).sum(dim=-1)).clamp(min=0.0).mean()
+
+        if syl_kl_weight > 0.0:
+            syl_loss = syl_helper.soft_kl_loss(s_kd_logits, p_target)
+        else:
+            syl_loss = kd_loss.new_zeros(())
+
+        loss = kd_weight * kd_loss + syl_kl_weight * syl_loss + ce_weight * ce_loss
+
+    return loss, float(kd_loss.item()), float(syl_loss.item()), float(ce_loss.item()), n_kd, n_ce
+
+
+@torch.no_grad()
+def evaluate_val_s2_loss(
+    val_batches: list[dict[str, torch.Tensor]],
+    *,
+    teacher: torch.nn.Module,
+    student: torch.nn.Module,
+    tables: dict[str, torch.Tensor],
+    syl_helper: SyllableBucketLoss,
+    vocab_size: int,
+    bos_id: int,
+    pad_id: int,
+    teacher_chunk_size: int,
+    kd_weight: float,
+    syl_kl_weight: float,
+    ce_weight: float,
+    device: torch.device,
+) -> dict[str, float]:
+    """Evaluate exact token-weighted Stage-2 objective `L_S2` on held-out validation blocks."""
+    raw = student._orig_mod if hasattr(student, "_orig_mod") else student
+    was_training = student.training
+    raw.eval()
+
+    tot_kd = 0.0
+    tot_syl = 0.0
+    tot_ce = 0.0
+    tot_n_kd = 0
+    tot_n_ce = 0
+
+    for batch in val_batches:
+        _, kd_v, syl_v, ce_v, n_kd, n_ce = forward_s2_batch(
+            batch,
+            teacher=teacher,
+            student=raw,
+            tables=tables,
+            syl_helper=syl_helper,
+            vocab_size=vocab_size,
+            bos_id=bos_id,
+            pad_id=pad_id,
+            teacher_chunk_size=teacher_chunk_size,
+            kd_weight=kd_weight,
+            syl_kl_weight=syl_kl_weight,
+            ce_weight=ce_weight,
+            device=device,
+        )
+        tot_kd += kd_v * n_kd
+        tot_syl += syl_v * n_kd
+        tot_ce += ce_v * n_ce
+        tot_n_kd += n_kd
+        tot_n_ce += n_ce
+
+    if was_training:
+        student.train()
+
+    mean_kd = tot_kd / max(1, tot_n_kd)
+    mean_syl = tot_syl / max(1, tot_n_kd)
+    mean_ce = tot_ce / max(1, tot_n_ce)
+    mean_s2 = kd_weight * mean_kd + syl_kl_weight * mean_syl + ce_weight * mean_ce
+    return {
+        "s2": mean_s2,
+        "kd": mean_kd,
+        "syl_kl": mean_syl,
+        "ce": mean_ce,
+    }
+
+
 def main() -> None:
     ap = argparse.ArgumentParser()
     ap.add_argument("--teacher", type=str, default="Qwen/Qwen3-8B-Base")
@@ -970,6 +1234,12 @@ def main() -> None:
 
     ap.add_argument("--eval-interval", type=int, default=250)
     ap.add_argument("--max-eval-blocks", type=int, default=0, help="0 = full val_blocks.bin coverage")
+    ap.add_argument(
+        "--val-kd-clauses",
+        type=int,
+        default=512,
+        help="Uniform-stride held-out val_docs.txt clauses packed for exact L_S2 validation",
+    )
     ap.add_argument("--log-interval", type=int, default=25)
     ap.add_argument("--self-test", action="store_true", default=False)
     ap.add_argument("--bench-steps", type=int, default=0)
@@ -1077,7 +1347,28 @@ def main() -> None:
     data_iter = iter(loader)
 
     args.out_dir.mkdir(parents=True, exist_ok=True)
+    if args.sync_dir is not None:
+        args.sync_dir.mkdir(parents=True, exist_ok=True)
     log_file = args.out_dir / "train_log.jsonl"
+
+    val_s2_batches: list[dict[str, torch.Tensor]] = []
+    val_docs_path = args.data_dir / "val_docs.txt"
+    if args.bench_steps == 0:
+        assert args.val_kd_clauses > 0, "--val-kd-clauses must be > 0"
+        assert val_docs_path.is_file(), f"Missing required validation corpus: {val_docs_path}"
+        val_s2_batches, n_val_clauses, n_val_kd_blocks = build_val_s2_batches(
+            val_docs_path,
+            aligner,
+            max_clauses=args.val_kd_clauses,
+            seq_len=args.seq_len,
+            tree_len=args.tree_len,
+            batch_size=args.batch_size,
+        )
+        print(
+            f"Prepared {n_val_clauses} uniform-stride validation clauses -> "
+            f"{n_val_kd_blocks} blocks ({len(val_s2_batches)} batches) from {val_docs_path.name}",
+            flush=True,
+        )
 
     def get_lr(step: int) -> float:
         if step < warmup_steps:
@@ -1085,7 +1376,8 @@ def main() -> None:
         prog = min(1.0, (step - warmup_steps) / max(1, total_steps - warmup_steps))
         return args.min_lr + 0.5 * (args.max_lr - args.min_lr) * (1.0 + math.cos(math.pi * prog))
 
-    best_val_loss = float("inf")
+    # Select `best_hf` strictly among distilled checkpoints (`step >= 1`) using held-out `L_S2`.
+    best_val_s2 = float("inf")
     if args.bench_steps == 0:
         val0 = evaluate_val_loss(
             student,
@@ -1096,14 +1388,44 @@ def main() -> None:
             bos_id=bos_id,
             pad_id=pad_id,
         )
-        best_val_loss = val0
+        s2_0 = evaluate_val_s2_loss(
+            val_s2_batches,
+            teacher=teacher,
+            student=student,
+            tables=tables,
+            syl_helper=syl_helper,
+            vocab_size=vocab_size,
+            bos_id=bos_id,
+            pad_id=pad_id,
+            teacher_chunk_size=args.teacher_chunk_size,
+            kd_weight=args.kd_weight,
+            syl_kl_weight=args.syl_kl_weight,
+            ce_weight=args.ce_weight,
+            device=device,
+        )
         p0 = run_ime_probe(student, sp, device)
         print(
-            f"  [EVAL step=0 (init)] val_loss={val0:.4f} (ppl={math.exp(min(20.0,val0)):.2f}) | "
+            f"  [EVAL step=0 (init)] val_s2={s2_0['s2']:.4f} (kd={s2_0['kd']:.4f} syl={s2_0['syl_kl']:.4f}) | "
+            f"val_ce={val0:.4f} (ppl={math.exp(min(20.0,val0)):.2f}) | "
             f"IME: SC={p0['sc_ok']}/{p0['sc_tot']} Homo={p0['homo_ok']}/{p0['homo_tot']} "
             f"Eval4={p0['eval4_ok']}/{p0['eval4_tot']} Short={p0['short_ok']}/{p0['short_tot']}",
             flush=True,
         )
+        with open(log_file, "a", encoding="utf-8") as lf:
+            lf.write(
+                json.dumps({
+                    "eval_step": 0,
+                    "tokens": 0,
+                    "val_s2": round(s2_0["s2"], 5),
+                    "val_kd": round(s2_0["kd"], 5),
+                    "val_syl_kl": round(s2_0["syl_kl"], 5),
+                    "val_loss": round(val0, 5),
+                    "val_ppl": round(math.exp(min(20.0, val0)), 3),
+                    "probe": p0,
+                    "elapsed_sec": 0.0,
+                })
+                + "\n"
+            )
 
     t_start = time.time()
     t_log = time.time()
@@ -1121,94 +1443,26 @@ def main() -> None:
 
         for _ in range(args.grad_accum):
             batch = next(data_iter)
-            s_x = batch["s_x"].to(device, non_blocking=True)
-            s_y = batch["s_y"].to(device, non_blocking=True)
-            t_toks = batch["t_toks"].to(device, non_blocking=True)
-            t_par = batch["t_parents"].to(device, non_blocking=True)
-            t_dep = batch["t_depths"].to(device, non_blocking=True)
-            t_anc = batch["t_anc"].to(device, non_blocking=True)
-            exact_n = batch["exact_n"].to(device, non_blocking=True)
-            over_quads = batch["over_quads"].to(device, non_blocking=True)
-
-            bsz, l_s = s_x.shape
-            l_t = t_toks.size(1)
-
-            with torch.no_grad(), torch.amp.autocast("cuda", dtype=torch.bfloat16):
-                t_mask4d = build_tree_mask_from_ancestors(t_anc, dtype=torch.bfloat16)
-                t_hidden = teacher.model(
-                    input_ids=t_toks, attention_mask=t_mask4d, position_ids=t_dep
-                ).last_hidden_state
-
-            # Flatten active KD positions & build compact step indices (zero silent truncation)
-            t_off = (torch.arange(bsz, device=device) * l_t).unsqueeze(1)
-            ex_global = torch.where(exact_n >= 0, exact_n + t_off, torch.full_like(exact_n, -1)).reshape(-1)
-            kd_mask = ex_global >= 0
-            kd_s_pos = torch.nonzero(kd_mask, as_tuple=False).squeeze(-1)
-            s_to_m = torch.full((bsz * l_s,), -1, dtype=torch.long, device=device)
-            s_to_m[kd_s_pos] = torch.arange(kd_s_pos.numel(), device=device)
-
-            if over_quads.size(0) > 0:
-                b_idx_ov = over_quads[:, 0]
-                ov_s_global = over_quads[:, 1] + b_idx_ov * l_s
-                ov_m = s_to_m[ov_s_global]
-                assert bool((ov_m >= 0).all().item()), "Overshoot edge points to inactive student step!"
-                ov_t_global = over_quads[:, 2] + b_idx_ov * l_t
-                ov_gid = over_quads[:, 3]
-            else:
-                ov_m = kd_s_pos.new_empty((0,))
-                ov_t_global = kd_s_pos.new_empty((0,))
-                ov_gid = kd_s_pos.new_empty((0,))
-
-            with torch.no_grad():
-                p_target = compute_tree_crossing_target_probs(
-                    teacher_hidden=t_hidden,
-                    teacher_lm_head=teacher.lm_head,
-                    tree_toks=t_toks,
-                    tree_parents=t_par,
-                    anc_allow=t_anc,
-                    exact_flat_nodes=ex_global[kd_s_pos],
-                    over_step_idx=ov_m,
-                    over_flat_nodes=ov_t_global,
-                    over_gids=ov_gid,
-                    tables=tables,
-                    v_s=vocab_size,
-                    node_chunk=args.teacher_chunk_size,
-                )
-                p_log_p = torch.where(
-                    p_target > 1e-12, p_target * p_target.clamp(min=1e-12).log(), torch.zeros_like(p_target)
-                ).sum(dim=-1)
-
-            with torch.amp.autocast("cuda", dtype=torch.bfloat16):
-                s_mask4d, s_pos, _, _, _ = derive_block_mask_pos_targets(
-                    s_x, bos_id=bos_id, pad_id=pad_id, dtype=torch.bfloat16
-                )
-                s_hidden = student.model(
-                    input_ids=s_x, attention_mask=s_mask4d, position_ids=s_pos
-                ).last_hidden_state
-                s_logits = student.lm_head(s_hidden)
-                s_flat = s_logits.view(-1, vocab_size)
-
-                ce_loss = F.cross_entropy(s_flat, s_y.view(-1), ignore_index=-100)
-                s_kd_logits = s_flat[kd_s_pos]
-                log_p_s = F.log_softmax(s_kd_logits.float(), dim=-1)
-                kd_loss = (p_log_p - (p_target * log_p_s).sum(dim=-1)).clamp(min=0.0).mean()
-
-                if args.syl_kl_weight > 0.0:
-                    syl_loss = syl_helper.soft_kl_loss(s_kd_logits, p_target)
-                else:
-                    syl_loss = kd_loss.new_zeros(())
-
-                loss = (
-                    args.kd_weight * kd_loss
-                    + args.syl_kl_weight * syl_loss
-                    + args.ce_weight * ce_loss
-                )
-                scaled = loss / args.grad_accum
-
+            loss, kd_v, syl_v, ce_v, _, _ = forward_s2_batch(
+                batch,
+                teacher=teacher,
+                student=student,
+                tables=tables,
+                syl_helper=syl_helper,
+                vocab_size=vocab_size,
+                bos_id=bos_id,
+                pad_id=pad_id,
+                teacher_chunk_size=args.teacher_chunk_size,
+                kd_weight=args.kd_weight,
+                syl_kl_weight=args.syl_kl_weight,
+                ce_weight=args.ce_weight,
+                device=device,
+            )
+            scaled = loss / args.grad_accum
             scaled.backward()
-            st["kd"] += float(kd_loss.item()) / args.grad_accum
-            st["syl"] += float(syl_loss.item()) / args.grad_accum
-            st["ce"] += float(ce_loss.item()) / args.grad_accum
+            st["kd"] += kd_v / args.grad_accum
+            st["syl"] += syl_v / args.grad_accum
+            st["ce"] += ce_v / args.grad_accum
 
         grad_norm = float(torch.nn.utils.clip_grad_norm_(student.parameters(), 1.0).item())
         optimizer.step()
@@ -1268,35 +1522,59 @@ def main() -> None:
                 bos_id=bos_id,
                 pad_id=pad_id,
             )
+            s2_ev = evaluate_val_s2_loss(
+                val_s2_batches,
+                teacher=teacher,
+                student=student,
+                tables=tables,
+                syl_helper=syl_helper,
+                vocab_size=vocab_size,
+                bos_id=bos_id,
+                pad_id=pad_id,
+                teacher_chunk_size=args.teacher_chunk_size,
+                kd_weight=args.kd_weight,
+                syl_kl_weight=args.syl_kl_weight,
+                ce_weight=args.ce_weight,
+                device=device,
+            )
             ppl = math.exp(min(20.0, val_loss))
             probe = run_ime_probe(student, sp, device)
             print(
-                f"  [EVAL step={step}] val_loss={val_loss:.4f} (ppl={ppl:.2f}) | "
+                f"  [EVAL step={step}] val_s2={s2_ev['s2']:.4f} (kd={s2_ev['kd']:.4f} syl={s2_ev['syl_kl']:.4f}) | "
+                f"val_ce={val_loss:.4f} (ppl={ppl:.2f}) | "
                 f"IME: SC={probe['sc_ok']}/{probe['sc_tot']} Homo={probe['homo_ok']}/{probe['homo_tot']} "
                 f"Eval4={probe['eval4_ok']}/{probe['eval4_tot']} Short={probe['short_ok']}/{probe['short_tot']}",
                 flush=True,
             )
             with open(log_file, "a", encoding="utf-8") as lf:
-                lf.write(json.dumps({
-                    "eval_step": step,
-                    "tokens": step * tokens_per_step,
-                    "val_loss": round(val_loss, 5),
-                    "val_ppl": round(ppl, 3),
-                    "probe": probe,
-                    "elapsed_sec": round(time.time() - t_start, 1),
-                }) + "\n")
-            if val_loss < best_val_loss:
-                best_val_loss = val_loss
+                lf.write(
+                    json.dumps({
+                        "eval_step": step,
+                        "tokens": step * tokens_per_step,
+                        "val_s2": round(s2_ev["s2"], 5),
+                        "val_kd": round(s2_ev["kd"], 5),
+                        "val_syl_kl": round(s2_ev["syl_kl"], 5),
+                        "val_loss": round(val_loss, 5),
+                        "val_ppl": round(ppl, 3),
+                        "probe": probe,
+                        "elapsed_sec": round(time.time() - t_start, 1),
+                    })
+                    + "\n"
+                )
+
+            if s2_ev["s2"] < best_val_s2:
+                best_val_s2 = s2_ev["s2"]
                 save_hf_checkpoint(student, args.out_dir / "best_hf", args.tok_model)
                 if args.sync_dir is not None:
                     sync_dir_copy(args.out_dir / "best_hf", args.sync_dir / "best_hf")
-                    shutil.copy(log_file, args.sync_dir / "train_log.jsonl")
             save_hf_checkpoint(student, args.out_dir / "latest_hf", args.tok_model)
+            if args.sync_dir is not None:
+                sync_dir_copy(args.out_dir / "latest_hf", args.sync_dir / "latest_hf")
+                shutil.copy(log_file, args.sync_dir / "train_log.jsonl")
             t_log = time.time()
 
     print(
-        f"STAGE2 KD COMPLETE in {(time.time()-t_start)/60:.1f} min | best_val_loss={best_val_loss:.4f} "
-        f"(ppl={math.exp(best_val_loss):.2f})",
+        f"STAGE2 KD COMPLETE in {(time.time()-t_start)/60:.1f} min | best_val_s2={best_val_s2:.4f}",
         flush=True,
     )
 
