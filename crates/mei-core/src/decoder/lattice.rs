@@ -194,13 +194,17 @@ pub(super) fn build_word_lattice<'a>(
     collect_zh_edges(input.as_bytes(), dag, lex, memory, cfg, syl_stack, &mut lattice);
     collect_en_edges(input, lex, memory, cfg, &mut lattice);
 
-    finalize_edges(&mut lattice.edges, lex.lm, lex.sys_zh, memory, mem_cache, cfg);
-    let tail_cap = if cfg.lm_backend == LmBackend::Neural && lex.neural_lm.is_some() {
-        16
-    } else {
-        6
-    };
-    prune_lattice_edges(lattice.edges, len, tail_cap, prune_order, prune_keep)
+    let is_neural = cfg.lm_backend == LmBackend::Neural && lex.neural_lm.is_some();
+    let active_lm = if is_neural { None } else { lex.lm };
+    finalize_edges(
+        &mut lattice.edges,
+        active_lm,
+        lex.sys_zh,
+        memory,
+        mem_cache,
+        cfg,
+    );
+    prune_lattice_edges(lattice.edges, len, is_neural, prune_order, prune_keep)
 }
 
 /// Collects Chinese `WordEdge`s from `sys_zh`, `ext_zhs`, jianpin shortcuts, and `UserMemory`.
@@ -215,6 +219,11 @@ fn collect_zh_edges<'a>(
 ) {
     let len = bytes.len();
     let has_user_zh = memory.has_zh_words();
+    let sys_posting_limit = if cfg.lm_backend == LmBackend::Neural && lex.neural_lm.is_some() {
+        cfg.node_posting_limit.max(16)
+    } else {
+        cfg.node_posting_limit
+    };
     syl_stack.clear();
     let mut emit_zh = |start: usize,
                        end: usize,
@@ -264,7 +273,7 @@ fn collect_zh_edges<'a>(
             0.0,
             true,
             syl_stack,
-            cfg.node_posting_limit,
+            sys_posting_limit,
             &mut emit_zh,
         );
         for ext in lex.ext_zhs {
@@ -672,7 +681,7 @@ fn collect_en_edges<'a>(
 fn prune_lattice_edges<'a>(
     edges: Vec<WordEdge<'a>>,
     len: usize,
-    tail_cap: usize,
+    is_neural: bool,
     order: &mut Vec<(u32, usize)>,
     keep: &mut Vec<bool>,
 ) -> Vec<WordEdge<'a>> {
@@ -695,10 +704,8 @@ fn prune_lattice_edges<'a>(
     while i < n {
         let span_key = order[i].0;
         let first_e = &edges[order[i].1];
-        let cap = if first_e.start == 0 && first_e.end == len {
+        let cap = if is_neural || (first_e.start == 0 && first_e.end == len) {
             16
-        } else if first_e.end == len {
-            tail_cap
         } else if first_e.start == 0 {
             10
         } else {
@@ -1190,6 +1197,11 @@ pub(super) fn collect_exact_zh_edges<'a>(
     }
 
     let mut edges = builder.edges;
-    finalize_edges(&mut edges, lex.lm, lex.sys_zh, memory, mem_cache, cfg);
+    let active_lm = if cfg.lm_backend == LmBackend::Neural && lex.neural_lm.is_some() {
+        None
+    } else {
+        lex.lm
+    };
+    finalize_edges(&mut edges, active_lm, lex.sys_zh, memory, mem_cache, cfg);
     edges
 }

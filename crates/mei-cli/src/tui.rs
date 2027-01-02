@@ -220,7 +220,14 @@ impl TuiApp {
                     self.dispatcher.apply_config(cfg);
                     let actual = self.engine().lm_backend();
                     self.status_toast = if actual != next {
-                        "神经语言模型加载失败 — 已保持 3-gram 统计模型".into()
+                        match next {
+                            LmBackend::Neural => {
+                                "神经语言模型加载失败 — 已保持 3-gram 统计模型".into()
+                            }
+                            LmBackend::Ngram => {
+                                "3-gram 统计模型加载失败 — 已保持 Mei-15M 神经语言模型".into()
+                            }
+                        }
                     } else {
                         match actual {
                             LmBackend::Ngram => "语言模型已切换为：3-gram 统计模型 (默认)".into(),
@@ -957,5 +964,120 @@ mod tests {
         app.handle_key(press(KeyCode::F(5)));
         assert_eq!(app.engine().lm_backend(), LmBackend::Ngram);
         assert!(app.status_toast.contains("zh_neural.gguf"));
+
+        // Corrupt deferred GGUF path: Ngram -> Neural reports neural load failure.
+        let bad_dir =
+            std::env::temp_dir().join(format!("mei_tui_f5_err_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&bad_dir);
+        std::fs::create_dir_all(&bad_dir).unwrap();
+        let bad_gguf = bad_dir.join("bad.gguf");
+        let bad_meilm = bad_dir.join("bad.meilm");
+        std::fs::write(&bad_gguf, b"NOT_GGUF").unwrap();
+        std::fs::write(&bad_meilm, b"NOT_MEILM").unwrap();
+
+        let mut eng_bad_neural = test_engine();
+        eng_bad_neural.set_neural_model_path(Some(bad_gguf));
+        let mut app_bad_neural = TuiApp::new(eng_bad_neural);
+        app_bad_neural.handle_key(press(KeyCode::F(5)));
+        assert_eq!(app_bad_neural.engine().lm_backend(), LmBackend::Ngram);
+        assert!(app_bad_neural.status_toast.contains("神经语言模型加载失败"));
+
+        // Corrupt deferred 3-gram path while booted in Neural mode: Neural -> Ngram reports 3-gram load failure.
+        let mut mini_gguf = Vec::new();
+        {
+            let push_str = |buf: &mut Vec<u8>, s: &str| {
+                buf.extend_from_slice(&(s.len() as u64).to_le_bytes());
+                buf.extend_from_slice(s.as_bytes());
+            };
+            let push_u32 = |buf: &mut Vec<u8>, k: &str, v: u32| {
+                push_str(buf, k);
+                buf.extend_from_slice(&4u32.to_le_bytes());
+                buf.extend_from_slice(&v.to_le_bytes());
+            };
+            let push_f32 = |buf: &mut Vec<u8>, k: &str, v: f32| {
+                push_str(buf, k);
+                buf.extend_from_slice(&6u32.to_le_bytes());
+                buf.extend_from_slice(&v.to_le_bytes());
+            };
+            let mut toks = vec!["<unk>".to_string(), "<s>".to_string(), "</s>".to_string(), "<pad>".to_string()];
+            let mut tys = vec![2i32, 3, 3, 3];
+            for b in 0..=255u8 {
+                toks.push(format!("<0x{b:02X}>"));
+                tys.push(6);
+            }
+            let nv = toks.len();
+            let ne = 64usize;
+            let tspecs = [
+                ("token_embd.weight", vec![ne as u64, nv as u64]),
+                ("output_norm.weight", vec![ne as u64]),
+                ("blk.0.attn_norm.weight", vec![ne as u64]),
+                ("blk.0.attn_q.weight", vec![ne as u64, ne as u64]),
+                ("blk.0.attn_k.weight", vec![ne as u64, ne as u64]),
+                ("blk.0.attn_v.weight", vec![ne as u64, ne as u64]),
+                ("blk.0.attn_output.weight", vec![ne as u64, ne as u64]),
+                ("blk.0.attn_q_norm.weight", vec![32u64]),
+                ("blk.0.attn_k_norm.weight", vec![32u64]),
+                ("blk.0.ffn_norm.weight", vec![ne as u64]),
+                ("blk.0.ffn_gate.weight", vec![ne as u64, ne as u64]),
+                ("blk.0.ffn_up.weight", vec![ne as u64, ne as u64]),
+                ("blk.0.ffn_down.weight", vec![ne as u64, ne as u64]),
+            ];
+            mini_gguf.extend_from_slice(b"GGUF");
+            mini_gguf.extend_from_slice(&3u32.to_le_bytes());
+            mini_gguf.extend_from_slice(&(tspecs.len() as u64).to_le_bytes());
+            mini_gguf.extend_from_slice(&13u64.to_le_bytes());
+            push_str(&mut mini_gguf, "general.architecture");
+            mini_gguf.extend_from_slice(&8u32.to_le_bytes());
+            push_str(&mut mini_gguf, "qwen3");
+            push_u32(&mut mini_gguf, "qwen3.block_count", 1);
+            push_u32(&mut mini_gguf, "qwen3.embedding_length", ne as u32);
+            push_u32(&mut mini_gguf, "qwen3.feed_forward_length", ne as u32);
+            push_u32(&mut mini_gguf, "qwen3.attention.head_count", 2);
+            push_u32(&mut mini_gguf, "qwen3.attention.head_count_kv", 2);
+            push_u32(&mut mini_gguf, "qwen3.attention.key_length", 32);
+            push_f32(&mut mini_gguf, "qwen3.attention.layer_norm_rms_epsilon", 1e-6);
+            push_f32(&mut mini_gguf, "qwen3.rope.freq_base", 10000.0);
+            push_u32(&mut mini_gguf, "tokenizer.ggml.bos_token_id", 1);
+            push_u32(&mut mini_gguf, "tokenizer.ggml.eos_token_id", 2);
+            push_str(&mut mini_gguf, "tokenizer.ggml.tokens");
+            mini_gguf.extend_from_slice(&9u32.to_le_bytes());
+            mini_gguf.extend_from_slice(&8u32.to_le_bytes());
+            mini_gguf.extend_from_slice(&(toks.len() as u64).to_le_bytes());
+            for t in &toks {
+                push_str(&mut mini_gguf, t);
+            }
+            push_str(&mut mini_gguf, "tokenizer.ggml.token_type");
+            mini_gguf.extend_from_slice(&9u32.to_le_bytes());
+            mini_gguf.extend_from_slice(&5u32.to_le_bytes());
+            mini_gguf.extend_from_slice(&(tys.len() as u64).to_le_bytes());
+            for &ty in &tys {
+                mini_gguf.extend_from_slice(&ty.to_le_bytes());
+            }
+            let mut off = 0u64;
+            for (name, dims) in &tspecs {
+                push_str(&mut mini_gguf, name);
+                mini_gguf.extend_from_slice(&(dims.len() as u32).to_le_bytes());
+                for &d in dims {
+                    mini_gguf.extend_from_slice(&d.to_le_bytes());
+                }
+                mini_gguf.extend_from_slice(&0u32.to_le_bytes());
+                mini_gguf.extend_from_slice(&off.to_le_bytes());
+                let elem: u64 = dims.iter().product();
+                off = (off + elem * 4).div_ceil(32) * 32;
+            }
+            let data_start = mini_gguf.len().div_ceil(32) * 32;
+            mini_gguf.resize(data_start + off as usize, 0);
+        }
+        let nlm = std::sync::Arc::new(mei_core::neural::NeuralLm::from_bytes(&mini_gguf).unwrap());
+        let mut eng_bad_static = test_engine();
+        eng_bad_static.set_neural_lm(Some(nlm));
+        eng_bad_static.config.lm_backend = LmBackend::Neural;
+        eng_bad_static.set_static_lm_path(Some(bad_meilm));
+        let mut app_bad_static = TuiApp::new(eng_bad_static);
+        app_bad_static.handle_key(press(KeyCode::F(5)));
+        assert_eq!(app_bad_static.engine().lm_backend(), LmBackend::Neural);
+        assert!(app_bad_static.status_toast.contains("3-gram 统计模型加载失败"));
+
+        let _ = std::fs::remove_dir_all(&bad_dir);
     }
 }

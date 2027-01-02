@@ -1,15 +1,17 @@
 //! Single engine loader shared by `mei-server` and `mei-cli`, so evaluation, trace and the
 //! TUI load exactly the same assets with the same policy as the production IME.
 
-use crate::decoder::DecoderConfig;
+use crate::decoder::{DecoderConfig, LmBackend};
 use crate::dict::{EnDict, ZhDict};
 use crate::lm::StaticLm;
 use crate::memory::{MemoryConfig, UserMemory};
+use crate::neural::NeuralLm;
 use crate::session::Engine;
 use crate::symbols::SymbolTable;
 use std::collections::HashSet;
 use std::error::Error;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 /// Asset locations for one engine.
 pub struct EngineFiles<'a> {
@@ -22,6 +24,9 @@ pub struct EngineFiles<'a> {
     pub ext_dicts: &'a [PathBuf],
     /// Optional explicit GGUF neural model override (`None` auto-discovers `data_dir/zh_neural.gguf`).
     pub neural_model: Option<&'a Path>,
+    /// Target startup LM backend: when `LmBackend::Neural`, `zh_lm.meilm` (79 MB) is registered
+    /// lazily instead of opened upfront so neural mode pays zero 3-gram startup I/O or RSS.
+    pub initial_lm_backend: LmBackend,
 }
 
 /// Optional attachment (symbols table or extension dictionary) that failed to load and
@@ -43,13 +48,44 @@ pub fn load_engine(
     let sym_path = files.data_dir.join("symbols.meisym");
     let explicit_neural = files.neural_model.map(Path::to_path_buf);
 
-    let (sys_zh_res, en_res, lm_res, sym_res, mem_res) = std::thread::scope(|s| {
+    let mut skipped = Vec::new();
+    let target_neural_path: Option<PathBuf> = if let Some(p) = explicit_neural {
+        if p.is_file() {
+            Some(p)
+        } else {
+            skipped.push(SkippedAsset {
+                path: p,
+                error: "neural GGUF model file not found".to_string(),
+            });
+            None
+        }
+    } else {
+        let default_neural_path = files.data_dir.join("zh_neural.gguf");
+        default_neural_path.is_file().then_some(default_neural_path)
+    };
+
+    let want_neural =
+        files.initial_lm_backend == LmBackend::Neural && target_neural_path.is_some();
+
+    let (sys_zh_res, en_res, lm_res, neural_res, sym_res, mem_res) = std::thread::scope(|s| {
         let h_zh = s.spawn(|| ZhDict::open(&zh_path));
-        let h_en = s.spawn(|| en_path.exists().then(|| EnDict::open(&en_path)).transpose());
-        let h_lm = s.spawn(|| lm_path.exists().then(|| StaticLm::open(&lm_path)).transpose());
+        let h_en = s.spawn(|| en_path.is_file().then(|| EnDict::open(&en_path)).transpose());
+        let h_lm = s.spawn(|| {
+            (!want_neural && lm_path.is_file())
+                .then(|| StaticLm::open(&lm_path))
+                .transpose()
+        });
+        let neural_ref = target_neural_path.as_deref();
+        let h_neural = s.spawn(move || {
+            if want_neural {
+                neural_ref.map(NeuralLm::open).transpose()
+            } else {
+                Ok(None)
+            }
+        });
         let h_sym = s.spawn(|| {
             sym_path
-                .exists()
+                .is_file()
                 .then(|| SymbolTable::open(&sym_path))
                 .transpose()
         });
@@ -61,6 +97,7 @@ pub fn load_engine(
             h_zh.join().expect("zh dict loader panicked"),
             h_en.join().expect("en dict loader panicked"),
             h_lm.join().expect("lm loader panicked"),
+            h_neural.join().expect("neural lm loader panicked"),
             h_sym.join().expect("symbols loader panicked"),
             mem_res,
         )
@@ -73,22 +110,31 @@ pub fn load_engine(
         mem_res?,
         DecoderConfig::default(),
     );
-    let mut skipped = Vec::new();
-    // Always register GGUF paths lazily so default `LmBackend::Ngram` pays zero GGUF I/O or RAM,
-    // regardless of whether the GGUF resides in `data_dir`, `%APPDATA%`, or a custom path.
-    if let Some(p) = explicit_neural {
-        if p.is_file() {
-            engine.set_neural_model_path(Some(p));
-        } else {
-            skipped.push(SkippedAsset {
-                path: p,
-                error: "neural GGUF model file not found".to_string(),
-            });
+
+    match neural_res {
+        Ok(Some(nlm)) => {
+            engine.set_neural_lm(Some(Arc::new(nlm)));
+            engine.config.lm_backend = LmBackend::Neural;
+            if lm_path.is_file() {
+                engine.set_static_lm_path(Some(lm_path));
+            }
         }
-    } else {
-        let default_neural_path = files.data_dir.join("zh_neural.gguf");
-        if default_neural_path.is_file() {
-            engine.set_neural_model_path(Some(default_neural_path));
+        Ok(None) => {
+            if let Some(p) = target_neural_path {
+                engine.set_neural_model_path(Some(p));
+            }
+        }
+        Err(err) => {
+            if let Some(p) = target_neural_path {
+                skipped.push(SkippedAsset {
+                    path: p.clone(),
+                    error: err.to_string(),
+                });
+                engine.set_neural_model_path(Some(p));
+            }
+            if lm_path.is_file() {
+                engine.lm = Some(StaticLm::open(&lm_path)?);
+            }
         }
     }
     match sym_res {

@@ -73,7 +73,7 @@ flowchart LR
 
 对字节偏移 `p` 处由 $M$ 条词图边 $e_{1..M}$（词条 $w_{1..M}$、音节读音 $s_{1..M}$）展开为 $t$ 个单字符 token $W_{1..t}$（前缀历史 $H_i = [C, W_{<i}]$）的候选路径：
 
-$$g(W_{1..t}, e_{1..M}) = \sum_{i=1}^t \log P_{\text{LM}}(W_i \mid H_i) + \sum_{m=1}^M \underbrace{\Big(\text{reading\_adj}(w_m, s_m) + \text{pinyin\_penalty}(e_m)\Big)}_{\text{词图边发音信道项 }\log P_{\text{channel}}(x \mid w)}$$
+$$g(W_{1..t}, e_{1..M}) = \sum_{i=1}^t \log P_{\text{LM}}(W_i \mid H_i) + \sum_{m=1}^M \underbrace{\Big(\text{reading\_adj}(w_m, s_m) + \text{pinyin\_penalty}(e_m) + \text{tomb\_penalty}(e_m) + \text{switch\_penalty}(e_{m-1}, e_m) + \text{word\_penalty}(e_m) + \Delta_{\text{user}}(e_{m-1}, e_m)\Big)}_{\text{词图边信道与词边界结构项（按词边数 } M \text{ 而非字符数 } t \text{ 计价）}}$$
 
 1. **100% 纯单字符词表（`vocab_size = 10,240`，`model_type = "char"` + `byte_fallback`）**：
    - **多字符 Token = 0**（汉字、ASCII 字母数字与标点、拼音带调字母、希腊字母全部为 BMP 单字符 token；Emoji 等非 BMP 字符走 4 字节 `<0xF0..>` 无损回退），彻底消除中英多字子词与大小写的步数长度偏置；
@@ -81,11 +81,11 @@ $$g(W_{1..t}, e_{1..M}) = \sum_{i=1}^t \log P_{\text{LM}}(W_i \mid H_i) + \sum_{
 2. **与 3-gram 彻底解耦的词典发音信道 `reading_adj`**：
    - 改造 `mei-dictc`：编译 `zh_sys.meidict` 时不再依赖 3-gram `lm_sc.arpa` 相减，而是直接对同一词条的不同读音计数归一化，写入纯粹的条件读音对数概率：
      $$\text{reading\_adj}(w, s) = \ln \frac{\text{count}(w, s)}{\sum_{s'} \text{count}(w, s')} \le 0$$
-   - **物理行为**：95% 单音字/主读音词及精确多音多字词（`目的 [mu di]`、`银行 [yin hang]`）信道项恒为 `0`，完全交由神经 LM 语义裁决；仅在单字硬拼罕见读音（如打 `wodi` 硬拼单字 `我 + 的[di]`，`reading_adj ≈ -6.5`）或简拼/模糊音/手误（`pinyin_penalty < 0`）时精准拦截错音高频字篡位。
-   - **过渡期词图混合妥协与移除条件**：在 `mei-dictc` 完成独立读音信道重编前，既有 `zh_sys.meidict` 的单字多音 `reading_adj` 为上下文无关边缘概率（无法单独阻断 `yinxing → "银"+"行[xing]"` 等双单字错音拼接）。当前 `crates/mei-core/src/decoder/neural_search.rs` 将该兼容妥协局部圈定在 `NEURAL_LM_WEIGHT = 0.50`（词级 LM 先验与 `Mei-15M` 条件对数概率 `50% : 50%` 几何平均，未评估尾部候选保持未缩放完整 `switch_penalty` 并受单一全局下界 `max_truncated < min_evaluated` 封顶）；待独立条件读音信道落位后即可移除该混合权重退回纯 $P_{\text{LM}}$。
+   - **物理行为**：95% 单音字/主读音词及精确多音多字词（`目的 [mu di]`、`银行 [yin hang]`）信道项恒为 `0`，完全交由神经 LM 语义裁决；仅在单字硬拼罕见读音（如打 `wodi` 硬拼单字 `我 + 的[di]`，`reading_adj ≈ -6.5`）、双单字跨边界错音合成（如 `yinxing → "银"[yin] + "行"[xing]` 命中 `ZhDict::is_wrong_reading_two_char_compound` 施加 `-8.0` 惩罚）或简拼/模糊音/手误（`pinyin_penalty < 0`）时精准拦截错音篡位。
+   - **彻底移除 3-gram 初排与词频混合**：`crates/mei-core/src/decoder/neural_search.rs` 已实现 **100% 零 `StaticLm`（`zh_lm.meilm`）依赖**的字节同步纯神经束搜索（无论是否挂载 `StaticLm` 输出候选与 `f32` 分数比特级一致）；无上文孤立输入时仅在 `tok_pos == 0` 处使用严格归一的平稳单字词频凸混合 $P_0(v) = (1 - 0.20 M) P_{\text{BOS}}(v) + 0.20 P_{\text{dict\_1char}}(v)$，有上文时 100% 由 `Mei-15M` 长上下文条件分布主导。
 3. **跨字数切分校准**：
    - 按拼音字节位置建立同步桶 `beams[0..=L]`，使消耗相同字节数的不同切分（如 `0→4` 的 1 字 `先` 与 `0→2→4` 的 2 字 `西安`；`3+3` 的 `反感` 与 `4+2` 的 `方案`）在同一个 `beams[pos]` 桶内同台对比；
-   - 对词典多字词（如 `尴尬`、`西安`）保留**词级宏边**直达词尾字节桶，防止低频首字在中间桶被窄 Beam 误剪；在 `pos == L` 处直接以 $T=1.0$ 全局校准的 $\sum_{i=1}^t \log P_{\text{LM}}(W_i \mid H_i)$ 跨步数公平比较，不加任何人工句长补偿项。
+   - 对词典多字词（如 `尴尬`、`西安`）保留**词级宏边**直达词尾字节桶，防止低频首字在中间桶被窄 Beam 误剪；在 `pos == L` 处以 $T=1.0$ 全局校准的 $\sum_{i=1}^t \log P_{\text{LM}}(W_i \mid H_i)$ 跨字符步数 $t$ 公平比较（`word_penalty = -0.85` 仅按词图边数 $M$ 计价，故同为 1 条词边的 1 字 `"先"` 与 2 字 `"西安"` 完全零步数偏置，同时压制 2 条单字边 `"因"+"性"` 硬拼篡位 1 条多字词边 `"隐形"`）。
 
 ### 3.2 剩余拼音前瞻项 $h(w_t, X_{p..L})$：微秒级符号后向引导
 
@@ -173,12 +173,12 @@ $$g(W_{1..t}, e_{1..M}) = \sum_{i=1}^t \log P_{\text{LM}}(W_i \mid H_i) + \sum_{
 - [ ] **记忆权重收敛**：下调 `UserMemory` 全局 unigram 抢权强度，让实时长上下文语义主导同音词排位。
 
 ### M3：`f = g + h` 字节同步神经解码器——彻底卸载 79 MB 3-gram（本机纯 Rust）
-- [ ] 实现会话内 `Text Prefix Trie` KV-Cache 池、`history_stack` 零延迟退格栈，以及纯词典驱动的微秒级 `suffix_h` 后向剪枝启发式；
-- [ ] 完成字节同步 Beam Search（$B = 6\text{~}8$ + 词典多字词宏边），在 `eval` 全量回归集上验证彻底移除 `zh_lm.meilm` 后的精度与 P99 延迟。
+- [x] 实现会话内 `Text Prefix Trie` KV-Cache 池（`NeuralKvCache`）、纯词典驱动的微秒级 `suffix_h` 后向剪枝启发式与同量纲半环边界剪枝；
+- [x] 完成零 3-gram 字节同步纯神经 Beam Search（$B = 8$ + 尾字符多样性上限 + 词典多字词宏边链式估计 + 双单字错音复合词校验），在 `eval` 全量回归集上验证彻底脱离 `zh_lm.meilm` 后的精度与毫秒级按键延迟。
 
 ### M4：无卡个人历史持续自适应——`Surprise-filtered kNN-LM`（本机纯 Rust）
 - [ ] 在 `mei-server` 内实现高意外度上屏隐状态 Int8 量化采集、环形持久化存储、SIMD 近邻检索插值，以及与退格撤销 / `Ctrl+Delete` 忘词 / 隐私开关的联动。
 
 ### M5：`Mei-15M` 跨端蒸馏底座与纯 Rust 推理核（全平台收官）
-- [ ] 在 `experiments/mei-lm/` 按 [mei-lm-v3-training-spec.md](./mei-lm-v3-training-spec.md) 完成 `10,240` 纯单字符词表、Stage 1 全局校准预训练与 Stage 2 4D 树形掩码越界覆盖精确蒸馏；
-- [ ] 在 `mei-core` 内置 ~400 行零外部 C++ 依赖的纯 Rust SIMD（PC AVX2/VNNI + 手机 ARMv9 `i8mm`）推理内核与 128 KB `O(1)` 单字查表器，彻底卸除 `llama.cpp` 运行时内存基线。
+- [x] 在 `experiments/mei-lm/` 按 [mei-lm-v3-training-spec.md](./mei-lm-v3-training-spec.md) 完成 `10,240` 纯单字符词表、Stage 1 全局校准预训练（`64/71 = 90.1%`）与 Stage 2 `Qwen3-8B-Base` 4D 树形掩码越界覆盖精确蒸馏（**`68/71 = 95.8%`**，`Q8_0` 与 `Q4_K_M` 零量化精度损失）；
+- [x] 在 `mei-core` 内置零外部 C++ 依赖的纯 Rust SIMD（PC AVX2/VNNI + 手机 ARM NEON）推理内核与 128 KB `O(1)` 单字查表器，彻底卸除 `llama.cpp` 与 `zh_lm.meilm` 运行时依赖。

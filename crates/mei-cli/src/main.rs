@@ -605,6 +605,7 @@ fn load_engine(
         wal: wal_path,
         ext_dicts: ext_paths,
         neural_model: explicit_neural_model,
+        initial_lm_backend: lm_backend,
     })?;
     if let Some(bad) = skipped.first() {
         return Err(format!("failed to load {}: {}", bad.path.display(), bad.error).into());
@@ -628,13 +629,17 @@ fn load_engine(
         None if engine.has_neural_lm() => "ready (lazy)".to_string(),
         None => "none".to_string(),
     };
+    let lm_desc = match engine.lm.as_ref() {
+        Some(slm) => format!("{} bi / {} tri", slm.bigram_count(), slm.trigram_count()),
+        None if engine.has_static_lm() => "ready (lazy)".to_string(),
+        None => "none".to_string(),
+    };
     eprintln!(
-        "Loaded engine in {:.2}ms (zh={} postings, en={}, lm={} bi / {} tri, neural={}, active_lm={})",
+        "Loaded engine in {:.2}ms (zh={} postings, en={}, lm={}, neural={}, active_lm={})",
         t0.elapsed().as_secs_f64() * 1000.0,
         engine.sys_zh.posting_count(),
         engine.en.as_ref().map_or(0, EnDict::posting_count),
-        engine.lm.as_ref().map_or(0, StaticLm::bigram_count),
-        engine.lm.as_ref().map_or(0, StaticLm::trigram_count),
+        lm_desc,
         neural_desc,
         engine.lm_backend().as_str(),
     );

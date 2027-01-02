@@ -10,7 +10,7 @@
   - **Weighted Syllable DAG** 统一承载：精确全拼、尾缀补全、全简混拼（含句中单字母声母简拼）、可配置声韵母模糊音（`z/zh`, `c/ch`, `s/sh`, `l/n`, `f/h`, `r/l`, `an/ang`, `en/eng`, `in/ing`, `ian/iang`, `uan/uang`）、高频手误容错（相邻字母换位如 `zhognguo`/`nihoa`/`shiuguo`、重键连击如 `zhonggguo`）及隔音符 `'`。
   - **双语言模型后端可配置按需热切换**：
     - **`ngram`（默认）**：4.79M 2-gram + 2.19M 3-gram Backoff 零拷贝语言模型（前向 Beam Viterbi + 后向 A\*），亚毫秒级单次按键延迟，默认启动不读取神经模型权重。
-    - **`neural`（`Mei-15M` 神经语言模型）**：零外部 C/C++ 依赖的纯 Rust `Qwen3` GGUF 引擎（`12L × 256D`、GQA `4:2` + `QK-Norm`、`V = 10,240` 纯单字符词表、`Q8_0 × Q8_0` AVX2+FMA / NEON 推理 + Radix Prefix-Trie KV-Cache），基于统一词图后向 A\* 候选池 + 单趟拓扑前缀树批量前向重打分，支持最高 256 字符跨逗号/跨句长上文语境消歧（首次切换时按需懒加载 `zh_neural.gguf`）。
+    - **`neural`（`Mei-15M` 纯神经语言模型，零 3-gram 依赖）**：零外部 C/C++ 依赖的纯 Rust `Qwen3` GGUF 引擎（`12L × 256D`、GQA `4:2` + `QK-Norm`、`V = 10,240` 纯单字符词表、`Q8_0 × Q8_0` AVX2+FMA/VNNI / NEON 推理 + Radix Prefix-Trie KV-Cache），采用完全脱离 `zh_lm.meilm` 的 **`f = g + suffix_h` 字节同步纯神经束搜索**（`Qwen3-8B-Base` 4D 树掩码越界覆盖蒸馏版 `Q8_0 = 14.6 MiB` / `Q4_K_M = 8.8 MiB` 在 71 题语境基准达 **`68/71 (95.8%)`**、`cases.json` 达 **`121/126 (96.0%)`**、`long_context.json` 较 3-gram 从 `41.7%` 跃升至 `80.0%~83.3%`），支持最高 256 字符跨逗号/跨句长上文语境消歧（直接以 `--lm neural` 启动时按需免读 79 MB `zh_lm.meilm`，首次切换时按需懒加载）。
 - **原生中英混输**：英文词（含 `C++`、`UTF-8`、`win11`、`don't` 等）与中文词在同一词图里平权竞争，配合对称语种切换代价、大写字母意图触发与可选中英自动空格。
 - **第三方词库热导入**：支持 Rime `.dict.yaml`（含无注音词库按字表自动注音）、搜狗细胞词库 `.scel`、通用 `.tsv`/`.txt`（兼容深蓝词库转换），自动做对数分位数归一化并作为独立只读层挂载，不污染主词库。
 - **人性化动态记忆**：基于两级层级 Dirichlet Cache LM（严格概率归一化）与逻辑时钟半衰期衰减，同时记录 `UserUnigram` + `UserBigram`、支持 1 轮退格精确撤销防误学、分段选词自动造词、一键忘词/降权（墓碑机制），通过人类可读的 UTF-8 TSV WAL 增量持久化与自动压缩。
@@ -48,7 +48,7 @@ cargo build --release --bin mei-cli
 # 直接以 Mei-15M 神经语言模型启动体验
 ./target/release/mei-cli tui --lm neural
 # 可选：指定自定义 GGUF 路径、挂载第三方词库或开启常用模糊音
-./target/release/mei-cli tui --lm neural --neural-model experiments/mei-lm/out/gguf/mei-15m-s1-q8_0.gguf --fuzzy common
+./target/release/mei-cli tui --lm neural --neural-model experiments/mei-lm/out/gguf/mei-15m-kd-q8_0.gguf --fuzzy common
 ```
 
 **TUI 快捷键：**

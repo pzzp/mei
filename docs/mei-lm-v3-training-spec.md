@@ -8,11 +8,13 @@
 
 线上解码器在拼音字节偏移 $p$ 处，对由 $M$ 条词典/音节边 $e_{1..M}$（对应词条 $w_{1..M}$、音节读音 $s_{1..M}$）组成、解码展开为 $t$ 个学生单字符 token $W_{1..t} \in (\mathcal{V}_S)^t$（上文历史为 $C$，$H_i = [C, W_{<i}]$）的候选路径，精确打分项定义为：
 
-$$g(W_{1..t}, e_{1..M}) = \sum_{i=1}^{t} \log P_\theta(W_i \mid H_i) + \sum_{m=1}^{M} \Big( \text{reading\_adj}(w_m, s_m) + \text{pinyin\_penalty}(e_m) \Big)$$
+$$g(W_{1..t}, e_{1..M}) = \sum_{i=1}^{t} \log P_\theta(W_i \mid H_i) + \sum_{m=1}^{M} \Big( \text{reading\_adj}(w_m, s_m) + \text{pinyin\_penalty}(e_m) + \text{tomb\_penalty}(e_m) + \text{switch\_penalty}(e_{m-1}, e_m) + \text{word\_penalty}(e_m) + \Delta_{\text{user}}(e_{m-1}, e_m) \Big)$$
 
-到达输入末尾 $p = L$ 时，右侧启发项 $h \equiv 0$，候选排序完全由 $g$ 决定（不附加任何人工句长/步数补偿项）。
+其中 `word_penalty`（默认 `cfg.word_insertion_penalty + (-0.85)`）严格按**词图边数 $M$**（而非字符 token 步数 $t$）计价：相同词边数的跨字数路径（如 1 词边单字 `"先"` vs 1 词边双字 `"西安"`、1 词边 `"视力"` vs 1 词边 `"实力"`）精确对消、保持 $T=1.0$ 零字符步长偏置，同时阻断无词库支撑的双单字开放前缀硬拼（如 2 词边 `"因"+"性"`）篡位闭合多字词（1 词边 `"隐形"`）。到达输入末尾 $p = L$ 时，右侧启发项 $h \equiv 0$，候选排序完全由 $g$ 决定。
 
-> **当前 `WordLattice` 接入阶段隔离妥协与可移除条件（见 `crates/mei-core/src/decoder/neural_search.rs`）**：在既有 `zh_sys.meidict` 尚未完成多字条件读音信道表改造前，词典内单字多音项的 `reading_adj` 为上下文无关边缘频率（如单字 `"行[xing]"` 的 `reading_adj` 仅约 `-0.10 ~ -0.28`），纯文字模型 $P_\theta$ 无法获知 `"银" + "行"` 中的 `"行"` 来自错误读音 `xing` 而非 `hang`。因此当前词图重打分阶段将局部妥协严格收敛在 `NEURAL_LM_WEIGHT = 0.50`（对词级先验与 `Mei-15M` 条件对数概率取对称几何平均，并同步缩放 `switch_penalty` 防止跨语种双计；模型训练端不掺入任何词级偏置）。**移除条件**：待 `mei-dictc` 编译进双字/上下文条件读音惩罚（或 M3 字节同步宏边约束落位）后，直接将 `NEURAL_LM_WEIGHT` 切至 `1.0`。
+> **纯神经零 3-gram 解码落位契约（见 `crates/mei-core/src/decoder/neural_search.rs`）**：`LmBackend::Neural` 运行时 **100% 不读取 `StaticLm`（`zh_lm.meilm`，79 MB）**，`lm_score` 权重为 `1.0` 纯 `Mei-15M` 因果单字符对数似然：
+> 1. **双单字跨边界错音词拦截**：在 `ZhDict::validate` 预提取全部双音节二字词哈希集 `two_char_hashes`，当路径连续拼接两个单字中文边 `(c1, s1) + (c2, s2)` 且 `c1 + c2` 在词库中仅存在于其他读音下（如 `yinxing → "银"[yin] + "行"[xing]` 拼出仅合法于 `yin hang` 的 `"银行"`）时，在 `reading_adj` 施加 `-8.0` 发音冲突惩罚，无需掺入任何 3-gram 词频混合；
+> 2. **无上文首字平稳先验混合**：仅在 `context_text` 与 `prev_history` 均为空的 `tok_pos == 0` 处，对 `root_lp` 执行严格概率归一的凸混合 $P_0(v) = (1 - 0.20 M) P_{\text{BOS}}(v) + 0.20 P_{\text{dict\_1char}}(v)$（$\sum_{v \in \mathcal{V}_S} P_0(v) \equiv 1$），消除文档段首 `<BOS>` 对孤立虚词/口语词（如 `"de → 的"`、`"yaode → 要的"`）的位置抑制，而在一切非空上文及第 2 字起保持 100% 纯 `Mei-15M` 条件分布。
 
 该下游契约要求训练出的模型 $P_\theta$ 严格满足以下四条不变量：
 

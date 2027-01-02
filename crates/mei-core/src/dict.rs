@@ -1,9 +1,9 @@
 //! Zero-copy read-only Chinese (`ZhDict`) and English (`EnDict`) dictionaries.
 
 use crate::format::{
-    dequantize_ln, en_char_to_bit, hash_word, log_add_exp, EnTrieNode, FastHashMap, FormatError,
-    InitialEntry, MappedImage, Posting, ZhTrieNode, EN_ALPHABET_SIZE, FLAG_EXTENSION_DICT,
-    FLAG_LM_CALIBRATED, MAGIC_EN_DICT, MAGIC_ZH_DICT,
+    dequantize_ln, en_char_to_bit, hash_word, log_add_exp, EnTrieNode, FastHashMap, FastHashSet,
+    FormatError, InitialEntry, MappedImage, Posting, ZhTrieNode, EN_ALPHABET_SIZE,
+    FLAG_EXTENSION_DICT, FLAG_LM_CALIBRATED, MAGIC_EN_DICT, MAGIC_ZH_DICT,
 };
 use crate::syllable::{SyllableId, SyllableRange, SYLLABLE_COUNT};
 use std::path::Path;
@@ -31,6 +31,13 @@ pub struct ZhDict {
     /// Exact marginalized `ln P(word) = logsumexp_r ln P(word, r)` across readings for
     /// multi-reading words (`FLAG_LM_CALIBRATED`), recovering `ln P(reading | word)` without `StaticLm`.
     polyphone_marginal_ln: FastHashMap<u64, f32>,
+    /// Marginalized single-character log-probabilities `ln P(c) = logsumexp_r ln P(c, r)` across
+    /// all 1-character entries in `ZH_SEC_POSTINGS`, used for normalized empty-context 1st-char priors.
+    char_unigram_ln: FastHashMap<char, f32>,
+    /// Word hashes of 2-character Chinese compounds present at depth-2 `(s1, s2)` trie nodes,
+    /// enabling `O(1)` wrong-reading `1 + 1` polyphone concatenation detection (`yinxing` vs `银行`)
+    /// without `StaticLm`.
+    two_char_hashes: FastHashSet<u64>,
 }
 
 impl ZhDict {
@@ -93,6 +100,7 @@ impl ZhDict {
         let calibrated = (image.flags() & FLAG_LM_CALIBRATED) != 0;
         let mut first_ln_by_hash: FastHashMap<u64, f32> = FastHashMap::default();
         let mut polyphone_marginal_ln: FastHashMap<u64, f32> = FastHashMap::default();
+        let mut char_unigram_ln: FastHashMap<char, f32> = FastHashMap::default();
         for p in postings {
             if p.str_len == 0 {
                 return Err(FormatError::InvalidSection("zh posting string empty"));
@@ -105,9 +113,16 @@ impl ZhDict {
             else {
                 return Err(FormatError::InvalidSection("zh posting string invalid"));
             };
+            let p_ln = dequantize_ln(p.log_prob_q);
+            let mut w_chars = w.chars();
+            if let (Some(ch), None) = (w_chars.next(), w_chars.next()) {
+                char_unigram_ln
+                    .entry(ch)
+                    .and_modify(|sum| *sum = log_add_exp(*sum, p_ln))
+                    .or_insert(p_ln);
+            }
             if calibrated {
                 let h = hash_word(w);
-                let p_ln = dequantize_ln(p.log_prob_q);
                 if let Some(&first_ln) = first_ln_by_hash.get(&h) {
                     polyphone_marginal_ln
                         .entry(h)
@@ -130,15 +145,33 @@ impl ZhDict {
         }
 
         let mut root_children = Box::new([0u32; SYLLABLE_COUNT + 1]);
+        let mut two_char_hashes: FastHashSet<u64> = FastHashSet::default();
         let r_start = nodes[0].children_off as usize;
         let r_end = r_start + nodes[0].children_len as usize;
         for (rel, child) in nodes[r_start..r_end].iter().enumerate() {
             root_children[child.syllable_id as usize] = (r_start + rel) as u32;
+            let c2_start = child.children_off as usize;
+            let c2_end = c2_start + child.children_len as usize;
+            for n2 in &nodes[c2_start..c2_end] {
+                let p_start = n2.postings_off as usize;
+                let p_end = p_start + n2.postings_len as usize;
+                for p in &postings[p_start..p_end] {
+                    let s_start = p.str_off as usize;
+                    let w = std::str::from_utf8(&strings[s_start..s_start + p.str_len as usize])
+                        .expect("validated utf-8");
+                    let mut chars = w.chars();
+                    if chars.next().is_some() && chars.next().is_some() && chars.next().is_none() {
+                        two_char_hashes.insert(hash_word(w));
+                    }
+                }
+            }
         }
         Ok(Self {
             image,
             root_children,
             polyphone_marginal_ln,
+            char_unigram_ln,
+            two_char_hashes,
         })
     }
 
@@ -155,6 +188,49 @@ impl ZhDict {
     #[inline]
     pub fn polyphone_marginal_ln(&self, word_hash: u64) -> Option<f32> {
         self.polyphone_marginal_ln.get(&word_hash).copied()
+    }
+
+    /// Looks up the marginalized single-character log-probability `ln P(ch)` if `ch` exists as
+    /// a 1-character entry in this dictionary.
+    #[inline]
+    pub fn char_unigram_ln(&self, ch: char) -> Option<f32> {
+        self.char_unigram_ln.get(&ch).copied()
+    }
+
+    /// Iterates `(char, marginal_ln)` over all 1-character entries in this dictionary.
+    #[inline]
+    pub fn char_unigram_entries(&self) -> impl Iterator<Item = (char, f32)> + '_ {
+        self.char_unigram_ln.iter().map(|(&c, &ln)| (c, ln))
+    }
+
+    /// Returns `true` if `word` is listed directly under the 2-syllable path `[s1, s2]`.
+    #[inline]
+    pub fn has_exact_two_syllable_word(
+        &self,
+        s1: SyllableId,
+        s2: SyllableId,
+        word: &str,
+    ) -> bool {
+        let Some(n1) = self.find_child(0, s1) else {
+            return false;
+        };
+        let Some(n2) = self.find_child(n1, s2) else {
+            return false;
+        };
+        self.node_postings(n2, usize::MAX).any(|(w, _)| w == word)
+    }
+
+    /// Returns `true` if `compound` exists in this dictionary as a 2-character, 2-syllable word,
+    /// **but not** under reading `[s1, s2]` (e.g. `"银行"` under `[yin, xing]` instead of `[yin, hang]`).
+    #[inline]
+    pub fn is_wrong_reading_two_char_compound(
+        &self,
+        compound: &str,
+        s1: SyllableId,
+        s2: SyllableId,
+    ) -> bool {
+        self.two_char_hashes.contains(&hash_word(compound))
+            && !self.has_exact_two_syllable_word(s1, s2, compound)
     }
 
     #[inline]

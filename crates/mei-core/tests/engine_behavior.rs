@@ -2565,6 +2565,11 @@ fn typed_uppercase_wins_over_lowercase_dict_form_but_not_intrinsic_casing() {
 }
 
 fn build_test_neural_gguf(preferred_pair: (&str, &str)) -> mei_core::neural::NeuralLm {
+    let out = build_test_neural_gguf_bytes(preferred_pair);
+    mei_core::neural::NeuralLm::from_bytes(&out).expect("valid test NeuralLm")
+}
+
+fn build_test_neural_gguf_bytes(preferred_pair: (&str, &str)) -> Vec<u8> {
     let mut tokens: Vec<String> = vec![
         "<unk>".into(),
         "<s>".into(),
@@ -2577,8 +2582,10 @@ fn build_test_neural_gguf(preferred_pair: (&str, &str)) -> mei_core::neural::Neu
         types.push(6);
     }
     let extra = [
-        "\u{2581}", "完", "成", "任", "务", "人", "物", "银", "行", "隐", "形", "你", "好", "，",
-        "。", "用", "写", "r", "u", "s", "t", "R", "U", "S", "T", "G", "i", "H", "b",
+        "\u{2581}", "完", "成", "任", "务", "人", "物", "银", "行", "隐", "形", "你", "好", "的",
+        "胡", "满", "誓", "师", "他", "它", "她", "谁", "说", "税", "睡", "着", "呢", "水", "镇",
+        "圳", "非", "常", "爱", "改", "，", "。", "用", "写", "r", "u", "s", "t", "R", "U", "S",
+        "T", "G", "i", "H", "b",
     ];
     for ch in extra {
         tokens.push(ch.into());
@@ -2713,8 +2720,7 @@ fn build_test_neural_gguf(preferred_pair: (&str, &str)) -> mei_core::neural::Neu
         out.push(0);
     }
     out.extend_from_slice(&data_blob);
-
-    mei_core::neural::NeuralLm::from_bytes(&out).expect("valid test NeuralLm")
+    out
 }
 
 #[test]
@@ -3050,4 +3056,361 @@ fn configurable_neural_lm_switches_backend_guards_polyphone_and_tracks_rolling_c
         "failed lazy open must keep neural_model_path registered for retry"
     );
     let _ = std::fs::remove_file(&tmp_gguf);
+}
+
+#[test]
+fn pure_neural_decoder_ignores_static_lm_bit_identically_and_decodes_multiword_sentences() {
+    use mei_core::decoder::LmBackend;
+    use std::sync::Arc;
+
+    let dict_entries = [
+        ("你好", "ni hao", -7.5),
+        ("完成", "wan cheng", -6.5),
+        ("人物", "ren wu", -6.8),
+        ("任务", "ren wu", -9.2),
+        ("隐形", "yin xing", -10.5),
+        ("银行", "yin hang", -7.0),
+        ("银", "yin", -9.5),
+        ("行", "xing", -6.5),
+        ("行", "hang", -8.8),
+        ("的", "de", -3.1),
+        ("用", "yong", -6.0),
+        ("写", "xie", -6.2),
+    ];
+    let en_entries = [("rust", -9.3), ("de", -6.5)];
+
+    // Adversarial 3-gram `StaticLm` heavily favoring `"完成" -> "人物"` (`-0.2`) and penalizing `"任务"` (`-19.0`).
+    let adversarial_lm = build_test_lm(
+        &[
+            ("你好", -7.0, -0.3),
+            ("完成", -6.0, -0.2),
+            ("人物", -4.0, -0.2),
+            ("任务", -19.0, -1.5),
+            ("隐形", -15.0, -0.5),
+            ("银", -5.0, -0.1),
+            ("行", -5.0, -0.1),
+            ("的", -12.0, -0.5),
+        ],
+        &[("完成", "人物", -0.2), ("银", "行", -0.2)],
+    );
+
+    let neural_lm = Arc::new(build_test_neural_gguf(("任", "务")));
+    let neural_cfg = DecoderConfig {
+        lm_backend: LmBackend::Neural,
+        include_trace: true,
+        ..Default::default()
+    };
+
+    let mut eng_zero_ngram = Engine::new(
+        build_test_zh_dict_with_flags(&dict_entries, FLAG_LM_CALIBRATED),
+        Some(build_test_en_dict(&en_entries)),
+        None,
+        UserMemory::in_memory(MemoryConfig::default()),
+        neural_cfg.clone(),
+    );
+    eng_zero_ngram.set_neural_lm(Some(Arc::clone(&neural_lm)));
+
+    let mut eng_with_ngram = Engine::new(
+        build_test_zh_dict_with_flags(&dict_entries, FLAG_LM_CALIBRATED),
+        Some(build_test_en_dict(&en_entries)),
+        Some(adversarial_lm),
+        UserMemory::in_memory(MemoryConfig::default()),
+        neural_cfg,
+    );
+    eng_with_ngram.set_neural_lm(Some(neural_lm));
+
+    // Confirm adversarial `StaticLm` picks `"完成人物"` when switched to `Ngram`.
+    eng_with_ngram.set_lm_backend(LmBackend::Ngram);
+    assert_eq!(
+        eng_with_ngram.decode_raw("wanchengrenwu", None).candidates[0].text,
+        "完成人物"
+    );
+    eng_with_ngram.set_lm_backend(LmBackend::Neural);
+
+    // 1. Multi-word pure-neural byte-synchronous decoding picks `"完成任务"` / `"你好完成任务"`,
+    //    guards `"yinxing -> 隐形"` (while allowing `"yinhang -> 银行"`), and ranks empty-context
+    //    `"de -> 的"` ahead of English `"de"`.
+    assert_eq!(
+        eng_zero_ngram.decode_raw("wanchengrenwu", None).candidates[0].text,
+        "完成任务"
+    );
+    assert_eq!(
+        eng_zero_ngram
+            .decode_raw_with_context("nihaowanchengrenwu", &[], "今天，")
+            .candidates[0]
+            .text,
+        "你好完成任务"
+    );
+    assert_eq!(eng_zero_ngram.decode_raw("yinhang", None).candidates[0].text, "银行");
+    assert_eq!(eng_zero_ngram.decode_raw("yinxing", None).candidates[0].text, "隐形");
+    assert_eq!(eng_zero_ngram.decode_raw("de", None).candidates[0].text, "的");
+
+    // 2. Complete `StaticLm` independence: `lm = None` and `lm = Some(adversarial_lm)` produce
+    //    100% bit-for-bit identical candidates and traces in `LmBackend::Neural` mode.
+    for (input, ctx) in [
+        ("wanchengrenwu", ""),
+        ("nihaowanchengrenwu", "已经完成，"),
+        ("renwu", "已经完成，"),
+        ("yinxing", ""),
+        ("yongRUSTxie", ""),
+        ("de", ""),
+    ] {
+        let r_none = eng_zero_ngram.decode_raw_with_context(input, &[], ctx);
+        let r_some = eng_with_ngram.decode_raw_with_context(input, &[], ctx);
+        let c_none: Vec<(&str, u32)> = r_none
+            .candidates
+            .iter()
+            .map(|c| (c.text.as_str(), c.score.to_bits()))
+            .collect();
+        let c_some: Vec<(&str, u32)> = r_some
+            .candidates
+            .iter()
+            .map(|c| (c.text.as_str(), c.score.to_bits()))
+            .collect();
+        assert_eq!(
+            c_none, c_some,
+            "StaticLm presence must have zero effect on LmBackend::Neural for ({input:?}, {ctx:?})"
+        );
+        let t_none: Vec<(&str, u32)> = r_none
+            .top_trace
+            .iter()
+            .map(|t| (t.text.as_str(), t.step_total.to_bits()))
+            .collect();
+        let t_some: Vec<(&str, u32)> = r_some
+            .top_trace
+            .iter()
+            .map(|t| (t.text.as_str(), t.step_total.to_bits()))
+            .collect();
+        assert_eq!(t_none, t_some);
+    }
+
+    // 3. Leading apostrophe `'wancheng` and exact multi-word Chinese syllable splits (`hu + man`)
+    //    competing against a high-unigram single English word (`"human"`) must never be dropped.
+    assert_eq!(
+        eng_zero_ngram.decode_raw("'wancheng", None).candidates[0].text,
+        "完成"
+    );
+    let mut eng_human = Engine::new(
+        build_test_zh_dict_with_flags(
+            &[("胡", "hu", -7.5), ("满", "man", -7.8)],
+            FLAG_LM_CALIBRATED,
+        ),
+        Some(build_test_en_dict(&[
+            ("human", -3.0),
+            ("humanity", -5.0),
+        ])),
+        None,
+        UserMemory::in_memory(MemoryConfig::default()),
+        DecoderConfig {
+            lm_backend: LmBackend::Neural,
+            ..Default::default()
+        },
+    );
+    eng_human.set_neural_lm(Some(Arc::new(build_test_neural_gguf(("胡", "满")))));
+    let human_res = eng_human.decode_raw_with_context("human", &[], "胡");
+    assert!(
+        human_res.candidates.iter().any(|c| c.text == "胡满"),
+        "exact 0-penalty Zh syllable boundary must not be pruned by single En word: {:?}",
+        human_res.candidates.iter().map(|c| &c.text).collect::<Vec<_>>()
+    );
+
+    // 4. Contextual PMI wakeup: a static rank-16+ homophone (`"誓师"`) whose 1st BMP character is
+    //    primed by context (`PMI >= 1.5`) enters neural evaluation and surfaces in top candidates,
+    //    while unprimed rank-17+ tail words stay monotonically ordered at the tail.
+    let shili_deep: Vec<(&str, &str, f32)> = vec![
+        ("实力", "shi li", -6.4),
+        ("势力", "shi li", -8.6),
+        ("视力", "shi li", -9.0),
+        ("事例", "shi li", -9.4),
+        ("实例", "shi li", -10.5),
+        ("示例", "shi li", -10.8),
+        ("十里", "shi li", -11.2),
+        ("市立", "shi li", -11.5),
+        ("失利", "shi li", -11.8),
+        ("势利", "shi li", -12.0),
+        ("驶离", "shi li", -12.2),
+        ("史例", "shi li", -12.5),
+        ("实利", "shi li", -12.8),
+        ("市里", "shi li", -13.0),
+        ("室里", "shi li", -13.2),
+        ("誓师", "shi li", -13.6), // rank-16, 1st char `"誓"` primed by context `"成"`
+        ("施礼", "shi li", -13.8), // rank-17, unprimed
+    ];
+    let mut eng_pmi = Engine::new(
+        build_test_zh_dict_with_flags(&shili_deep, FLAG_LM_CALIBRATED),
+        None,
+        None,
+        UserMemory::in_memory(MemoryConfig::default()),
+        DecoderConfig {
+            lm_backend: LmBackend::Neural,
+            ..Default::default()
+        },
+    );
+    eng_pmi.set_neural_lm(Some(Arc::new(build_test_neural_gguf(("成", "誓")))));
+    let pmi_res = eng_pmi.decode_raw_with_context("shili", &[], "成");
+    assert_eq!(
+        pmi_res.candidates[0].text, "誓师",
+        "context-primed rank-16 homophone must wake up via 1st-char PMI: {:?}",
+        pmi_res.candidates.iter().take(5).map(|c| (&c.text, c.score)).collect::<Vec<_>>()
+    );
+
+    // 5. Multi-beam (`他/它/她`) + shared-first-char homophones (`水*` vs polyphone `睡着[shui zhe]`):
+    //    appending `"ne"` (`"tashuizhe"` -> `"tashuizhene"`) must NOT starve `"睡着"` behind
+    //    4-beam Cartesian copies of `"水镇/水圳/水准"`.
+    let shui_entries: Vec<(&str, &str, f32)> = vec![
+        ("他", "ta", -5.2),
+        ("它", "ta", -5.6),
+        ("她", "ta", -5.7),
+        ("踏", "ta", -8.0),
+        ("呢", "ne", -6.1),
+        ("俄", "e", -9.0),
+        ("恩", "en", -8.5),
+        ("谁", "shui", -5.8),
+        ("说", "shui", -6.1),
+        ("水", "shui", -6.5),
+        ("税", "shui", -7.2),
+        ("睡", "shui", -9.1),
+        ("着呢", "zhe ne", -8.8),
+        ("睡着", "shui zhe", -10.3),
+        ("睡着", "shui zhao", -8.6), // gives `[shui zhe]` a real polyphone `reading_adj ≈ -1.87`
+        ("水镇", "shui zhen", -13.8),
+        ("水圳", "shui zhen", -16.5),
+        ("水准", "shui zhun", -11.5),
+        ("水质", "shui zhi", -11.2),
+        ("水中", "shui zhong", -11.0),
+        ("水煮", "shui zhu", -12.0),
+        ("水珠", "shui zhu", -12.3),
+        ("非常", "fei chang", -5.5),
+        ("爱", "ai", -6.8),
+        ("改", "gai", -8.2),
+    ];
+    let mut eng_sleep = Engine::new(
+        build_test_zh_dict_with_flags(&shui_entries, FLAG_LM_CALIBRATED),
+        None,
+        None,
+        UserMemory::in_memory(MemoryConfig::default()),
+        DecoderConfig {
+            lm_backend: LmBackend::Neural,
+            ..Default::default()
+        },
+    );
+    eng_sleep.set_neural_lm(Some(Arc::new(build_test_neural_gguf(("睡", "着")))));
+    let sleep_res = eng_sleep.decode_raw("tashuizhene", None);
+    assert!(
+        sleep_res.candidates[0].text.ends_with("睡着呢"),
+        "expected *睡着呢 at Top-1 without beam*edge starvation, got {:?}",
+        sleep_res.candidates.iter().take(5).map(|c| (&c.text, c.score)).collect::<Vec<_>>()
+    );
+
+    // Mid-sentence single-fault typo (`feichanggaita` -> `非常[feichangg, -3.2] + 爱 + 他`)
+    // must not be pruned by an accidental `0.0`-penalty exact parse (`非常 + 改 + 他`).
+    eng_sleep.set_neural_lm(Some(Arc::new(build_test_neural_gguf(("常", "爱")))));
+    let typo_mid = eng_sleep.decode_raw("feichanggaita", None);
+    assert_eq!(
+        typo_mid.candidates[0].text,
+        "非常爱他",
+        "single mid-sentence typo boundary must survive phonetic pruning against accidental exact parse: {:?}",
+        typo_mid.candidates.iter().take(5).map(|c| (&c.text, c.score)).collect::<Vec<_>>()
+    );
+
+    // 6. `load_engine` with `initial_lm_backend: LmBackend::Neural` and a real on-disk
+    //    `zh_neural.gguf` returns a ready `Neural` engine out-of-the-box while deferring
+    //    `zh_lm.meilm`, loads `zh_lm.meilm` on demand upon `try_set_lm_backend(Ngram)`, and
+    //    propagates `FormatError` if `zh_lm.meilm` is corrupt.
+    let tmp_dir =
+        std::env::temp_dir().join(format!("mei_lazy_static_lm_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&tmp_dir);
+    std::fs::create_dir_all(&tmp_dir).unwrap();
+    let zh_img = serialize_image(
+        MAGIC_ZH_DICT,
+        FLAG_LM_CALIBRATED,
+        &[
+            bytemuck::cast_slice(&[
+                ZhTrieNode {
+                    syllable_id: 0,
+                    postings_len: 0,
+                    children_len: 1,
+                    _pad: 0,
+                    children_off: 1,
+                    postings_off: 0,
+                },
+                ZhTrieNode {
+                    syllable_id: parse_pinyin_sequence("de").unwrap()[0].0,
+                    postings_len: 1,
+                    children_len: 0,
+                    _pad: 0,
+                    children_off: 2,
+                    postings_off: 0,
+                },
+            ]),
+            bytemuck::cast_slice(&[Posting {
+                str_off: 0,
+                str_len: "的".len() as u16,
+                log_prob_q: quantize_ln(-3.1),
+            }]),
+            "的".as_bytes(),
+            &[],
+            &[],
+        ],
+    );
+    std::fs::write(tmp_dir.join("zh_sys.meidict"), zh_img).unwrap();
+    let lm_img = serialize_image(
+        MAGIC_LM,
+        0,
+        &[
+            bytemuck::cast_slice(&[hash_word("的")]),
+            bytemuck::cast_slice(&[LmUnigram {
+                log_prob_q: quantize_ln(-3.1),
+                backoff_q: 0,
+            }]),
+            &[],
+            &[],
+            &[],
+            &[],
+        ],
+    );
+    std::fs::write(tmp_dir.join("zh_lm.meilm"), &lm_img).unwrap();
+    std::fs::write(
+        tmp_dir.join("zh_neural.gguf"),
+        build_test_neural_gguf_bytes(("任", "务")),
+    )
+    .unwrap();
+
+    let (mut loaded_eng, skipped) = mei_core::loader::load_engine(&mei_core::loader::EngineFiles {
+        data_dir: &tmp_dir,
+        wal: None,
+        ext_dicts: &[],
+        neural_model: None,
+        initial_lm_backend: LmBackend::Neural,
+    })
+    .unwrap();
+    assert!(skipped.is_empty());
+    assert_eq!(loaded_eng.lm_backend(), LmBackend::Neural);
+    assert!(loaded_eng.neural_lm.is_some());
+    assert!(
+        loaded_eng.lm.is_none() && loaded_eng.has_static_lm(),
+        "initial_lm_backend=Neural must defer zh_lm.meilm loading while ready to decode"
+    );
+    assert_eq!(loaded_eng.decode_raw("de", None).candidates[0].text, "的");
+
+    loaded_eng.try_set_lm_backend(LmBackend::Ngram).unwrap();
+    assert_eq!(loaded_eng.lm_backend(), LmBackend::Ngram);
+    assert!(
+        loaded_eng.lm.is_some(),
+        "switching to Ngram must materialize deferred zh_lm.meilm on demand"
+    );
+
+    // Corrupt `zh_lm.meilm`: switching from Neural to Ngram must surface `Err`, never swallow it.
+    std::fs::write(tmp_dir.join("zh_lm.meilm"), b"CORRUPT_MEILM").unwrap();
+    let (mut corrupt_lm_eng, _) = mei_core::loader::load_engine(&mei_core::loader::EngineFiles {
+        data_dir: &tmp_dir,
+        wal: None,
+        ext_dicts: &[],
+        neural_model: None,
+        initial_lm_backend: LmBackend::Neural,
+    })
+    .unwrap();
+    assert!(corrupt_lm_eng.try_set_lm_backend(LmBackend::Ngram).is_err());
+
+    let _ = std::fs::remove_dir_all(&tmp_dir);
 }

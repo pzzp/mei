@@ -30,8 +30,8 @@ const QK_K: usize = 256;
 
 /// Maximum KV-Cache tree nodes retained per thread workspace (`1024 * 12 * 2 * 128 * 4B ≈ 12.0 MiB`).
 const MAX_CACHE_NODES: usize = 1024;
-/// Maximum frontier nodes keeping materialized `[V]` log-softmax tables (`128 * 10240 * 4B ≈ 5.0 MiB`).
-const MAX_LOGPROB_SLOTS: usize = 128;
+/// Maximum frontier nodes keeping materialized `[V]` log-softmax tables (`256 * 10240 * 4B ≈ 10.0 MiB`).
+const MAX_LOGPROB_SLOTS: usize = 256;
 
 static NEXT_MODEL_ID: AtomicU64 = AtomicU64::new(1);
 
@@ -443,12 +443,12 @@ impl Q8Matrix {
         #[inline]
         unsafe fn hsum256_ps(v: __m256) -> f32 {
             use std::arch::x86_64::*;
-            let hi = _mm256_extractf128_ps(v, 1);
-            let lo = _mm256_castps256_ps128(v);
-            let s1 = _mm_add_ps(lo, hi);
-            let s2 = _mm_add_ps(s1, _mm_movehl_ps(s1, s1));
-            let s3 = _mm_add_ss(s2, _mm_shuffle_ps(s2, s2, 1));
-            _mm_cvtss_f32(s3)
+            // Match `_mm256_hadd_ps` binary reduction order `((x0+x1)+(x2+x3)) + ((x4+x5)+(x6+x7))`
+            // so odd-batch / tail rows stay bit-for-bit identical (`f32::to_bits`) to 4-row / 2x2 tiles.
+            let h1 = _mm256_hadd_ps(v, v);
+            let h2 = _mm256_hadd_ps(h1, h1);
+            let s = _mm_add_ss(_mm256_castps256_ps128(h2), _mm256_extractf128_ps(h2, 1));
+            _mm_cvtss_f32(s)
         }
 
         // Zero-spill, zero-bounds-check AVX2+FMA kernels (`<= 12` YMM regs out of 16):
@@ -698,12 +698,10 @@ impl Q8Matrix {
         #[inline]
         unsafe fn hsum256_ps(v: __m256) -> f32 {
             use std::arch::x86_64::*;
-            let hi = _mm256_extractf128_ps(v, 1);
-            let lo = _mm256_castps256_ps128(v);
-            let s1 = _mm_add_ps(lo, hi);
-            let s2 = _mm_add_ps(s1, _mm_movehl_ps(s1, s1));
-            let s3 = _mm_add_ss(s2, _mm_shuffle_ps(s2, s2, 1));
-            _mm_cvtss_f32(s3)
+            let h1 = _mm256_hadd_ps(v, v);
+            let h2 = _mm256_hadd_ps(h1, h1);
+            let s = _mm_add_ss(_mm256_castps256_ps128(h2), _mm256_extractf128_ps(h2, 1));
+            _mm_cvtss_f32(s)
         }
 
         if batch == 1 {
@@ -1186,6 +1184,39 @@ impl NeuralLm {
     #[inline]
     pub fn pad_id(&self) -> u16 {
         self.pad_id
+    }
+
+    /// Precomputed `<BOS>` (`pos = 0`) log-probability $\ln P(v \mid \texttt{<BOS>})$.
+    #[inline]
+    pub fn bos_log_prob(&self, tok: u16) -> f32 {
+        self.bos_log_probs[usize::from(tok)]
+    }
+
+    /// If the first Unicode scalar of `text` maps directly to a single BMP character token,
+    /// returns `Some(tok_id)` (`0` heap allocations; returns `None` for byte-fallback chars).
+    #[inline]
+    pub fn encode_first_bmp_char(&self, text: &str) -> Option<u16> {
+        let ch = text.chars().next()?;
+        let cp = ch as u32;
+        if cp <= 0xFFFF {
+            let tid = self.bmp_to_id[cp as usize];
+            if tid != 0xFFFF {
+                return Some(tid);
+            }
+        }
+        None
+    }
+
+    /// Returns the very first token ID emitted by `encode_into(text)` (`0` heap allocations).
+    #[inline]
+    pub fn encode_first_token(&self, text: &str) -> Option<u16> {
+        if text.is_empty() {
+            return None;
+        }
+        if let Some(tid) = self.encode_first_bmp_char(text) {
+            return Some(tid);
+        }
+        Some(self.byte_to_id[usize::from(text.as_bytes()[0])])
     }
 
     #[inline]
@@ -2142,10 +2173,6 @@ impl NeuralKvCache {
     /// Evaluates per-token causal log-probabilities $\ln P_{\text{LM}}(t_j \mid C, t_{<j})$ for
     /// all sequences in `seqs` conditioned on `context_tokens`, invoking `on_token_lp(seq_idx, tok_pos, lp)`
     /// once per token and returning the active `root_node` (guaranteed resident with `log_probs`).
-    ///
-    /// Counts actual missing Prefix-Trie nodes per chunk (`<= MAX_LOGPROB_SLOTS - 8`), supports
-    /// arbitrarily long individual sequences via sliding prefix chunks, and automatically
-    /// re-anchors `root_node` via `prepare_context` if `ensure_capacity` ever resets to `<BOS>`.
     pub fn score_sequences_with_context<F>(
         &mut self,
         lm: &NeuralLm,
@@ -2156,6 +2183,34 @@ impl NeuralKvCache {
     where
         F: FnMut(usize, usize, f32),
     {
+        self.score_sequences_from_offsets(lm, context_tokens, seqs, None, |si, pos, dist| {
+            on_token_lp(si, pos, dist[usize::from(seqs[si][pos])]);
+        })
+    }
+
+    /// Evaluates full-vocabulary causal `log_softmax` slices `&[f32]` at every token position
+    /// `pos >= start_offsets[seq_idx]` (or `0` when `start_offsets` is `None`) across `seqs`
+    /// conditioned on `context_tokens`, invoking `on_step_dist(seq_idx, tok_pos, log_probs)`
+    /// without copying `[V]` distributions and skipping redundant `lm_head` work on already-scored
+    /// prefix tokens `0..start_offsets[seq_idx].saturating_sub(1)`.
+    ///
+    /// Counts actual missing Prefix-Trie nodes per chunk (`<= MAX_LOGPROB_SLOTS - 8`), supports
+    /// arbitrarily long individual sequences via sliding prefix chunks, and automatically
+    /// re-anchors `root_node` via `prepare_context` if `ensure_capacity` ever resets to `<BOS>`.
+    pub fn score_sequences_from_offsets<F>(
+        &mut self,
+        lm: &NeuralLm,
+        context_tokens: &[u16],
+        seqs: &[&[u16]],
+        start_offsets: Option<&[usize]>,
+        mut on_step_dist: F,
+    ) -> u16
+    where
+        F: FnMut(usize, usize, &[f32]),
+    {
+        if let Some(offs) = start_offsets {
+            assert_eq!(offs.len(), seqs.len());
+        }
         let mut root_node = self.prepare_context(lm, context_tokens);
         if seqs.is_empty() {
             return root_node;
@@ -2167,8 +2222,15 @@ impl NeuralKvCache {
         const CHUNK_NODE_BUDGET: usize = 96;
         const CHUNK_LP_BUDGET: usize = MAX_LOGPROB_SLOTS - 8;
 
-        // Track how many tokens of each sequence have already been scored (`progress[si]`).
-        let mut progress = vec![0usize; seqs.len()];
+        // Track how many leading tokens of each sequence require no `log_probs` emission.
+        let mut progress: Vec<usize> = match start_offsets {
+            Some(offs) => seqs
+                .iter()
+                .zip(offs.iter())
+                .map(|(s, &o)| o.min(s.len()))
+                .collect(),
+            None => vec![0usize; seqs.len()],
+        };
         let mut start_si = 0usize;
         let mut anchor_pos = 0usize;
         let mut anchor_root = root_node;
@@ -2187,12 +2249,15 @@ impl NeuralKvCache {
             }
 
             let base_root = if anchor_pos > 0 { anchor_root } else { root_node };
-            // Walk the already-scored prefix of `seqs[start_si]` so `ensure_capacity` preserves
+            // Walk the already-cached prefix of `seqs[start_si]` so `ensure_capacity` preserves
             // both `base_root` and `seqs[start_si]`'s active KV chain across chunks.
             let mut active_tip = base_root;
-            for &t in &seqs[start_si][anchor_pos..progress[start_si].saturating_sub(1).max(anchor_pos)] {
+            let walk_limit = progress[start_si].saturating_sub(1).max(anchor_pos);
+            let mut cached_pos = anchor_pos;
+            for &t in &seqs[start_si][anchor_pos..walk_limit] {
                 if let Some(ch) = self.peek_child(active_tip, t) {
                     active_tip = ch;
+                    cached_pos += 1;
                 } else {
                     break;
                 }
@@ -2203,7 +2268,7 @@ impl NeuralKvCache {
             if usize::from(self.nodes[usize::from(active_tip)].depth) + CHUNK_NODE_BUDGET + 16
                 > MAX_CACHE_NODES
             {
-                let done = progress[start_si];
+                let done = cached_pos;
                 let max_ctx = lm.max_pos.saturating_sub(40).min(224);
                 let total_pref = context_tokens.len() + done;
                 let keep = total_pref.min(max_ctx);
@@ -2371,8 +2436,7 @@ impl NeuralKvCache {
                 let mut cur = seq_root;
                 for (d, &tok) in seq.iter().enumerate() {
                     if d >= rel_from {
-                        let lp = self.log_probs(cur)[usize::from(tok)];
-                        on_token_lp(si, base_off + d, lp);
+                        on_step_dist(si, base_off + d, self.log_probs(cur));
                     }
                     if d + 1 < seq.len() {
                         cur = self
@@ -3943,5 +4007,71 @@ mod tests {
         for sc in ext_scores {
             assert!(sc.is_finite());
         }
+
+        // 5. Exact IEEE-754 bit-determinism (`f32::to_bits`) across batch sizes `1`, `2`, `3`
+        //    and `score_sequences_from_offsets` partial-cache resumption.
+        let seq_a = [10u16, 21, 32, 43];
+        let seq_b = [15u16, 26, 37, 48];
+        let seq_c = [19u16, 30, 41, 52];
+
+        let mut c_single = NeuralKvCache::new();
+        let mut lp_single = [0.0f32; 4];
+        let _ = c_single.score_sequences_with_context(&lm, &ctx, &[&seq_a], |_, pos, lp| {
+            lp_single[pos] = lp;
+        });
+
+        let mut c_even = NeuralKvCache::new();
+        let mut lp_even_a = [0.0f32; 4];
+        let _ = c_even.score_sequences_with_context(&lm, &ctx, &[&seq_a, &seq_b], |si, pos, lp| {
+            if si == 0 {
+                lp_even_a[pos] = lp;
+            }
+        });
+
+        let mut c_odd = NeuralKvCache::new();
+        let mut lp_odd_c = [0.0f32; 4];
+        let _ =
+            c_odd.score_sequences_with_context(&lm, &ctx, &[&seq_b, &seq_a, &seq_c], |si, pos, lp| {
+                if si == 2 {
+                    lp_odd_c[pos] = lp;
+                }
+            });
+        let mut c_single_c = NeuralKvCache::new();
+        let mut lp_single_c = [0.0f32; 4];
+        let _ = c_single_c.score_sequences_with_context(&lm, &ctx, &[&seq_c], |_, pos, lp| {
+            lp_single_c[pos] = lp;
+        });
+
+        for pos in 0..4 {
+            assert_eq!(
+                lp_single[pos].to_bits(),
+                lp_even_a[pos].to_bits(),
+                "batch=1 vs batch=2 bit mismatch at pos={pos}: {} vs {}",
+                lp_single[pos],
+                lp_even_a[pos]
+            );
+            assert_eq!(
+                lp_single_c[pos].to_bits(),
+                lp_odd_c[pos].to_bits(),
+                "batch=1 vs batch=3 odd-remainder bit mismatch at pos={pos}: {} vs {}",
+                lp_single_c[pos],
+                lp_odd_c[pos]
+            );
+        }
+
+        let mut lp_offset_a = [0.0f32; 4];
+        let _ = c_odd.score_sequences_from_offsets(
+            &lm,
+            &ctx,
+            &[&seq_a],
+            Some(&[2]),
+            |_, pos, dist| {
+                lp_offset_a[pos] = dist[usize::from(seq_a[pos])];
+            },
+        );
+        assert_eq!(lp_offset_a[0].to_bits(), 0.0f32.to_bits());
+        assert_eq!(lp_offset_a[1].to_bits(), 0.0f32.to_bits());
+        assert_eq!(lp_offset_a[2].to_bits(), lp_single[2].to_bits());
+        assert_eq!(lp_offset_a[3].to_bits(), lp_single[3].to_bits());
     }
 }

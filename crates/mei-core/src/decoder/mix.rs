@@ -146,10 +146,8 @@ pub(super) fn collect_exact_full_segmentations(
             return;
         }
         let mut step_pos = pos;
-        if !stack.is_empty() {
-            while step_pos < dag.len && bytes[step_pos] == b'\'' {
-                step_pos += 1;
-            }
+        while step_pos < dag.len && bytes[step_pos] == b'\'' {
+            step_pos += 1;
         }
         if step_pos >= dag.len {
             return;
@@ -265,10 +263,18 @@ pub(super) fn collect_full_span_supp_edges<'a>(
     cfg: &DecoderConfig,
 ) -> Vec<WordEdge<'a>> {
     let eff_len = eff_input.len();
+    let edge_start0 = eff_input.bytes().take_while(|&b| b == b'\'').count();
     let mut out = Vec::new();
     for syls in collect_exact_full_segmentations(eff_input.as_bytes(), dag, 4) {
         out.extend(collect_exact_zh_edges(
-            0, eff_len, &syls, lex, memory, mem_cache, dedup, cfg,
+            edge_start0,
+            eff_len,
+            &syls,
+            lex,
+            memory,
+            mem_cache,
+            dedup,
+            cfg,
         ));
     }
     out
@@ -287,10 +293,11 @@ pub(super) fn collect_first_syllable_supp_edges<'a>(
 ) -> Vec<WordEdge<'a>> {
     let eff_len = eff_input.len();
     let target_pos = suffix_h.len().saturating_sub(1);
-    if target_pos == 0 {
+    let edge_start0 = eff_input.bytes().take_while(|&b| b == b'\'').count();
+    if target_pos == 0 || edge_start0 >= eff_len {
         return Vec::new();
     }
-    if let Some(first_edge) = dag.edges_from[0]
+    if let Some(first_edge) = dag.edges_from[edge_start0]
         .iter()
         .filter(|e| e.kind == EdgeKind::Exact)
         .max_by_key(|e| e.end)
@@ -298,7 +305,16 @@ pub(super) fn collect_first_syllable_supp_edges<'a>(
         let span = first_edge.end as usize;
         if span < eff_len && span <= target_pos && suffix_h[span].is_finite() {
             let syls = [first_edge.range.lo];
-            return collect_exact_zh_edges(0, span, &syls, lex, memory, mem_cache, dedup, cfg);
+            return collect_exact_zh_edges(
+                edge_start0,
+                span,
+                &syls,
+                lex,
+                memory,
+                mem_cache,
+                dedup,
+                cfg,
+            );
         }
     }
     Vec::new()
@@ -383,6 +399,7 @@ where
         };
 
         let target_pos = suffix_h.len().saturating_sub(1);
+        let edge_start0 = eff_input.bytes().take_while(|&b| b == b'\'').count();
         let mut top_full: Vec<(Candidate, TopOrigin)> = Vec::with_capacity(32);
         let mut best_zh_full_score = f32::NEG_INFINITY;
         let mut best_en_exact_score = f32::NEG_INFINITY;
@@ -397,7 +414,7 @@ where
         let mut prefix_completions: Vec<(&WordEdge<'a>, StepScores)> = Vec::new();
         for e in edges
             .iter()
-            .filter(|e| e.start == 0 && e.end == eff_len)
+            .filter(|e| (e.start == 0 || e.start == edge_start0) && e.end == eff_len)
             .chain(supp_full_edges.iter())
         {
             let step = eval_single_edge(e);
@@ -448,7 +465,11 @@ where
             let mut prefixes: Vec<(f32, Candidate)> = Vec::with_capacity(96);
             for e in edges
                 .iter()
-                .filter(|e| e.start == 0 && e.end < eff_len && e.end <= target_pos)
+                .filter(|e| {
+                    (e.start == 0 || e.start == edge_start0)
+                        && e.end < eff_len
+                        && e.end <= target_pos
+                })
                 .chain(supp_prefix_edges.iter())
             {
                 let tail = suffix_h[e.end];

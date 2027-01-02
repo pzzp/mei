@@ -231,10 +231,12 @@ fn run_windows() -> Result<(), Box<dyn std::error::Error>> {
         wal: Some(&wal_path),
         ext_dicts: &ext_dicts,
         neural_model: neural_override.as_deref(),
+        initial_lm_backend: config.lm_backend,
     })?;
     for s in &skipped {
         eprintln!("mei-server: skipping {}: {}", s.path.display(), s.error);
     }
+    config.lm_backend = engine.lm_backend();
     let dispatcher = Arc::new(Mutex::new(ServerDispatcher::with_config(
         engine,
         config,
@@ -496,11 +498,26 @@ mod tests {
             wal: Some(&wal),
             ext_dicts: &[ext_path.clone(), ext_path.clone()],
             neural_model: None,
+            initial_lm_backend: mei_core::decoder::LmBackend::Ngram,
         })
         .unwrap();
         assert!(skipped.is_empty());
         assert!(!engine.config.include_trace);
         assert_eq!(engine.ext_dict_names().len(), 1);
+
+        // Corrupt `zh_neural.gguf` with `initial_lm_backend = Neural` reports 1 skipped asset
+        // and falls back directly to `LmBackend::Ngram` without failing startup.
+        std::fs::write(compiled.join("zh_neural.gguf"), b"BAD_GGUF").unwrap();
+        let (fallback_eng, bad_skipped) = load_engine(&EngineFiles {
+            data_dir: &compiled,
+            wal: Some(&wal),
+            ext_dicts: &[],
+            neural_model: None,
+            initial_lm_backend: mei_core::decoder::LmBackend::Neural,
+        })
+        .unwrap();
+        assert_eq!(bad_skipped.len(), 1);
+        assert_eq!(fallback_eng.lm_backend(), mei_core::decoder::LmBackend::Ngram);
 
         let _ = std::fs::remove_dir_all(&base);
     }

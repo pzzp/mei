@@ -91,6 +91,7 @@ if (-not [string]::IsNullOrWhiteSpace($DataDir) -and (Test-Path $DataDir)) {
     }
     $neuralCandidates = @(
         (Join-Path $DataDir 'zh_neural.gguf'),
+        (Join-Path $repoRoot 'experiments\mei-lm\out\gguf\mei-15m-kd-q8_0.gguf'),
         (Join-Path $repoRoot 'experiments\mei-lm\out\gguf\mei-15m-s1-q8_0.gguf')
     )
     foreach ($gguf in $neuralCandidates) {

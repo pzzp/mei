@@ -72,6 +72,39 @@ struct RecentCommit {
     undone: bool,
 }
 
+/// Error returned when switching `Engine` between `LmBackend::Ngram` and `LmBackend::Neural`
+/// fails to open or validate the target on-disk model image, or when `LmBackend::Neural` is
+/// requested without any neural GGUF model configured.
+#[derive(Debug)]
+pub enum LmBackendError {
+    NeuralUnavailable,
+    Neural(NeuralError),
+    Static(crate::format::FormatError),
+}
+
+impl std::fmt::Display for LmBackendError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::NeuralUnavailable => write!(f, "no neural GGUF language model configured"),
+            Self::Neural(e) => write!(f, "{e}"),
+            Self::Static(e) => write!(f, "{e}"),
+        }
+    }
+}
+
+impl std::error::Error for LmBackendError {}
+
+impl From<NeuralError> for LmBackendError {
+    fn from(e: NeuralError) -> Self {
+        Self::Neural(e)
+    }
+}
+
+impl From<crate::format::FormatError> for LmBackendError {
+    fn from(e: crate::format::FormatError) -> Self {
+        Self::Static(e)
+    }
+}
 /// Holds shared read-only dictionaries, static LM, user dynamic memory, and decoder config.
 /// Per-window editing state (`last_committed`, `recent_commit`, input mode, quotes, cursor)
 /// lives exclusively in `Session` so multiple windows/clients can safely share one `Engine`.
@@ -81,6 +114,10 @@ pub struct Engine {
     ext_zh_dicts: Vec<ZhDict>,
     pub en: Option<EnDict>,
     pub lm: Option<StaticLm>,
+    /// Discovered on-disk 3-gram `zh_lm.meilm` path loaded lazily upon switching to
+    /// `LmBackend::Ngram` when the engine boots directly in `LmBackend::Neural` mode
+    /// (saving ~80 MiB of startup I/O and RSS).
+    static_lm_path: Option<PathBuf>,
     pub neural_lm: Option<Arc<NeuralLm>>,
     /// Discovered on-disk GGUF path loaded lazily upon switching to `LmBackend::Neural`
     /// so default `LmBackend::Ngram` pays zero GGUF startup I/O or RAM.
@@ -104,6 +141,7 @@ impl Engine {
             ext_zh_dicts: Vec::new(),
             en,
             lm,
+            static_lm_path: None,
             neural_lm: None,
             neural_model_path: None,
             symbols: None,
@@ -114,6 +152,32 @@ impl Engine {
 
     pub fn set_symbols(&mut self, symbols: Option<SymbolTable>) {
         self.symbols = symbols;
+    }
+
+    pub fn set_static_lm_path(&mut self, path: Option<PathBuf>) {
+        self.static_lm_path = path;
+    }
+
+    /// Returns `true` when either `StaticLm` is already resident or `zh_lm.meilm` is registered
+    /// for on-demand loading upon switching to `LmBackend::Ngram`.
+    #[inline]
+    pub fn has_static_lm(&self) -> bool {
+        self.lm.is_some() || self.static_lm_path.is_some()
+    }
+
+    /// Materializes any registered lazy `static_lm_path` into `self.lm`.
+    /// Preserves `self.static_lm_path` on transient I/O or validation failure for retry.
+    pub fn ensure_static_lm(&mut self) -> Result<bool, crate::format::FormatError> {
+        if self.lm.is_some() {
+            return Ok(true);
+        }
+        let Some(path) = self.static_lm_path.as_deref() else {
+            return Ok(false);
+        };
+        let lm = StaticLm::open(path)?;
+        self.static_lm_path = None;
+        self.lm = Some(lm);
+        Ok(true)
     }
 
     pub fn set_neural_lm(&mut self, neural_lm: Option<Arc<NeuralLm>>) {
@@ -157,7 +221,7 @@ impl Engine {
         self.config.lm_backend
     }
 
-    pub fn try_set_lm_backend(&mut self, backend: LmBackend) -> Result<(), NeuralError> {
+    pub fn try_set_lm_backend(&mut self, backend: LmBackend) -> Result<(), LmBackendError> {
         if backend == LmBackend::Neural {
             match self.ensure_neural_lm() {
                 Ok(true) => {
@@ -165,15 +229,18 @@ impl Engine {
                     Ok(())
                 }
                 Ok(false) => {
+                    let _ = self.ensure_static_lm();
                     self.config.lm_backend = LmBackend::Ngram;
-                    Ok(())
+                    Err(LmBackendError::NeuralUnavailable)
                 }
                 Err(e) => {
+                    let _ = self.ensure_static_lm();
                     self.config.lm_backend = LmBackend::Ngram;
-                    Err(e)
+                    Err(LmBackendError::Neural(e))
                 }
             }
         } else {
+            self.ensure_static_lm()?;
             self.config.lm_backend = LmBackend::Ngram;
             Ok(())
         }
